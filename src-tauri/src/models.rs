@@ -22,6 +22,9 @@ pub struct VaultEntry {
     /// 自定义标签列表
     #[serde(default)]
     pub tags: Vec<String>,
+    /// 定时自毁过期时间戳（unix ms），None 表示永久有效
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 /// 落盘的 keyring：保存用「密码」和「恢复码」分别包装后的主密钥。
@@ -62,6 +65,19 @@ pub struct Keyring {
     /// 避免在系统钥匙串中直接存放用户明文主密码。
     #[serde(default)]
     pub device_wrap: Option<Vec<u8>>,
+    /// 胁迫密码包装的伪装空间主密钥（AES-256-GCM 密文）
+    #[serde(default)]
+    pub duress_wrap: Option<Vec<u8>>,
+    /// 胁迫密码派生密钥使用的独立随机盐值
+    #[serde(default)]
+    pub duress_salt: Option<Vec<u8>>,
+    /// 胁迫密钥 Argon2id 参数
+    #[serde(default)]
+    pub duress_memory_kib: Option<u32>,
+    #[serde(default)]
+    pub duress_iterations: Option<u32>,
+    #[serde(default)]
+    pub duress_parallelism: Option<u32>,
 }
 
 /// 索引加密落盘格式：nonce + ciphertext。

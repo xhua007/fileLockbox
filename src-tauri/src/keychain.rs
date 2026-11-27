@@ -68,6 +68,9 @@ pub fn load_password(vault_id: &str) -> Result<String, String> {
 }
 
 pub fn delete_password(vault_id: &str) -> Result<(), String> {
+    if is_keychain_denied() {
+        return Ok(());
+    }
     if let Ok(en) = entry(vault_id) {
         let _ = en.delete_password();
     }
@@ -133,6 +136,9 @@ pub fn load_device_key(vault_id: &str) -> Result<[u8; 32], String> {
 }
 
 pub fn delete_device_key(vault_id: &str) -> Result<(), String> {
+    if is_keychain_denied() {
+        return Ok(());
+    }
     if let Ok(en) = device_key_entry(vault_id) {
         let _ = en.delete_password();
     }
@@ -182,11 +188,16 @@ pub fn store_index_generation(vault_id: &str, generation: u64) -> Result<(), Str
         return Ok(()); // 钥匙串已拒绝时静默跳过锚点写入
     }
     let en = generation_entry(vault_id)?;
-    en.set_password(&generation.to_string())
-        .map_err(|e| format!("保存索引代次失败: {e}"))
+    en.set_password(&generation.to_string()).map_err(|e| {
+        mark_keychain_denied();
+        format!("保存索引代次失败: {e}")
+    })
 }
 
 pub fn delete_index_generation(vault_id: &str) -> Result<(), String> {
+    if is_keychain_denied() {
+        return Ok(());
+    }
     if let Ok(en) = generation_entry(vault_id) {
         let _ = en.delete_password();
     }
@@ -245,8 +256,10 @@ pub fn store_lockout_anchor(vault_id: &str, lockout_until: i64) -> Result<(), St
         return Ok(());
     }
     let en = lockout_entry(vault_id)?;
-    en.set_password(&lockout_until.to_string())
-        .map_err(|e| format!("保存锁定锚点失败: {e}"))
+    en.set_password(&lockout_until.to_string()).map_err(|e| {
+        mark_keychain_denied();
+        format!("保存锁定锚点失败: {e}")
+    })
 }
 
 pub fn load_lockout_anchor(vault_id: &str) -> Option<i64> {
@@ -254,11 +267,21 @@ pub fn load_lockout_anchor(vault_id: &str) -> Option<i64> {
         return None;
     }
     let en = lockout_entry(vault_id).ok()?;
-    let raw = en.get_password().ok()?;
+    let raw = match en.get_password() {
+        Ok(val) => val,
+        Err(keyring::Error::NoEntry) => return None,
+        Err(_) => {
+            mark_keychain_denied();
+            return None;
+        }
+    };
     raw.trim().parse::<i64>().ok()
 }
 
 pub fn clear_lockout_anchor(vault_id: &str) {
+    if is_keychain_denied() {
+        return;
+    }
     if let Ok(en) = lockout_entry(vault_id) {
         let _ = en.delete_password();
     }

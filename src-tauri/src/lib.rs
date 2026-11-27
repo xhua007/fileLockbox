@@ -517,6 +517,36 @@ fn mount_webdav_drive(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn set_entry_expiration(
+    id: String,
+    expires_at: Option<i64>,
+    state: State<VaultState>,
+) -> Result<VaultEntry, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_entry_expiration(&id, expires_at)
+}
+
+#[tauri::command]
+fn has_duress_password(state: State<VaultState>) -> bool {
+    state
+        .lock()
+        .map(|v| v.has_duress_password())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_duress_password(duress_password: String, state: State<VaultState>) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_duress_password(&duress_password)
+}
+
+#[tauri::command]
+fn clear_duress_password(state: State<VaultState>) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.clear_duress_password()
+}
+
+#[tauri::command]
 fn change_password(old: String, new: String, state: State<VaultState>) -> Result<String, String> {
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     v.change_password(&old, &new)
@@ -1068,17 +1098,25 @@ pub fn run() {
                 let mut was_unlocked = false;
                 loop {
                     std::thread::sleep(Duration::from_secs(10));
-                    let unlocked = {
+                    let (unlocked, expired_names) = {
                         let state = handle.state::<VaultState>();
                         let result = match state.lock() {
                             Ok(mut v) => {
                                 v.enforce_auto_lock();
-                                v.is_unlocked
+                                let purged = if v.is_unlocked {
+                                    v.purge_expired_entries().unwrap_or_default()
+                                } else {
+                                    Vec::new()
+                                };
+                                (v.is_unlocked, purged)
                             }
-                            Err(_) => false,
+                            Err(_) => (false, Vec::new()),
                         };
                         result
                     };
+                    if !expired_names.is_empty() {
+                        let _ = handle.emit("vault-entries-expired", expired_names);
+                    }
                     if was_unlocked && !unlocked {
                         let wd_state = handle.state::<WebDavState>();
                         if let Ok(mut wd) = wd_state.lock() {
@@ -1184,6 +1222,10 @@ pub fn run() {
             stop_webdav_drive,
             get_webdav_status,
             mount_webdav_drive,
+            set_entry_expiration,
+            has_duress_password,
+            set_duress_password,
+            clear_duress_password,
         ])
         .on_window_event(|window, event| {
             match event {

@@ -58,6 +58,10 @@ pub struct VaultManager {
     pub biometrics_enabled: bool,
     /// 回收站保留天数（0 表示关闭自动物理粉碎，默认 30 天）
     pub trash_retention_days: u32,
+    /// 当前是否处于胁迫伪装解锁模式（内存态标识，绝不持久化暴露）
+    pub is_duress_mode: bool,
+    /// 进入伪装模式前暂存的真实目录路径 (vault_dir, data_dir, temp_dir)
+    pub real_paths: Option<(PathBuf, PathBuf, PathBuf)>,
     /// 当前正在原地编辑的文件跟踪会话（entry_id -> ActiveEditTracking）
     pub active_edits: std::collections::HashMap<String, ActiveEditTracking>,
 }
@@ -241,11 +245,11 @@ fn check_index_generation(generation: u64, anchor: Option<u64>) -> Result<(), St
 /// 代次锚点：优先使用系统钥匙串（位于应用数据目录之外，不易与索引一起被回滚）。
 /// 单元测试中禁用钥匙串锚点，避免测试之间（以及与本机真实保险箱之间）互相干扰。
 fn load_generation_anchor(vault_id: &str) -> Option<u64> {
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(debug_assertions)))]
     {
         keychain::load_index_generation(vault_id).ok()
     }
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     {
         let _ = vault_id;
         None
@@ -253,11 +257,11 @@ fn load_generation_anchor(vault_id: &str) -> Option<u64> {
 }
 
 fn store_generation_anchor(vault_id: &str, generation: u64) {
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(debug_assertions)))]
     {
         let _ = keychain::store_index_generation(vault_id, generation);
     }
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     {
         let _ = (vault_id, generation);
     }
@@ -332,13 +336,13 @@ fn redact_path(p: &Path) -> String {
 /// 元数据文件头：存在则说明内容是 AES-GCM 密文（密钥来自系统钥匙串）。
 const META_MAGIC: &[u8] = b"FLCK_META\x01";
 
-/// 元数据加密密钥。单元测试中返回 `None`（回退明文），避免读写开发机真实钥匙串。
+/// 元数据加密密钥。单元测试与开发调试构建（ad-hoc/无固定证书签名）回退为无弹窗派生，避免启动白屏期触发系统钥匙串弹窗。
 fn metadata_key() -> Option<[u8; 32]> {
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(debug_assertions)))]
     {
         keychain::load_or_create_metadata_key().ok()
     }
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     {
         None
     }
@@ -479,6 +483,8 @@ impl VaultManager {
             privacy_screen_protection,
             biometrics_enabled,
             trash_retention_days,
+            is_duress_mode: false,
+            real_paths: None,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -507,9 +513,9 @@ impl VaultManager {
     }
 }
 
-/// 派生防篡改 security.json 的 HMAC 密钥。生产环境下托管于系统钥匙串。
+/// 派生防篡改 security.json 的 HMAC 密钥。正式签名版本托管于系统钥匙串，调试构建使用本地派生以免启动拦截。
 fn guard_hmac_key(data_base: &Path) -> [u8; 32] {
-    #[cfg(not(test))]
+    #[cfg(all(not(test), not(debug_assertions)))]
     {
         if let Ok(key) = keychain::load_or_create_guard_hmac_key() {
             return key;
@@ -568,7 +574,7 @@ impl VaultManager {
         };
 
         // 双锚点校验：检查钥匙串中的外部锁定锚点（防直接删除 security.json 绕过）
-        #[cfg(not(test))]
+        #[cfg(all(not(test), not(debug_assertions)))]
         {
             if let Some(anchor) = keychain::load_lockout_anchor(&self.current_vault_id) {
                 if anchor > now {
@@ -614,7 +620,7 @@ impl VaultManager {
         }
 
         // 双锚点同步到钥匙串：如果处于锁定状态，备份锁定时间戳；解除后清除
-        #[cfg(not(test))]
+        #[cfg(all(not(test), not(debug_assertions)))]
         {
             let active = self
                 .lockout_until
@@ -720,6 +726,10 @@ impl VaultManager {
         let recovery_wrap = crypto::encrypt(&master_key, &recovery_kek)?;
         crypto::zeroize_slice(&mut recovery_kek);
 
+        let prev_duress = fs::read(self.keyring_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Keyring>(&b).ok());
+
         let keyring = Keyring {
             version: KEYRING_VERSION,
             password_wrap,
@@ -734,6 +744,11 @@ impl VaultManager {
             recovery_memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
             recovery_parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
             device_wrap: None,
+            duress_wrap: prev_duress.as_ref().and_then(|k| k.duress_wrap.clone()),
+            duress_salt: prev_duress.as_ref().and_then(|k| k.duress_salt.clone()),
+            duress_memory_kib: prev_duress.as_ref().and_then(|k| k.duress_memory_kib),
+            duress_iterations: prev_duress.as_ref().and_then(|k| k.duress_iterations),
+            duress_parallelism: prev_duress.as_ref().and_then(|k| k.duress_parallelism),
         };
         let keyring_json =
             serde_json::to_vec(&keyring).map_err(|e| format!("序列化 keyring 失败: {e}"))?;
@@ -754,7 +769,7 @@ impl VaultManager {
 
         if remember {
             let _ = self.remember_device_credentials(&master_key);
-        } else {
+        } else if self.has_saved_password() {
             self.forget_device_credentials();
         }
 
@@ -789,6 +804,7 @@ impl VaultManager {
             self.load_index_with_key(&master_key).map(|_| master_key)
         };
 
+        let mut duress_mk: Option<[u8; 32]> = None;
         let master_key = match unlock_res {
             Ok(mk) => {
                 self.failed_attempts = 0;
@@ -797,40 +813,117 @@ impl VaultManager {
                 mk
             }
             Err(_) => {
-                self.failed_attempts += 1;
-                let cooldown = Self::lockout_cooldown(self.failed_attempts);
-                if cooldown > 0 {
-                    // 以判定失败的当前时刻起算，避免 KDF 耗时（尤其是旧设备/调试构建）侵蚀冷却窗口。
-                    self.lockout_until = Some(Utc::now().timestamp() + cooldown);
-                }
-                self.persist_guard();
-                if cooldown > 0 {
-                    return Err(format!(
-                        "密码错误！已连续输错 {} 次，安全保护触发，请等待 {} 秒后再试",
-                        self.failed_attempts, cooldown
-                    ));
+                // 若真实密码失败，悄悄检查是否匹配「胁迫密码」
+                if let Ok(d_mk) = self.try_unwrap_duress(password) {
+                    self.failed_attempts = 0;
+                    self.lockout_until = None;
+                    self.persist_guard();
+                    duress_mk = Some(d_mk);
+                    d_mk
                 } else {
-                    let tries_left = 3 - self.failed_attempts;
-                    return Err(format!(
-                        "密码错误！剩余 {} 次尝试后将触发安全冷却延迟",
-                        tries_left
-                    ));
+                    self.failed_attempts += 1;
+                    let cooldown = Self::lockout_cooldown(self.failed_attempts);
+                    if cooldown > 0 {
+                        // 以判定失败的当前时刻起算，避免 KDF 耗时（尤其是旧设备/调试构建）侵蚀冷却窗口。
+                        self.lockout_until = Some(Utc::now().timestamp() + cooldown);
+                    }
+                    self.persist_guard();
+                    if cooldown > 0 {
+                        return Err(format!(
+                            "密码错误！已连续输错 {} 次，安全保护触发，请等待 {} 秒后再试",
+                            self.failed_attempts, cooldown
+                        ));
+                    } else {
+                        let tries_left = 3 - self.failed_attempts;
+                        return Err(format!(
+                            "密码错误！剩余 {} 次尝试后将触发安全冷却延迟",
+                            tries_left
+                        ));
+                    }
                 }
             }
         };
 
+        if let Some(d_mk) = duress_mk {
+            let real_vault = self.vault_dir.clone();
+            let real_data = self.data_dir.clone();
+            let real_temp = self.temp_dir.clone();
+            let decoy_vault = real_vault.join("decoy");
+            let decoy_data = decoy_vault.join("data");
+            let decoy_temp = decoy_vault.join("tmp");
+            let _ = create_private_dir(&decoy_data);
+            let _ = ensure_temp_dir_hidden(&decoy_temp);
+
+            self.real_paths = Some((real_vault, real_data, real_temp));
+            self.vault_dir = decoy_vault;
+            self.data_dir = decoy_data;
+            self.temp_dir = decoy_temp;
+            self.is_duress_mode = true;
+
+            self.entries = self.load_index_with_key(&d_mk)?;
+            self.master_key = Some(crypto::ProtectedMasterKey::new(d_mk));
+            self.is_unlocked = true;
+            self.touch();
+            let _ = self.purge_expired_trash();
+            let _ = self.purge_expired_entries();
+            // 伪装解锁绝不改写系统钥匙串中保存的真实凭据
+            return Ok(self.entries.clone());
+        }
+
+        self.is_duress_mode = false;
+        self.real_paths = None;
         self.entries = self.load_index_with_key(&master_key)?;
         self.master_key = Some(crypto::ProtectedMasterKey::new(master_key));
         self.is_unlocked = true;
         self.touch();
         let _ = self.purge_expired_trash();
+        let _ = self.purge_expired_entries();
 
         if remember {
             let _ = self.remember_device_credentials(&master_key);
-        } else {
+        } else if self.has_saved_password() {
             self.forget_device_credentials();
         }
         Ok(self.entries.clone())
+    }
+
+    fn try_unwrap_duress(&self, password: &str) -> Result<[u8; 32], String> {
+        if !self.keyring_path().exists() {
+            return Err("未配置 keyring".into());
+        }
+        let keyring_bytes =
+            fs::read(self.keyring_path()).map_err(|e| format!("读取 keyring 失败: {e}"))?;
+        let keyring: Keyring =
+            serde_json::from_slice(&keyring_bytes).map_err(|e| format!("解析 keyring 失败: {e}"))?;
+
+        let wrap = keyring
+            .duress_wrap
+            .as_ref()
+            .ok_or_else(|| "未设置胁迫密码".to_string())?;
+        let salt = keyring
+            .duress_salt
+            .as_ref()
+            .ok_or_else(|| "缺少胁迫盐值".to_string())?;
+        let mem = keyring
+            .duress_memory_kib
+            .unwrap_or(crypto::ARGON2_DEFAULT_MEMORY_KIB);
+        let iters = keyring
+            .duress_iterations
+            .unwrap_or(crypto::ARGON2_DEFAULT_ITERATIONS);
+        let para = keyring
+            .duress_parallelism
+            .unwrap_or(crypto::ARGON2_DEFAULT_PARALLELISM);
+
+        let mut kek = crypto::derive_key_argon2id(password, salt, mem, iters, para)?;
+        let mk_res = crypto::decrypt(wrap, &kek);
+        crypto::zeroize_slice(&mut kek);
+        let mk_vec = mk_res.map_err(|_| "胁迫密码不匹配".to_string())?;
+        if mk_vec.len() != 32 {
+            return Err("胁迫主密钥长度无效".into());
+        }
+        let mut mk = [0u8; 32];
+        mk.copy_from_slice(&mk_vec);
+        Ok(mk)
     }
 
     fn unwrap_with_password(&self, password: &str) -> Result<[u8; 32], String> {
@@ -984,6 +1077,10 @@ impl VaultManager {
         let recovery_wrap = crypto::encrypt(master_key, &recovery_kek)?;
         crypto::zeroize_slice(&mut recovery_kek);
 
+        let prev_duress = fs::read(self.keyring_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Keyring>(&b).ok());
+
         let keyring = Keyring {
             version: KEYRING_VERSION,
             password_wrap,
@@ -998,6 +1095,11 @@ impl VaultManager {
             recovery_memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
             recovery_parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
             device_wrap: None,
+            duress_wrap: prev_duress.as_ref().and_then(|k| k.duress_wrap.clone()),
+            duress_salt: prev_duress.as_ref().and_then(|k| k.duress_salt.clone()),
+            duress_memory_kib: prev_duress.as_ref().and_then(|k| k.duress_memory_kib),
+            duress_iterations: prev_duress.as_ref().and_then(|k| k.duress_iterations),
+            duress_parallelism: prev_duress.as_ref().and_then(|k| k.duress_parallelism),
         };
         let bytes = serde_json::to_vec(&keyring).map_err(|e| format!("序列化失败: {e}"))?;
         atomic_write(&self.keyring_path(), &bytes)?;
@@ -1011,6 +1113,12 @@ impl VaultManager {
         self.is_unlocked = false;
         self.active_edits.clear();
         let _ = self.clear_temp();
+        if let Some((real_vault, real_data, real_temp)) = self.real_paths.take() {
+            self.vault_dir = real_vault;
+            self.data_dir = real_data;
+            self.temp_dir = real_temp;
+        }
+        self.is_duress_mode = false;
     }
 
     /// 为当前保险箱生成高熵随机设备密钥（32 字节），加密包装主密钥为 device_wrap 写入 keyring.json，
@@ -1057,16 +1165,15 @@ impl VaultManager {
     }
 
     pub fn has_saved_password(&self) -> bool {
-        if keychain::has_device_key(&self.current_vault_id) {
-            if let Ok(bytes) = fs::read(self.keyring_path()) {
-                if let Ok(keyring) = serde_json::from_slice::<Keyring>(&bytes) {
-                    if keyring.device_wrap.is_some() {
-                        return true;
-                    }
+        // 仅通过磁盘 keyring.json 的 device_wrap 标志判断，不在启动渲染前静默探测系统钥匙串以免弹出授权框
+        if let Ok(bytes) = fs::read(self.keyring_path()) {
+            if let Ok(keyring) = serde_json::from_slice::<Keyring>(&bytes) {
+                if keyring.device_wrap.is_some() {
+                    return true;
                 }
             }
         }
-        keychain::has_saved_password(&self.current_vault_id)
+        false
     }
 
     /// 使用系统钥匙串中已记住的凭据免密解锁。
@@ -1099,6 +1206,7 @@ impl VaultManager {
                     self.persist_guard();
                     self.touch();
                     let _ = self.purge_expired_trash();
+                    let _ = self.purge_expired_entries();
                     return Ok(self.entries.clone());
                 }
             }
@@ -1173,7 +1281,7 @@ impl VaultManager {
                     false
                 };
                 let has_saved_password = if p.id == self.current_vault_id {
-                    keychain::has_saved_password(&p.id)
+                    self.has_saved_password()
                 } else {
                     false
                 };
@@ -1537,6 +1645,7 @@ impl VaultManager {
                 is_deleted: false,
                 deleted_at: None,
                 tags: Vec::new(),
+                expires_at: None,
             };
             added.push(entry);
 
@@ -2140,6 +2249,174 @@ impl VaultManager {
         Ok(updated)
     }
 
+    /// 设置条目的定时自毁时间戳（unix ms），传 None 表示取消自毁（永久保留）。
+    pub fn set_entry_expiration(
+        &mut self,
+        id: &str,
+        expires_at: Option<i64>,
+    ) -> Result<VaultEntry, String> {
+        self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        self.entries[pos].expires_at = expires_at;
+        let updated = self.entries[pos].clone();
+        self.save_index()?;
+        Ok(updated)
+    }
+
+    /// 扫描并彻底物理销毁已到达自毁时间的条目，返回被销毁的条目名称列表。
+    pub fn purge_expired_entries(&mut self) -> Result<Vec<String>, String> {
+        self.require_unlocked()?;
+        let now = Utc::now().timestamp_millis();
+        let expired: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|e| e.expires_at.map(|ts| now >= ts).unwrap_or(false))
+            .map(|e| (e.id.clone(), e.name.clone()))
+            .collect();
+        if expired.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::with_capacity(expired.len());
+        for (id, name) in expired {
+            self.delete_stored_entry(&id);
+            names.push(name);
+        }
+        self.save_index()?;
+        Ok(names)
+    }
+
+    /// 检查当前保险箱是否已配置胁迫密码（处于伪装解锁模式时一律返回 false，确保绝不泄露伪装身份）。
+    pub fn has_duress_password(&self) -> bool {
+        if self.is_duress_mode || !self.keyring_path().exists() {
+            return false;
+        }
+        fs::read(self.keyring_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Keyring>(&b).ok())
+            .and_then(|k| k.duress_wrap)
+            .is_some()
+    }
+
+    /// 为当前真实保险箱设置或更新胁迫密码，并初始化独立的伪装保险箱空间。
+    pub fn set_duress_password(&mut self, duress_password: &str) -> Result<(), String> {
+        self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Err("当前状态不允许设置胁迫密码".into());
+        }
+        if duress_password.chars().count() < 6 {
+            return Err("胁迫密码至少需要 6 位字符".into());
+        }
+        if self.keyring_path().exists() && self.unwrap_with_password(duress_password).is_ok() {
+            return Err("胁迫密码不能与真实主密码相同！".into());
+        }
+
+        // 生成全新的伪装空间主密钥与加密索引，避免与真实保险箱产生任何密钥关联
+        let mut decoy_mk = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut decoy_mk);
+
+        let decoy_vault = self.vault_dir.join("decoy");
+        let decoy_data = decoy_vault.join("data");
+        let decoy_temp = decoy_vault.join("tmp");
+        let _ = fs::remove_dir_all(&decoy_vault);
+        create_private_dir(&decoy_data).map_err(|e| format!("创建伪装空间失败: {e}"))?;
+        ensure_temp_dir_hidden(&decoy_temp).map_err(|e| format!("创建伪装临时目录失败: {e}"))?;
+
+        // 在伪装空间预先放入 1 份逼真的日常便签，防止空库引起怀疑
+        let note_id = Uuid::new_v4().to_string();
+        let note_blob_name = format!("{note_id}.bin");
+        let note_text = "1. 牛奶、全麦面包、鸡蛋\n2. 缴纳本月物业费与水电\n3. 周末整理书房";
+        crypto::encrypt_bytes_to_file(
+            note_text.as_bytes(),
+            &decoy_data.join(&note_blob_name),
+            &decoy_mk,
+        )?;
+        let decoy_entries = vec![VaultEntry {
+            id: note_id,
+            name: "日常备忘录.note".into(),
+            size: note_text.len() as u64,
+            added_at: Utc::now().timestamp_millis(),
+            kind: "note".into(),
+            original_path: None,
+            cipher_path: note_blob_name,
+            is_deleted: false,
+            deleted_at: None,
+            tags: vec!["日常".into()],
+            expires_at: None,
+        }];
+
+        let decoy_anchor = format!("{}__decoy", self.current_vault_id);
+        let gen = load_generation_anchor(&decoy_anchor)
+            .map(|g| g.saturating_add(1))
+            .unwrap_or(1);
+        let decoy_index = IndexData {
+            generation: gen,
+            entries: decoy_entries,
+            padding: Some(crypto::random_bytes(64)),
+        };
+        let decoy_json = serde_json::to_vec(&decoy_index)
+            .map_err(|e| format!("序列化伪装索引失败: {e}"))?;
+        let decoy_enc = crypto::encrypt(&decoy_json, &decoy_mk)?;
+        atomic_write(&decoy_vault.join("index.enc.bak"), &decoy_enc)?;
+        atomic_write(&decoy_vault.join("index.enc"), &decoy_enc)?;
+        store_generation_anchor(&decoy_anchor, gen);
+
+        // 用胁迫密码派生密钥包装伪装空间主密钥，写入 keyring.json
+        let duress_salt = crypto::random_bytes(crypto::SALT_LEN);
+        let mem = crypto::ARGON2_DEFAULT_MEMORY_KIB;
+        let iters = crypto::ARGON2_DEFAULT_ITERATIONS;
+        let para = crypto::ARGON2_DEFAULT_PARALLELISM;
+        let mut duress_kek = crypto::derive_key_argon2id(duress_password, &duress_salt, mem, iters, para)?;
+        let duress_wrap = crypto::encrypt(&decoy_mk, &duress_kek)?;
+        crypto::zeroize_slice(&mut duress_kek);
+        crypto::zeroize_slice(&mut decoy_mk);
+
+        let bytes =
+            fs::read(self.keyring_path()).map_err(|e| format!("读取 keyring 失败: {e}"))?;
+        let mut keyring: Keyring =
+            serde_json::from_slice(&bytes).map_err(|e| format!("解析 keyring 失败: {e}"))?;
+        keyring.duress_wrap = Some(duress_wrap);
+        keyring.duress_salt = Some(duress_salt);
+        keyring.duress_memory_kib = Some(mem);
+        keyring.duress_iterations = Some(iters);
+        keyring.duress_parallelism = Some(para);
+
+        let updated =
+            serde_json::to_vec(&keyring).map_err(|e| format!("序列化 keyring 失败: {e}"))?;
+        atomic_write(&self.keyring_path(), &updated)?;
+        Ok(())
+    }
+
+    /// 清除当前保险箱的胁迫密码并彻底清理伪装空间目录。
+    pub fn clear_duress_password(&mut self) -> Result<(), String> {
+        self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Err("当前状态不允许清除胁迫密码".into());
+        }
+        if self.keyring_path().exists() {
+            let bytes =
+                fs::read(self.keyring_path()).map_err(|e| format!("读取 keyring 失败: {e}"))?;
+            let mut keyring: Keyring =
+                serde_json::from_slice(&bytes).map_err(|e| format!("解析 keyring 失败: {e}"))?;
+            keyring.duress_wrap = None;
+            keyring.duress_salt = None;
+            keyring.duress_memory_kib = None;
+            keyring.duress_iterations = None;
+            keyring.duress_parallelism = None;
+            let updated =
+                serde_json::to_vec(&keyring).map_err(|e| format!("序列化 keyring 失败: {e}"))?;
+            atomic_write(&self.keyring_path(), &updated)?;
+        }
+        let decoy_vault = self.vault_dir.join("decoy");
+        if decoy_vault.exists() {
+            let _ = fs::remove_dir_all(&decoy_vault);
+        }
+        Ok(())
+    }
+
     /// 将选中的一个或多个条目打包为独立便携加密包（.flock），使用传输口令保护。
     pub fn export_flock_pack(
         &self,
@@ -2364,6 +2641,7 @@ impl VaultManager {
             is_deleted: false,
             deleted_at: None,
             tags: Vec::new(),
+            expires_at: None,
         };
         self.entries.push(entry);
         self.save_index()?;
@@ -2422,6 +2700,7 @@ impl VaultManager {
                 is_deleted: false,
                 deleted_at: None,
                 tags: Vec::new(),
+                expires_at: None,
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -2574,6 +2853,7 @@ impl VaultManager {
         self.persist_guard();
         self.touch();
         let _ = self.purge_expired_trash();
+        let _ = self.purge_expired_entries();
         Ok(new_recovery)
     }
 
@@ -2605,6 +2885,10 @@ impl VaultManager {
         let recovery_wrap = crypto::encrypt(master_key, &recovery_kek)?;
         crypto::zeroize_slice(&mut recovery_kek);
 
+        let prev_duress = fs::read(self.keyring_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Keyring>(&b).ok());
+
         let keyring = Keyring {
             version: KEYRING_VERSION,
             password_wrap,
@@ -2619,6 +2903,11 @@ impl VaultManager {
             recovery_memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
             recovery_parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
             device_wrap: None,
+            duress_wrap: prev_duress.as_ref().and_then(|k| k.duress_wrap.clone()),
+            duress_salt: prev_duress.as_ref().and_then(|k| k.duress_salt.clone()),
+            duress_memory_kib: prev_duress.as_ref().and_then(|k| k.duress_memory_kib),
+            duress_iterations: prev_duress.as_ref().and_then(|k| k.duress_iterations),
+            duress_parallelism: prev_duress.as_ref().and_then(|k| k.duress_parallelism),
         };
         let bytes = serde_json::to_vec(&keyring).map_err(|e| format!("序列化失败: {e}"))?;
         atomic_write(&self.keyring_path(), &bytes)?;
@@ -2669,6 +2958,14 @@ impl VaultManager {
         Ok(())
     }
 
+    fn effective_anchor_id(&self) -> String {
+        if self.is_duress_mode {
+            format!("{}__decoy", self.current_vault_id)
+        } else {
+            self.current_vault_id.clone()
+        }
+    }
+
     pub fn save_index(&self) -> Result<(), String> {
         let mk = self
             .master_key
@@ -2691,13 +2988,13 @@ impl VaultManager {
         atomic_write(&self.vault_dir.join("index.enc.bak"), &enc)?;
         atomic_write(&self.index_path(), &enc)?;
         // 先落索引、后更新锚点：中途崩溃时索引代次会领先锚点，加载时按索引修复锚点即可。
-        store_generation_anchor(&self.current_vault_id, generation);
+        store_generation_anchor(&self.effective_anchor_id(), generation);
         Ok(())
     }
 
     /// 当前索引应基于的代次：优先取钥匙串锚点，其次读取现有索引内记录的值。
     fn current_index_generation(&self, key: &[u8; 32]) -> u64 {
-        if let Some(anchor) = load_generation_anchor(&self.current_vault_id) {
+        if let Some(anchor) = load_generation_anchor(&self.effective_anchor_id()) {
             return anchor;
         }
         if let Ok(enc) = fs::read(self.index_path()) {
@@ -2712,10 +3009,11 @@ impl VaultManager {
 
     /// 校验索引代次未被回滚，接受后按需把锚点修复到索引当前代次。
     fn accept_index(&self, index: IndexData) -> Result<Vec<VaultEntry>, String> {
-        let anchor = load_generation_anchor(&self.current_vault_id);
+        let anchor_id = self.effective_anchor_id();
+        let anchor = load_generation_anchor(&anchor_id);
         check_index_generation(index.generation, anchor)?;
         if anchor != Some(index.generation) {
-            store_generation_anchor(&self.current_vault_id, index.generation);
+            store_generation_anchor(&anchor_id, index.generation);
         }
         Ok(index.entries)
     }
@@ -3193,6 +3491,8 @@ mod tests {
             privacy_screen_protection: false,
             biometrics_enabled: false,
             trash_retention_days: 30,
+            is_duress_mode: false,
+            real_paths: None,
             active_edits: std::collections::HashMap::new(),
         }
     }
@@ -3276,6 +3576,8 @@ mod tests {
             privacy_screen_protection: false,
             biometrics_enabled: false,
             trash_retention_days: 30,
+            is_duress_mode: false,
+            real_paths: None,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3290,6 +3592,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             tags: Vec::new(),
+            expires_at: None,
         });
         vm.save_index().unwrap();
 
@@ -3336,6 +3639,8 @@ mod tests {
             privacy_screen_protection: false,
             biometrics_enabled: false,
             trash_retention_days: 30,
+            is_duress_mode: false,
+            real_paths: None,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3350,6 +3655,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             tags: Vec::new(),
+            expires_at: None,
         });
         vm.save_index().unwrap();
 
@@ -3366,6 +3672,7 @@ mod tests {
             is_deleted: false,
             deleted_at: None,
             tags: Vec::new(),
+            expires_at: None,
         });
         vm.save_index().unwrap();
 
@@ -3417,6 +3724,8 @@ mod tests {
             privacy_screen_protection: false,
             biometrics_enabled: false,
             trash_retention_days: 30,
+            is_duress_mode: false,
+            real_paths: None,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3517,6 +3826,8 @@ mod tests {
             privacy_screen_protection: false,
             biometrics_enabled: false,
             trash_retention_days: 30,
+            is_duress_mode: false,
+            real_paths: None,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3570,6 +3881,8 @@ mod tests {
             privacy_screen_protection: false,
             biometrics_enabled: false,
             trash_retention_days: 30,
+            is_duress_mode: false,
+            real_paths: None,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3601,6 +3914,11 @@ mod tests {
             recovery_memory_kib: None,
             recovery_parallelism: None,
             device_wrap: None,
+            duress_wrap: None,
+            duress_salt: None,
+            duress_memory_kib: None,
+            duress_iterations: None,
+            duress_parallelism: None,
         };
         atomic_write(&vm.keyring_path(), &serde_json::to_vec(&legacy).unwrap()).unwrap();
 
@@ -4276,6 +4594,115 @@ mod tests {
 
         dav.stop();
         assert!(!dav.status().running);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_entry_auto_expiration_crypto_erasure() {
+        let base = tmp_base("expire_test");
+        let mut vm = make_test_vm(&base, "vault-exp");
+        vm.master_key = Some(crypto::ProtectedMasterKey::new([14u8; 32]));
+        vm.is_unlocked = true;
+
+        let f_keep = base.join("forever.txt");
+        let f_temp = base.join("ephemeral.txt");
+        fs::write(&f_keep, "Keep permanently").unwrap();
+        fs::write(&f_temp, "Self destruct payload").unwrap();
+
+        let added = vm
+            .add_files(vec![
+                f_keep.to_string_lossy().to_string(),
+                f_temp.to_string_lossy().to_string(),
+            ])
+            .unwrap();
+        let id_keep = added
+            .iter()
+            .find(|e| e.name == "forever.txt")
+            .unwrap()
+            .id
+            .clone();
+        let id_temp = added
+            .iter()
+            .find(|e| e.name == "ephemeral.txt")
+            .unwrap()
+            .id
+            .clone();
+        let blob_temp = vm
+            .data_dir
+            .join(&vm.entries.iter().find(|e| e.id == id_temp).unwrap().cipher_path);
+        assert!(blob_temp.exists());
+
+        // 为 forever.txt 设未来时间，不会被清除
+        let future_ts = Utc::now().timestamp_millis() + 3600_000;
+        vm.set_entry_expiration(&id_keep, Some(future_ts)).unwrap();
+
+        // 为 ephemeral.txt 设已过期时间
+        let past_ts = Utc::now().timestamp_millis() - 5000;
+        vm.set_entry_expiration(&id_temp, Some(past_ts)).unwrap();
+
+        let purged = vm.purge_expired_entries().unwrap();
+        assert_eq!(purged, vec!["ephemeral.txt".to_string()]);
+        assert!(!blob_temp.exists(), "过期条目密文必须被物理彻底擦除");
+        assert_eq!(vm.entries.len(), 1);
+        assert_eq!(vm.entries[0].id, id_keep);
+
+        // 取消自毁时间
+        let cleared = vm.set_entry_expiration(&id_keep, None).unwrap();
+        assert!(cleared.expires_at.is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_duress_password_and_decoy_vault_isolation() {
+        let base = tmp_base("duress_test");
+        let mut vm = make_test_vm(&base, "vault-duress");
+        vm.set_password("RealMaster!2026", false).unwrap();
+
+        let secret_file = base.join("top_secret.txt");
+        fs::write(&secret_file, "REAL PRIVATE KEY DATA").unwrap();
+        vm.add_files(vec![secret_file.to_string_lossy().to_string()])
+            .unwrap();
+        assert_eq!(vm.entries.len(), 1);
+
+        // 胁迫密码不能与真实主密码相同
+        assert!(vm.set_duress_password("RealMaster!2026").is_err());
+
+        // 启用胁迫密码
+        vm.set_duress_password("DuressDecoy!2026").unwrap();
+        assert!(vm.has_duress_password());
+
+        // 锁定后，使用胁迫密码解锁进入伪装空间
+        vm.lock();
+        let decoy_entries = vm.unlock("DuressDecoy!2026", false).unwrap();
+        assert!(vm.is_duress_mode);
+        assert!(!vm.has_duress_password(), "伪装态绝不能暴露已配置胁迫密码");
+        assert!(
+            !decoy_entries.iter().any(|e| e.name == "top_secret.txt"),
+            "伪装空间绝不能看到真实机密文件"
+        );
+        assert!(decoy_entries.iter().any(|e| e.name == "日常备忘录.note"));
+
+        // 在伪装空间存入日常文件，绝不污染真实库
+        let decoy_file = base.join("grocery.txt");
+        fs::write(&decoy_file, "Apples and Bread").unwrap();
+        vm.add_files(vec![decoy_file.to_string_lossy().to_string()])
+            .unwrap();
+
+        // 锁定并用真实主密码重新解锁，验证真实库毫发无损
+        vm.lock();
+        assert!(!vm.is_duress_mode);
+        let real_entries = vm.unlock("RealMaster!2026", false).unwrap();
+        assert!(!vm.is_duress_mode);
+        assert_eq!(real_entries.len(), 1);
+        assert_eq!(real_entries[0].name, "top_secret.txt");
+
+        // 清除胁迫密码后，该胁迫密码无法再解锁
+        vm.clear_duress_password().unwrap();
+        assert!(!vm.has_duress_password());
+        vm.lock();
+        assert!(vm.unlock("DuressDecoy!2026", false).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

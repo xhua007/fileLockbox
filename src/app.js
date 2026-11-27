@@ -300,16 +300,6 @@ async function switchVault(vaultId) {
     await loadVaultsInfo();
 
     if (info.exists) {
-      if (info.has_saved_password) {
-        try {
-          const entries = await invoke('unlock_with_keychain');
-          state.entries = entries;
-          if (state.currentVault) state.currentVault.is_unlocked = true;
-          showToast(`已切换至「${info.name}」并自动解锁`);
-          enterMain();
-          return;
-        } catch {}
-      }
       state.screen = 'unlock';
     } else {
       state.screen = 'setup';
@@ -360,6 +350,16 @@ async function initAutoSaveListener() {
         const list = $('#listContainer');
         if (list) renderListInto(list);
       } catch (err) { console.warn(err); }
+    });
+    await listen('vault-entries-expired', async (e) => {
+      const names = Array.isArray(e.payload) ? e.payload : [];
+      try {
+        state.entries = await invoke('list_entries');
+        if (state.screen === 'main') render();
+        if (names.length > 0) {
+          showToast(`⏳ ${names.length} 项限时条目已到期并物理销毁`, { duration: 4000 });
+        }
+      } catch {}
     });
   } catch {}
 }
@@ -1241,6 +1241,21 @@ function renderFileItem(entry) {
   if (isNote) {
     nameChildren.push(el('span', { class: 'preview-badge', style: 'margin-left:6px;font-size:10px;padding:1px 6px;' }, '机密便签'));
   }
+  if (entry.expires_at) {
+    const diffMs = entry.expires_at - Date.now();
+    let expLabel = '即将销毁';
+    if (diffMs > 0) {
+      const mins = Math.ceil(diffMs / 60000);
+      if (mins < 60) expLabel = `${mins}分钟后自毁`;
+      else if (mins < 1440) expLabel = `${Math.ceil(mins / 60)}小时后自毁`;
+      else expLabel = `${Math.ceil(mins / 1440)}天后自毁`;
+    }
+    nameChildren.push(el('span', {
+      class: 'badge-editing',
+      style: 'margin-left:6px;background:rgba(239,68,68,0.12);color:#ef4444;border-color:rgba(239,68,68,0.3);font-size:10px;padding:1px 6px;',
+      title: `到期自动物理粉碎：${formatDate(entry.expires_at)}`
+    }, `⏳ ${expLabel}`));
+  }
   if (Array.isArray(entry.tags)) {
     for (const tag of entry.tags) {
       nameChildren.push(el('span', { class: 'tag-chip' }, `#${tag}`));
@@ -1272,6 +1287,7 @@ function renderFileItem(entry) {
       mkBtn('✏️', '重命名', () => showRenameModal(entry));
     }
     mkBtn('🏷️', '编辑标签', () => showTagsModal(entry));
+    mkBtn('⏳', '设置限时自毁', () => showExpirationModal(entry));
     mkBtn('↩', '还原到原位置', () => restoreEntry(entry.id));
     mkBtn('👁', '无痕预览', () => previewOrOpenEntry(entry));
     mkBtn('⤴', '导出', () => exportEntry(entry));
@@ -2458,6 +2474,171 @@ async function showWebDavModal() {
   await renderBody();
 }
 
+// ---- ⏳ 限时自毁条目设置 ----
+function showExpirationModal(entry) {
+  const overlay = el('div', { class: 'modal-overlay' });
+  const modal = el('div', { class: 'modal', style: 'max-width: 440px;' });
+
+  const now = Date.now();
+  let selectedTs = entry.expires_at || null;
+
+  const customInput = el('input', {
+    type: 'datetime-local',
+    class: 'form-input',
+    style: 'margin-bottom:0;'
+  });
+  if (selectedTs) {
+    const dt = new Date(selectedTs - new Date().getTimezoneOffset() * 60000);
+    customInput.value = dt.toISOString().slice(0, 16);
+  }
+  customInput.addEventListener('change', () => {
+    if (customInput.value) {
+      selectedTs = new Date(customInput.value).getTime();
+      refreshBtnHighlight();
+    }
+  });
+
+  const presets = [
+    ['永久保留', null],
+    ['10 分钟后', 10 * 60 * 1000],
+    ['24 小时后', 24 * 3600 * 1000],
+    ['7 天后', 7 * 24 * 3600 * 1000],
+    ['30 天后', 30 * 24 * 3600 * 1000],
+  ];
+  const presetBtns = [];
+  const presetBox = el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;' });
+
+  const refreshBtnHighlight = () => {
+    presetBtns.forEach(({ btn, delta }) => {
+      const isPerm = delta === null && selectedTs === null;
+      btn.className = 'filter-chip' + (isPerm ? ' active' : '');
+    });
+  };
+
+  for (const [label, delta] of presets) {
+    const btn = el('button', {
+      class: 'filter-chip',
+      onclick: () => {
+        selectedTs = delta === null ? null : (Date.now() + delta);
+        if (selectedTs) {
+          const dt = new Date(selectedTs - new Date().getTimezoneOffset() * 60000);
+          customInput.value = dt.toISOString().slice(0, 16);
+        } else {
+          customInput.value = '';
+        }
+        presetBtns.forEach(x => { x.btn.className = 'filter-chip' + (x.btn === btn ? ' active' : ''); });
+      }
+    }, label);
+    presetBtns.push({ btn, delta });
+    presetBox.appendChild(btn);
+  }
+  refreshBtnHighlight();
+
+  const saveBtn = el('button', {
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      if (selectedTs && selectedTs <= Date.now()) {
+        showError('自毁时间必须晚于当前时间');
+        return;
+      }
+      try {
+        await invoke('set_entry_expiration', { id: entry.id, expiresAt: selectedTs });
+        state.entries = await invoke('list_entries');
+        overlay.remove();
+        showToast(selectedTs ? `⏳ 已设定定时自毁：${formatDate(selectedTs)}` : '已取消自毁，恢复永久保留');
+        render();
+      } catch (e) { showError('设置失败: ' + e); }
+    }
+  }, '确认设置');
+
+  modal.append(
+    el('div', { class: 'modal-title' }, '⏳ 设定限时物理自毁'),
+    el('div', { class: 'modal-desc', style: 'margin-bottom:12px;' }, `为「${entry.name.replace(/\.note$/, '')}」设置有效期。到期后将自动执行 DoD 物理级安全擦除，彻底不可恢复。`),
+    presetBox,
+    el('div', { style: 'font-size:12px;color:var(--text-secondary);margin-bottom:6px;' }, '或自定义精确自毁时间：'),
+    customInput,
+    el('div', { class: 'modal-actions' }, [
+      el('button', { class: 'btn btn-ghost', onclick: () => overlay.remove() }, '取消'),
+      saveBtn
+    ])
+  );
+  overlay.appendChild(modal);
+  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
+  document.body.appendChild(overlay);
+}
+
+// ---- 🎭 胁迫密码与伪装空间设置 ----
+async function showDuressSettingsModal() {
+  const hasDuress = await invoke('has_duress_password').catch(() => false);
+  const overlay = el('div', { class: 'modal-overlay' });
+  const modal = el('div', { class: 'modal', style: 'max-width: 460px;' });
+
+  const pw1 = el('input', { type: 'password', class: 'form-input', placeholder: '输入新胁迫密码（至少 6 位，不得与主密码相同）' });
+  const pw2 = el('input', { type: 'password', class: 'form-input', placeholder: '再次确认胁迫密码' });
+  const errDiv = el('div', { class: 'error-text' });
+
+  const saveBtn = el('button', {
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      if (!pw1.value || pw1.value.length < 6) { errDiv.textContent = '胁迫密码至少需要 6 位字符'; return; }
+      if (pw1.value !== pw2.value) { errDiv.textContent = '两次输入的胁迫密码不一致'; return; }
+      try {
+        saveBtn.disabled = true;
+        saveBtn.textContent = '初始化伪装空间中…';
+        await invoke('set_duress_password', { duressPassword: pw1.value });
+        overlay.remove();
+        showToast('🎭 胁迫密码与伪装保险箱已就绪！下次锁屏输入该密码即可无痕进入伪装空间', { duration: 4500 });
+      } catch (e) {
+        errDiv.textContent = String(e);
+        saveBtn.disabled = false;
+        saveBtn.textContent = hasDuress ? '更新胁迫密码' : '启用胁迫密码';
+      }
+    }
+  }, hasDuress ? '更新胁迫密码' : '启用胁迫密码');
+
+  const actionsRow = el('div', { class: 'modal-actions', style: 'justify-content:space-between;' });
+  if (hasDuress) {
+    actionsRow.appendChild(el('button', {
+      class: 'btn btn-danger',
+      style: 'width:auto;padding:8px 14px;',
+      onclick: async () => {
+        showConfirm('确定要关闭胁迫密码并彻底删除伪装空间中的所有示例文件吗？', async () => {
+          try {
+            await invoke('clear_duress_password');
+            overlay.remove();
+            showToast('已清除胁迫密码与伪装空间');
+          } catch (e) { showError('清除失败: ' + e); }
+        });
+      }
+    }, '关闭并清理伪装空间'));
+  } else {
+    actionsRow.appendChild(el('span', {}));
+  }
+  actionsRow.appendChild(el('div', { style: 'display:flex;gap:8px;' }, [
+    el('button', { class: 'btn btn-ghost', onclick: () => overlay.remove() }, '取消'),
+    saveBtn
+  ]));
+
+  modal.append(
+    el('div', { class: 'modal-title' }, '🎭 胁迫密码与伪装保险箱'),
+    el('div', { class: 'modal-desc', style: 'margin-bottom:12px;' },
+      (hasDuress ? '✅ 当前已启用胁迫密码保护。' : '尚未启用。') +
+      '\n在极端情况被迫输入密码时，输入「胁迫密码」将正常解锁进入一个独立的伪装空间（仅展示日常备忘或公开文件），真实保险箱在界面与内存中完全隐身无痕。'
+    ),
+    pw1,
+    pw2,
+    errDiv,
+    actionsRow
+  );
+  overlay.appendChild(modal);
+  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
+  document.body.appendChild(overlay);
+  setTimeout(() => pw1.focus(), 50);
+}
+
 window.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('drop', async e => {
     if (state.screen !== 'main') return;
@@ -2541,6 +2722,7 @@ document.addEventListener('click', e => {
     else if (action === 'open') openEntry(id);
     else if (action === 'rename') showRenameModal(entry);
     else if (action === 'tags') showTagsModal(entry);
+    else if (action === 'expiration') showExpirationModal(entry);
     else if (action === 'export-pack') showExportFlockPackModal([entry.id], entry.name);
     else if (action === 'export') exportEntry(entry);
     else if (action === 'restore') {
@@ -2596,6 +2778,7 @@ document.addEventListener('click', e => {
   if (gItem) {
     const action = gItem.dataset.action;
     if (action === 'changepw') { hideGearMenu(); showChangePasswordModal(); }
+    else if (action === 'duress-settings') { hideGearMenu(); showDuressSettingsModal(); }
     else if (action === 'toggle-biometrics') {
       state.biometricsEnabled = !state.biometricsEnabled;
       (async () => {
@@ -3047,23 +3230,6 @@ async function init() {
     state.trashRetentionDays = await invoke('get_trash_retention_days').catch(() => 30);
     const exists = state.currentVault ? state.currentVault.exists : await invoke('vault_exists');
     if (exists) {
-      if (state.hasSavedPassword) {
-        try {
-          const entries = await invoke('unlock_with_keychain');
-          state.entries = entries;
-          if (state.currentVault) state.currentVault.is_unlocked = true;
-          state.autoLockMinutes = await invoke('get_auto_lock_minutes');
-          enterMain();
-          startIdleMonitor();
-          initDragDropListener();
-          initAutoLockListener();
-          initAutoSaveListener();
-          initOperationProgressListener();
-          return;
-        } catch (e) {
-          console.warn('记住密码自动解锁失败，展示手动解锁界面:', e);
-        }
-      }
       state.screen = 'unlock';
     } else {
       state.screen = 'setup';
