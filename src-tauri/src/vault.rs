@@ -3998,6 +3998,16 @@ mod tests {
             .unwrap_err();
         assert!(blocked.contains("安全保护中"), "实际错误: {blocked}");
 
+        // 冷却期过后重置密码，应可直接锁定并用新密码解锁
+        vm.recovery_lockout_until = None;
+        vm.recovery_failed_attempts = 0;
+        vm.persist_guard();
+        let new_code = vm.recover_password(&recovery_code, "ResetMaster!2026").unwrap();
+        assert!(!new_code.is_empty());
+        vm.lock();
+        assert!(vm.unlock("OldPassword123!", false).is_err());
+        assert!(vm.unlock("ResetMaster!2026", false).is_ok());
+
         let _ = fs::remove_dir_all(&base);
     }
 
