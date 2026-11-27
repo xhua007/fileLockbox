@@ -19,6 +19,9 @@ pub struct VaultEntry {
     /// 移入回收站的时间戳（unix ms）
     #[serde(default)]
     pub deleted_at: Option<i64>,
+    /// 自定义标签列表
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// 落盘的 keyring：保存用「密码」和「恢复码」分别包装后的主密钥。
@@ -85,6 +88,9 @@ pub struct AppConfig {
     /// 是否启用 Touch ID / 生物识别快速解锁
     #[serde(default)]
     pub biometrics_enabled: Option<bool>,
+    /// 回收站自动物理粉碎保留天数（0 表示关闭自动清理，默认 30 天）
+    #[serde(default)]
+    pub trash_retention_days: Option<u32>,
 }
 
 /// 保险箱概况

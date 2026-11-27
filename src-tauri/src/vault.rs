@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use zip::{write::FileOptions, CompressionMethod, ZipWriter};
 
 use crate::models::ActiveEditSession;
@@ -56,6 +56,8 @@ pub struct VaultManager {
     pub privacy_screen_protection: bool,
     /// 是否启用 Touch ID / 生物识别快速解锁
     pub biometrics_enabled: bool,
+    /// 回收站保留天数（0 表示关闭自动物理粉碎，默认 30 天）
+    pub trash_retention_days: u32,
     /// 当前正在原地编辑的文件跟踪会话（entry_id -> ActiveEditTracking）
     pub active_edits: std::collections::HashMap<String, ActiveEditTracking>,
 }
@@ -263,6 +265,7 @@ fn store_generation_anchor(vault_id: &str, generation: u64) {
 
 const KEYRING_VERSION: u32 = 3;
 const DEFAULT_AUTO_LOCK_MINUTES: u64 = 5;
+const DEFAULT_TRASH_RETENTION_DAYS: u32 = 30;
 
 /// 原子写入文件：写入同目录下的临时文件并执行 sync_all 刷盘，再原子重命名替换目标。
 /// 避免系统崩溃或断电导致目标文件损坏或截断为 0 字节。
@@ -425,6 +428,10 @@ impl VaultManager {
             .as_ref()
             .and_then(|c| c.biometrics_enabled)
             .unwrap_or(true);
+        let trash_retention_days = app_config
+            .as_ref()
+            .and_then(|c| c.trash_retention_days)
+            .unwrap_or(DEFAULT_TRASH_RETENTION_DAYS);
 
         let profiles = load_vault_profiles(&data_base);
         let target_vault_id = app_config
@@ -471,6 +478,7 @@ impl VaultManager {
             shred_source,
             privacy_screen_protection,
             biometrics_enabled,
+            trash_retention_days,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -815,6 +823,7 @@ impl VaultManager {
         self.master_key = Some(crypto::ProtectedMasterKey::new(master_key));
         self.is_unlocked = true;
         self.touch();
+        let _ = self.purge_expired_trash();
 
         if remember {
             let _ = self.remember_device_credentials(&master_key);
@@ -1089,6 +1098,7 @@ impl VaultManager {
                     self.recovery_lockout_until = None;
                     self.persist_guard();
                     self.touch();
+                    let _ = self.purge_expired_trash();
                     return Ok(self.entries.clone());
                 }
             }
@@ -1526,6 +1536,7 @@ impl VaultManager {
                 cipher_path: item.blob_name,
                 is_deleted: false,
                 deleted_at: None,
+                tags: Vec::new(),
             };
             added.push(entry);
 
@@ -2063,6 +2074,302 @@ impl VaultManager {
         Ok(count)
     }
 
+    /// 自动物理粉碎回收站中超过保留期限（trash_retention_days）的过期条目。
+    pub fn purge_expired_trash(&mut self) -> Result<usize, String> {
+        self.require_unlocked()?;
+        if self.trash_retention_days == 0 {
+            return Ok(0);
+        }
+        let retention_ms = (self.trash_retention_days as i64) * 24 * 3600 * 1000;
+        let cutoff = Utc::now().timestamp_millis() - retention_ms;
+        let expired_ids: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.is_deleted && e.deleted_at.map(|t| t <= cutoff).unwrap_or(false))
+            .map(|e| e.id.clone())
+            .collect();
+        let count = expired_ids.len();
+        for id in &expired_ids {
+            self.delete_stored_entry(id);
+        }
+        if count > 0 {
+            self.save_index()?;
+        }
+        Ok(count)
+    }
+
+    pub fn get_trash_retention_days(&self) -> u32 {
+        self.trash_retention_days
+    }
+
+    pub fn set_trash_retention_days(&mut self, days: u32) -> Result<usize, String> {
+        self.trash_retention_days = days;
+        let mut cfg = load_config(&self.config_path).unwrap_or_default();
+        cfg.trash_retention_days = Some(days);
+        save_meta_json(&self.config_path, &cfg)?;
+        if self.is_unlocked && days > 0 {
+            return self.purge_expired_trash();
+        }
+        Ok(0)
+    }
+
+    /// 为指定条目设置自定义标签（自动去重、裁剪空白与长度限制）。
+    pub fn set_entry_tags(&mut self, id: &str, tags: Vec<String>) -> Result<VaultEntry, String> {
+        self.require_unlocked()?;
+        let mut cleaned: Vec<String> = Vec::new();
+        for raw in tags {
+            let trimmed: String = raw.trim().chars().take(24).collect();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !cleaned.iter().any(|t| t == &trimmed) {
+                cleaned.push(trimmed);
+                if cleaned.len() >= 15 {
+                    break;
+                }
+            }
+        }
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        self.entries[pos].tags = cleaned;
+        let updated = self.entries[pos].clone();
+        self.save_index()?;
+        Ok(updated)
+    }
+
+    /// 将选中的一个或多个条目打包为独立便携加密包（.flock），使用传输口令保护。
+    pub fn export_flock_pack(
+        &self,
+        ids: &[String],
+        password: &str,
+        out_path: &str,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        if ids.is_empty() {
+            return Err("请至少选择一个要分享的条目".into());
+        }
+
+        let mut zip_buf: Vec<u8> = Vec::new();
+        let mut manifest_items = Vec::new();
+        {
+            let mut zip = ZipWriter::new(std::io::Cursor::new(&mut zip_buf));
+            let opts =
+                FileOptions::<'_, ()>::default().compression_method(CompressionMethod::Deflated);
+
+            for id in ids {
+                let entry = self
+                    .entries
+                    .iter()
+                    .find(|e| &e.id == id)
+                    .ok_or_else(|| format!("条目不存在: {id}"))?;
+                let blob_path = self.data_dir.join(&entry.cipher_path);
+                let mut plain = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+
+                if entry.kind == "folder" {
+                    let mut folder_zip = zip::ZipArchive::new(std::io::Cursor::new(&plain))
+                        .map_err(|e| format!("读取文件夹归档失败: {e}"))?;
+                    for i in 0..folder_zip.len() {
+                        let mut inner = folder_zip
+                            .by_index(i)
+                            .map_err(|e| format!("读取压缩条目失败: {e}"))?;
+                        let inner_name = inner.name().to_string();
+                        if inner_name.contains("..") {
+                            continue;
+                        }
+                        let arc_name = format!("{}/{}", entry.name, inner_name);
+                        if inner.is_dir() {
+                            zip.add_directory(&arc_name, opts)
+                                .map_err(|e| format!("写入目录项失败: {e}"))?;
+                        } else {
+                            zip.start_file(&arc_name, opts)
+                                .map_err(|e| format!("写入文件项失败: {e}"))?;
+                            std::io::copy(&mut inner, &mut zip)
+                                .map_err(|e| format!("复制文件流失败: {e}"))?;
+                        }
+                    }
+                } else {
+                    let file_name = if entry.kind == "note" {
+                        format!("{}.md", entry.name.trim_end_matches(".note"))
+                    } else {
+                        entry.name.clone()
+                    };
+                    zip.start_file(&file_name, opts)
+                        .map_err(|e| format!("写入加密包条目失败: {e}"))?;
+                    zip.write_all(&plain)
+                        .map_err(|e| format!("写入加密包内容失败: {e}"))?;
+                }
+                plain.zeroize();
+
+                manifest_items.push(crate::pack::FlockPackItem {
+                    name: entry.name.clone(),
+                    kind: entry.kind.clone(),
+                    size: entry.size,
+                });
+            }
+            zip.finish().map_err(|e| format!("完成打包归档失败: {e}"))?;
+        }
+
+        let manifest = crate::pack::FlockManifest {
+            version: 1,
+            created_at: Utc::now().timestamp_millis(),
+            items: manifest_items,
+        };
+        let res =
+            crate::pack::write_flock_pack_from_zip(&zip_buf, &manifest, password, Path::new(out_path));
+        zip_buf.zeroize();
+        res
+    }
+
+    /// 将 `.flock` 独立加密包解密后直接导入当前已解锁的保险箱（零临时明文残留）。
+    pub fn import_flock_pack(
+        &mut self,
+        pack_path: &str,
+        password: &str,
+    ) -> Result<Vec<VaultEntry>, String> {
+        self.require_unlocked()?;
+        let work_dir =
+            std::env::temp_dir().join(format!("filelocker_pack_import_{}", Uuid::new_v4()));
+        ensure_temp_dir_hidden(&work_dir).map_err(|e| format!("创建隔离目录失败: {e}"))?;
+
+        let prev_shred = self.shred_source;
+        self.shred_source = true;
+        let res = (|| -> Result<Vec<VaultEntry>, String> {
+            let paths = crate::pack::extract_flock_pack_to_dir(
+                Path::new(pack_path),
+                password,
+                &work_dir,
+            )?;
+            let path_strs: Vec<String> = paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            self.add_files(path_strs)
+        })();
+        self.shred_source = prev_shred;
+
+        remove_plain_path(&work_dir);
+        res
+    }
+
+    /// 导出当前保险箱的整库加密备份包（.flockvault）。
+    pub fn export_vault_backup(&self, out_path: &str) -> Result<(), String> {
+        self.require_unlocked()?;
+        crate::pack::export_vault_backup(
+            &self.vault_dir,
+            &self.current_vault_name,
+            self.entries.len(),
+            Path::new(out_path),
+        )
+    }
+
+    /// 从 `.flockvault` 整库加密备份恢复为新的独立保险箱并自动注册到保险箱列表。
+    pub fn import_vault_backup(&mut self, backup_path: &str) -> Result<VaultInfo, String> {
+        let new_id = Uuid::new_v4().to_string();
+        let target_dir = vault_dir_for(&self.data_base, &new_id);
+        let manifest = crate::pack::import_vault_backup(Path::new(backup_path), &target_dir)?;
+
+        let mut profiles = load_vault_profiles(&self.data_base);
+        let mut final_name = manifest.vault_name.trim().to_string();
+        if final_name.is_empty() {
+            final_name = "恢复的保险箱".to_string();
+        }
+        if profiles.iter().any(|p| p.name == final_name) {
+            final_name = format!("{final_name} (恢复)");
+        }
+
+        profiles.push(VaultProfile {
+            id: new_id.clone(),
+            name: final_name.clone(),
+            created_at: Utc::now().timestamp_millis(),
+        });
+        save_vault_profiles(&self.data_base, &profiles)?;
+        self.switch_vault(&new_id)?;
+        Ok(self.get_current_vault_info())
+    }
+
+    /// 供本地 WebDAV 虚拟盘列出当前已解锁的活跃文件与便签映射名称。
+    pub fn list_webdav_entries(&self) -> Result<Vec<(String, VaultEntry)>, String> {
+        self.require_unlocked()?;
+        let mut out = Vec::new();
+        for e in &self.entries {
+            if e.is_deleted || e.kind == "folder" {
+                continue;
+            }
+            let vname = if e.kind == "note" {
+                format!("{}.md", e.name.trim_end_matches(".note"))
+            } else {
+                e.name.clone()
+            };
+            out.push((vname, e.clone()));
+        }
+        Ok(out)
+    }
+
+    /// 供 WebDAV 在内存中直接读取条目明文字节。
+    pub fn read_webdav_bytes(&self, virtual_name: &str) -> Result<(VaultEntry, Vec<u8>), String> {
+        let mk = self.require_unlocked()?;
+        let list = self.list_webdav_entries()?;
+        let (_, entry) = list
+            .into_iter()
+            .find(|(vname, _)| vname == virtual_name)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let bytes = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        Ok((entry, bytes))
+    }
+
+    /// 供 WebDAV 写入或更新文件（直接内存分块加密写回，0 明文落盘）。
+    pub fn upsert_webdav_bytes(&mut self, virtual_name: &str, data: &[u8]) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        let trimmed = virtual_name.trim();
+        if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+            return Err("非法文件名".into());
+        }
+
+        // 检查是否匹配现有活跃条目
+        let existing_id = self
+            .list_webdav_entries()?
+            .into_iter()
+            .find(|(vname, _)| vname == trimmed)
+            .map(|(_, e)| e.id);
+
+        if let Some(id) = existing_id {
+            if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+                let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+                crypto::encrypt_bytes_to_file(data, &blob_path, &mk)?;
+                self.entries[pos].size = data.len() as u64;
+                self.save_index()?;
+                return Ok(());
+            }
+        }
+
+        // 新增条目
+        create_private_dir(&self.data_dir).map_err(|e| format!("创建 data 目录失败: {e}"))?;
+        let new_id = Uuid::new_v4().to_string();
+        let blob_name = format!("{new_id}.bin");
+        let blob_path = self.data_dir.join(&blob_name);
+        crypto::encrypt_bytes_to_file(data, &blob_path, &mk)?;
+
+        let entry = VaultEntry {
+            id: new_id,
+            name: trimmed.to_string(),
+            size: data.len() as u64,
+            added_at: Utc::now().timestamp_millis(),
+            kind: "file".into(),
+            original_path: None,
+            cipher_path: blob_name,
+            is_deleted: false,
+            deleted_at: None,
+            tags: Vec::new(),
+        };
+        self.entries.push(entry);
+        self.save_index()?;
+        Ok(())
+    }
+
     /// 新建或更新机密便签（Secure Note）
     pub fn save_note(
         &mut self,
@@ -2114,6 +2421,7 @@ impl VaultManager {
                 cipher_path: blob_name,
                 is_deleted: false,
                 deleted_at: None,
+                tags: Vec::new(),
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -2265,6 +2573,7 @@ impl VaultManager {
         self.lockout_until = None;
         self.persist_guard();
         self.touch();
+        let _ = self.purge_expired_trash();
         Ok(new_recovery)
     }
 
@@ -2883,6 +3192,7 @@ mod tests {
             shred_source: true,
             privacy_screen_protection: false,
             biometrics_enabled: false,
+            trash_retention_days: 30,
             active_edits: std::collections::HashMap::new(),
         }
     }
@@ -2965,6 +3275,7 @@ mod tests {
             shred_source: true,
             privacy_screen_protection: false,
             biometrics_enabled: false,
+            trash_retention_days: 30,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -2978,6 +3289,7 @@ mod tests {
             cipher_path: "blob1.bin".into(),
             is_deleted: false,
             deleted_at: None,
+            tags: Vec::new(),
         });
         vm.save_index().unwrap();
 
@@ -3023,6 +3335,7 @@ mod tests {
             shred_source: true,
             privacy_screen_protection: false,
             biometrics_enabled: false,
+            trash_retention_days: 30,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3036,6 +3349,7 @@ mod tests {
             cipher_path: "blob.bin".into(),
             is_deleted: false,
             deleted_at: None,
+            tags: Vec::new(),
         });
         vm.save_index().unwrap();
 
@@ -3051,6 +3365,7 @@ mod tests {
             cipher_path: "blob2.bin".into(),
             is_deleted: false,
             deleted_at: None,
+            tags: Vec::new(),
         });
         vm.save_index().unwrap();
 
@@ -3101,6 +3416,7 @@ mod tests {
             shred_source: true,
             privacy_screen_protection: false,
             biometrics_enabled: false,
+            trash_retention_days: 30,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3200,6 +3516,7 @@ mod tests {
             shred_source: true,
             privacy_screen_protection: false,
             biometrics_enabled: false,
+            trash_retention_days: 30,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3252,6 +3569,7 @@ mod tests {
             shred_source: true,
             privacy_screen_protection: false,
             biometrics_enabled: false,
+            trash_retention_days: 30,
             active_edits: std::collections::HashMap::new(),
         };
 
@@ -3762,6 +4080,202 @@ mod tests {
         let preview = vm.read_entry_preview(&note_entry.id).unwrap();
         assert_eq!(preview.kind, "text");
         assert_eq!(preview.text_content.unwrap(), updated_body);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_entry_tags_and_trash_auto_purge() {
+        let base = tmp_base("tags_purge_test");
+        let mut vm = make_test_vm(&base, "vault-tags");
+        vm.master_key = Some(crypto::ProtectedMasterKey::new([10u8; 32]));
+        vm.is_unlocked = true;
+
+        let f1 = base.join("passport.jpg");
+        let f2 = base.join("old_tmp.txt");
+        fs::write(&f1, "passport binary").unwrap();
+        fs::write(&f2, "expired trash data").unwrap();
+
+        let added = vm
+            .add_files(vec![
+                f1.to_string_lossy().to_string(),
+                f2.to_string_lossy().to_string(),
+            ])
+            .unwrap();
+        let id1 = added[0].id.clone();
+        let id2 = added[1].id.clone();
+
+        // 1. 验证自定义标签设置（去重、裁剪空白）
+        let tagged = vm
+            .set_entry_tags(
+                &id1,
+                vec![
+                    " 证件 ".into(),
+                    "重要".into(),
+                    "证件".into(),
+                    "   ".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(tagged.tags, vec!["证件", "重要"]);
+
+        // 2. 模拟 id2 在 35 天前被移入回收站
+        vm.move_to_trash(&[id2.clone()]).unwrap();
+        let old_ts = Utc::now().timestamp_millis() - 35 * 24 * 3600 * 1000;
+        if let Some(e) = vm.entries.iter_mut().find(|e| e.id == id2) {
+            e.deleted_at = Some(old_ts);
+        }
+        let blob2 = vm
+            .data_dir
+            .join(&vm.entries.iter().find(|e| e.id == id2).unwrap().cipher_path);
+        assert!(blob2.exists());
+
+        // 3. 当保留天数设为 0（关闭自动清理）时不应误删
+        assert_eq!(vm.set_trash_retention_days(0).unwrap(), 0);
+        assert!(blob2.exists());
+
+        // 4. 设为 30 天后，应自动物理粉碎过期的 id2，同时保留 id1
+        let purged = vm.set_trash_retention_days(30).unwrap();
+        assert_eq!(purged, 1);
+        assert!(!blob2.exists());
+        assert_eq!(vm.entries.len(), 1);
+        assert_eq!(vm.entries[0].id, id1);
+        assert_eq!(vm.entries[0].tags, vec!["证件", "重要"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_flock_pack_export_and_import_roundtrip() {
+        let base = tmp_base("flock_pack_test");
+        let mut src_vm = make_test_vm(&base, "vault-src");
+        src_vm.master_key = Some(crypto::ProtectedMasterKey::new([11u8; 32]));
+        src_vm.is_unlocked = true;
+
+        let f1 = base.join("contract.txt");
+        fs::write(&f1, "Confidential Contract Payload 2026").unwrap();
+        let added = src_vm
+            .add_files(vec![f1.to_string_lossy().to_string()])
+            .unwrap();
+        let note = src_vm
+            .save_note(None, "KeyNote", "API_KEY=secret_xyz")
+            .unwrap();
+
+        let pack_file = base.join("share_bundle.flock");
+        src_vm
+            .export_flock_pack(
+                &[added[0].id.clone(), note.id.clone()],
+                "SharePass#2026",
+                &pack_file.to_string_lossy(),
+            )
+            .unwrap();
+        assert!(pack_file.exists());
+
+        // 错误口令必须被拒绝
+        assert!(crate::pack::inspect_flock_pack(&pack_file, "WrongPass").is_err());
+
+        // 正确口令应可读出清单
+        let mf = crate::pack::inspect_flock_pack(&pack_file, "SharePass#2026").unwrap();
+        assert_eq!(mf.items.len(), 2);
+
+        // 解压到本地目录验证
+        let extract_dir = base.join("extracted");
+        crate::pack::extract_flock_pack_to_dir(&pack_file, "SharePass#2026", &extract_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(extract_dir.join("contract.txt")).unwrap(),
+            "Confidential Contract Payload 2026"
+        );
+        assert_eq!(
+            fs::read_to_string(extract_dir.join("KeyNote.md")).unwrap(),
+            "API_KEY=secret_xyz"
+        );
+
+        // 直接导入另一个保险箱
+        let mut dst_vm = make_test_vm(&base, "vault-dst");
+        dst_vm.master_key = Some(crypto::ProtectedMasterKey::new([12u8; 32]));
+        dst_vm.is_unlocked = true;
+        let imported = dst_vm
+            .import_flock_pack(&pack_file.to_string_lossy(), "SharePass#2026")
+            .unwrap();
+        assert_eq!(imported.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_vault_backup_export_and_restore() {
+        let base = tmp_base("vault_backup_test");
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("MasterBackup!999", false).unwrap();
+
+        let f1 = base.join("ledger.txt");
+        fs::write(&f1, "Ledger Balance: 10000").unwrap();
+        let added = vm
+            .add_files(vec![f1.to_string_lossy().to_string()])
+            .unwrap();
+        let entry_id = added[0].id.clone();
+
+        let backup_file = base.join("backup.flockvault");
+        vm.export_vault_backup(&backup_file.to_string_lossy())
+            .unwrap();
+        assert!(backup_file.exists());
+
+        // 篡改备份文件尾部字节，SHA-256 校验必须失败
+        let tampered_file = base.join("tampered.flockvault");
+        let mut raw = fs::read(&backup_file).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        fs::write(&tampered_file, &raw).unwrap();
+        let restore_dir_bad = base.join("bad_restore");
+        assert!(crate::pack::import_vault_backup(&tampered_file, &restore_dir_bad).is_err());
+
+        // 在干净的目标保险箱管理器上完整恢复
+        let base2 = tmp_base("vault_backup_target");
+        let mut vm2 = make_test_vm(&base2, "default");
+        let restored_info = vm2
+            .import_vault_backup(&backup_file.to_string_lossy())
+            .unwrap();
+        assert!(!restored_info.is_unlocked);
+
+        // 使用原保险箱密码成功解锁并读出原数据
+        let entries = vm2.unlock("MasterBackup!999", false).unwrap();
+        assert_eq!(entries.len(), 1);
+        let preview = vm2.read_entry_preview(&entry_id).unwrap();
+        assert_eq!(preview.text_content.unwrap(), "Ledger Balance: 10000");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn test_webdav_drive_startup_and_rw_lifecycle() {
+        use std::sync::{Arc, Mutex};
+        let base = tmp_base("webdav_test");
+        let mut vm = make_test_vm(&base, "vault-dav");
+        vm.master_key = Some(crypto::ProtectedMasterKey::new([13u8; 32]));
+        vm.is_unlocked = true;
+
+        let shared_vm = Arc::new(Mutex::new(vm));
+        let mut dav = crate::webdav::WebDavManager::default();
+        let st = dav.start(shared_vm.clone()).unwrap();
+        assert!(st.running);
+        assert!(st.port > 0);
+        assert!(st.url.starts_with("http://filelocker:"));
+
+        // 验证通过 WebDAV 内存接口写入、读取和更新
+        {
+            let mut v = shared_vm.lock().unwrap();
+            v.upsert_webdav_bytes("hello.txt", b"first version").unwrap();
+            let (_, bytes) = v.read_webdav_bytes("hello.txt").unwrap();
+            assert_eq!(bytes, b"first version");
+
+            v.upsert_webdav_bytes("hello.txt", b"updated via dav").unwrap();
+            let (_, bytes2) = v.read_webdav_bytes("hello.txt").unwrap();
+            assert_eq!(bytes2, b"updated via dav");
+        }
+
+        dav.stop();
+        assert!(!dav.status().running);
 
         let _ = fs::remove_dir_all(&base);
     }

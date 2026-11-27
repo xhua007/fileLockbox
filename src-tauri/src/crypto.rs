@@ -450,7 +450,7 @@ where
     encrypt_reader_to_writer(reader, total_src_len, writer, key, on_progress)
 }
 
-fn encrypt_reader_to_writer<R, W, F>(
+pub fn encrypt_reader_to_writer<R, W, F>(
     mut reader: R,
     total_src_len: u64,
     mut writer: W,
@@ -736,6 +736,120 @@ pub fn decrypt_file_to_bytes(cipher_path: &Path, key: &[u8; KEY_LEN]) -> Result<
     decrypt(&cipher_all, key)
 }
 
+/// 从任意已定位到分块流起点的 `Read` 读取并解密为字节向量（供 `.flock` 等自包含格式复用）。
+pub fn decrypt_chunk_stream_from_reader<R: Read>(
+    mut reader: R,
+    stream_len: u64,
+    key: &[u8; KEY_LEN],
+) -> Result<Vec<u8>, String> {
+    if stream_len < 16 {
+        return Err("加密流数据损坏：长度不足".into());
+    }
+    let mut header = [0u8; 16];
+    reader
+        .read_exact(&mut header)
+        .map_err(|e| format!("读取分块流头部失败: {e}"))?;
+    if &header[..12] != CHUNK_MAGIC && &header[..12] != CHUNK_MAGIC_V1 {
+        return Err("无效的加密分块流格式".into());
+    }
+    let (is_v2, max_chunk_len) = parse_chunk_header(&header, stream_len)?;
+    let chunk_size = if is_v2 {
+        parse_v2_chunk_size(&header)?
+    } else {
+        0
+    };
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
+    let mut out = Vec::new();
+    let mut chunk_index: u64 = 0;
+
+    loop {
+        let chunk = read_chunk(&mut reader, max_chunk_len)?;
+        let aad = if is_v2 {
+            Some(chunk_aad(chunk_size, chunk_index, chunk.is_last))
+        } else {
+            None
+        };
+        let plain = decrypt_chunk(
+            &cipher,
+            &chunk.nonce_bytes,
+            &chunk.cipher_buf,
+            aad.as_ref().map(|a| a.as_slice()).unwrap_or(&[]),
+        )?;
+        out.extend_from_slice(&plain);
+        chunk_index += 1;
+        if chunk.is_last {
+            break;
+        }
+    }
+
+    ensure_stream_end(&mut reader)?;
+    Ok(out)
+}
+
+/// 使用密码学安全随机数生成器（CSPRNG）生成高强度随机密码。
+pub fn generate_secure_password(
+    length: usize,
+    upper: bool,
+    lower: bool,
+    digits: bool,
+    symbols: bool,
+    exclude_ambiguous: bool,
+) -> Result<String, String> {
+    use rand::seq::SliceRandom;
+    use rand::Rng;
+
+    let target_len = length.clamp(8, 64);
+    let filter_ambiguous = |chars: &[u8]| -> Vec<u8> {
+        if exclude_ambiguous {
+            chars
+                .iter()
+                .copied()
+                .filter(|c| !matches!(c, b'0' | b'O' | b'o' | b'1' | b'l' | b'I'))
+                .collect()
+        } else {
+            chars.to_vec()
+        }
+    };
+
+    let mut groups: Vec<Vec<u8>> = Vec::new();
+    if upper {
+        groups.push(filter_ambiguous(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+    }
+    if lower {
+        groups.push(filter_ambiguous(b"abcdefghijklmnopqrstuvwxyz"));
+    }
+    if digits {
+        groups.push(filter_ambiguous(b"0123456789"));
+    }
+    if symbols {
+        groups.push(b"!@#$%^&*()-_=+[]{};:,.<>?".to_vec());
+    }
+
+    groups.retain(|g| !g.is_empty());
+    if groups.is_empty() {
+        return Err("请至少选择一种字符类型".into());
+    }
+
+    let pool: Vec<u8> = groups.iter().flatten().copied().collect();
+    let mut rng = rand::thread_rng();
+    let mut result: Vec<u8> = Vec::with_capacity(target_len);
+
+    // 保证每种被勾选的字符类型至少包含 1 个字符
+    for g in &groups {
+        if result.len() < target_len {
+            let idx = rng.gen_range(0..g.len());
+            result.push(g[idx]);
+        }
+    }
+    while result.len() < target_len {
+        let idx = rng.gen_range(0..pool.len());
+        result.push(pool[idx]);
+    }
+
+    result.shuffle(&mut rng);
+    String::from_utf8(result).map_err(|e| format!("密码编码失败: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,5 +1121,23 @@ mod tests {
         // 错误密钥应校验失败
         let wrong_key = b"wrong_secret_key_99999";
         assert!(!verify_hmac_sha256(wrong_key, data, &mac));
+    }
+
+    #[test]
+    fn test_generate_secure_password() {
+        // 基本长度与排除易混淆字符校验
+        for _ in 0..10 {
+            let p = generate_secure_password(20, true, true, true, true, true).unwrap();
+            assert_eq!(p.len(), 20);
+            assert!(p.chars().any(|c| c.is_ascii_uppercase()));
+            assert!(p.chars().any(|c| c.is_ascii_lowercase()));
+            assert!(p.chars().any(|c| c.is_ascii_digit()));
+            assert!(p.chars().any(|c| !c.is_ascii_alphanumeric()));
+            for amb in ['0', 'O', 'o', '1', 'l', 'I'] {
+                assert!(!p.contains(amb), "不应包含易混淆字符 {amb}: {p}");
+            }
+        }
+        // 未选任何字符集应报错
+        assert!(generate_secure_password(16, false, false, false, false, false).is_err());
     }
 }

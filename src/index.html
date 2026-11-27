@@ -632,9 +632,110 @@
     box-shadow: 0 4px 12px rgba(0,0,0,0.15);
     animation: toast-in 0.3s ease-out;
     pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
   }
   .toast.error { background: rgba(255, 59, 48, 0.95); }
+  .toast-action-btn {
+    background: rgba(255, 255, 255, 0.25);
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    color: #fff;
+    border-radius: 12px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 0.15s;
+  }
+  .toast-action-btn:hover { background: rgba(255, 255, 255, 0.38); }
   @keyframes toast-in { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:translateY(0); } }
+
+  /* 筛选与标签胶囊栏 */
+  .filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 16px;
+    border-bottom: 1px solid var(--border-light);
+    background: var(--bg);
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+  .filter-bar::-webkit-scrollbar { display: none; }
+  .filter-chip {
+    padding: 3px 10px;
+    border-radius: 14px;
+    border: 1px solid var(--border-light);
+    background: var(--bg-secondary);
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+    font-family: inherit;
+    transition: all 0.15s;
+  }
+  .filter-chip:hover { color: var(--text); border-color: var(--border); }
+  .filter-chip.active {
+    background: var(--selected);
+    color: var(--primary);
+    border-color: var(--primary);
+    font-weight: 500;
+  }
+  .filter-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border-light);
+    margin: 0 4px;
+    flex-shrink: 0;
+  }
+  .tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 10px;
+    background: rgba(0, 122, 255, 0.1);
+    color: var(--primary);
+    margin-left: 6px;
+    font-weight: 500;
+  }
+  .tag-chip-remove {
+    cursor: pointer;
+    opacity: 0.7;
+    font-weight: bold;
+  }
+  .tag-chip-remove:hover { opacity: 1; }
+  .pw-gen-panel {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-light);
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 10px;
+    font-size: 12px;
+  }
+  .pw-gen-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .pw-gen-output {
+    font-family: monospace;
+    font-size: 13px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    flex: 1;
+    word-break: break-all;
+    user-select: all;
+    -webkit-user-select: all;
+  }
 
   .modal-overlay {
     position: fixed;
@@ -1058,6 +1159,8 @@
   <div class="context-menu-item" data-action="edit">⚡ 原地编辑（自动同步）</div>
   <div class="context-menu-item" data-action="open">📂 在系统应用中打开…</div>
   <div class="context-menu-item" data-action="rename">✏️ 重命名…</div>
+  <div class="context-menu-item" data-action="tags">🏷️ 编辑标签…</div>
+  <div class="context-menu-item" data-action="export-pack">📦 打包为 .flock 分享包…</div>
   <div class="context-menu-item" data-action="export">⤴ 导出</div>
   <div class="context-menu-item" data-action="restore">↩ 还原到原位置</div>
   <div class="context-menu-sep"></div>
@@ -1082,6 +1185,16 @@
       <div class="submenu-item" data-val="30">30 分钟</div>
     </div>
   </div>
+  <div class="dropdown-item has-submenu" data-action="trash-retention">
+    <span>🧹 回收站自动粉碎</span>
+    <span class="dropdown-submenu-indicator">◀</span>
+    <div class="submenu" id="trashRetentionSubmenu">
+      <div class="submenu-item" data-days="0">关闭（手动清空）</div>
+      <div class="submenu-item" data-days="7">7 天后粉碎</div>
+      <div class="submenu-item" data-days="30">30 天后粉碎</div>
+      <div class="submenu-item" data-days="90">90 天后粉碎</div>
+    </div>
+  </div>
   <div class="dropdown-item" data-action="shred-temp">🧹 清理所有临时预览文件</div>
   <div class="dropdown-item" data-action="forget-pw">🔑 忘记已记住的密码</div>
   <div class="menu-sep"></div>
@@ -1092,14 +1205,18 @@
   <div class="dropdown-item" data-action="add-files">📄 添加文件…</div>
   <div class="dropdown-item" data-action="add-folders">📁 添加文件夹…</div>
   <div class="dropdown-item" data-action="add-note">📝 新建机密便签…</div>
+  <div class="menu-sep"></div>
+  <div class="dropdown-item" data-action="import-pack">📦 打开 / 导入 .flock 加密包…</div>
 </div>
 
 <!-- 保险箱切换菜单 -->
-<div class="dropdown-menu" id="vaultMenu" style="min-width: 220px;">
+<div class="dropdown-menu" id="vaultMenu" style="min-width: 240px;">
   <div id="vaultListItems"></div>
   <div class="menu-sep"></div>
   <div class="dropdown-item" data-action="create-vault">＋ 新建保险箱…</div>
   <div class="dropdown-item" data-action="rename-vault">✏️ 重命名当前保险箱…</div>
+  <div class="dropdown-item" data-action="export-vault-backup">📤 导出整库备份 (.flockvault)…</div>
+  <div class="dropdown-item" data-action="import-vault-backup">📥 从备份包恢复保险箱…</div>
   <div class="dropdown-item danger" data-action="delete-vault">🗑 删除当前保险箱…</div>
 </div>
 

@@ -3,9 +3,11 @@ pub mod crypto;
 pub mod fs;
 pub mod keychain;
 pub mod models;
+pub mod pack;
 pub mod vault;
+pub mod webdav;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -13,7 +15,8 @@ use tauri_plugin_dialog::DialogExt;
 use crate::models::{ActiveEditSession, CreateVaultResult, VaultEntry, VaultInfo};
 use crate::vault::VaultManager;
 
-type VaultState = Mutex<VaultManager>;
+type VaultState = Arc<Mutex<VaultManager>>;
+type WebDavState = Mutex<webdav::WebDavManager>;
 
 // ---------- Tauri Commands ----------
 
@@ -43,7 +46,10 @@ fn unlock(
 }
 
 #[tauri::command]
-fn lock(state: State<VaultState>) -> Result<(), String> {
+fn lock(state: State<VaultState>, webdav_state: State<WebDavState>) -> Result<(), String> {
+    if let Ok(mut wd) = webdav_state.lock() {
+        wd.stop();
+    }
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     v.lock();
     Ok(())
@@ -188,7 +194,14 @@ fn unlock_with_biometrics(state: State<VaultState>) -> Result<Vec<VaultEntry>, S
 
 /// 老板键 / 防窥急救锁：立即清空内存主密钥回归锁定态，并隐藏主窗口
 #[tauri::command]
-fn panic_lock(app: tauri::AppHandle, state: State<VaultState>) -> Result<(), String> {
+fn panic_lock(
+    app: tauri::AppHandle,
+    state: State<VaultState>,
+    webdav_state: State<WebDavState>,
+) -> Result<(), String> {
+    if let Ok(mut wd) = webdav_state.lock() {
+        wd.stop();
+    }
     {
         let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
         v.lock();
@@ -367,6 +380,140 @@ fn save_note(
 fn read_note(id: String, state: State<VaultState>) -> Result<String, String> {
     let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     v.read_note(&id)
+}
+
+#[tauri::command]
+fn set_entry_tags(
+    id: String,
+    tags: Vec<String>,
+    state: State<VaultState>,
+) -> Result<models::VaultEntry, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_entry_tags(&id, tags)
+}
+
+#[tauri::command]
+fn get_trash_retention_days(state: State<VaultState>) -> u32 {
+    state
+        .lock()
+        .map(|v| v.get_trash_retention_days())
+        .unwrap_or(30)
+}
+
+#[tauri::command]
+fn set_trash_retention_days(days: u32, state: State<VaultState>) -> Result<usize, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_trash_retention_days(days)
+}
+
+#[tauri::command]
+fn generate_secure_password(
+    length: usize,
+    upper: bool,
+    lower: bool,
+    digits: bool,
+    symbols: bool,
+    exclude_ambiguous: bool,
+) -> Result<String, String> {
+    crypto::generate_secure_password(length, upper, lower, digits, symbols, exclude_ambiguous)
+}
+
+#[tauri::command]
+fn export_flock_pack(
+    ids: Vec<String>,
+    password: String,
+    out_path: String,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_flock_pack(&ids, &password, &out_path)
+}
+
+#[tauri::command]
+fn inspect_flock_pack(pack_path: String, password: String) -> Result<pack::FlockManifest, String> {
+    pack::inspect_flock_pack(std::path::Path::new(&pack_path), &password)
+}
+
+#[tauri::command]
+fn extract_flock_pack_to_dir(
+    pack_path: String,
+    password: String,
+    target_dir: String,
+) -> Result<usize, String> {
+    let paths = pack::extract_flock_pack_to_dir(
+        std::path::Path::new(&pack_path),
+        &password,
+        std::path::Path::new(&target_dir),
+    )?;
+    Ok(paths.len())
+}
+
+#[tauri::command]
+fn import_flock_pack(
+    pack_path: String,
+    password: String,
+    state: State<VaultState>,
+) -> Result<Vec<VaultEntry>, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.import_flock_pack(&pack_path, &password)
+}
+
+#[tauri::command]
+fn export_vault_backup(out_path: String, state: State<VaultState>) -> Result<(), String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_vault_backup(&out_path)
+}
+
+#[tauri::command]
+fn import_vault_backup(
+    backup_path: String,
+    state: State<VaultState>,
+    webdav_state: State<WebDavState>,
+) -> Result<VaultInfo, String> {
+    if let Ok(mut wd) = webdav_state.lock() {
+        wd.stop();
+    }
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.import_vault_backup(&backup_path)
+}
+
+#[tauri::command]
+fn start_webdav_drive(
+    state: State<VaultState>,
+    webdav_state: State<WebDavState>,
+) -> Result<webdav::WebDavStatus, String> {
+    let mut wd = webdav_state
+        .lock()
+        .map_err(|e| format!("虚拟盘锁已被污染: {e}"))?;
+    wd.start(state.inner().clone())
+}
+
+#[tauri::command]
+fn stop_webdav_drive(webdav_state: State<WebDavState>) -> Result<(), String> {
+    let mut wd = webdav_state
+        .lock()
+        .map_err(|e| format!("虚拟盘锁已被污染: {e}"))?;
+    wd.stop();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_webdav_status(webdav_state: State<WebDavState>) -> webdav::WebDavStatus {
+    webdav_state
+        .lock()
+        .map(|wd| wd.status())
+        .unwrap_or(webdav::WebDavStatus {
+            running: false,
+            port: 0,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+        })
+}
+
+#[tauri::command]
+fn mount_webdav_drive(url: String) -> Result<(), String> {
+    webdav::mount_macos_drive(&url)
 }
 
 #[tauri::command]
@@ -827,7 +974,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Mutex::new(VaultManager::new()))
+        .manage(Arc::new(Mutex::new(VaultManager::new())))
+        .manage(Mutex::new(webdav::WebDavManager::default()))
         .setup(|app| {
             // 系统托盘常驻与菜单初始化
             let tray_menu = tauri::menu::MenuBuilder::new(app)
@@ -852,6 +1000,10 @@ pub fn run() {
                             }
                         }
                         "boss_lock" => {
+                            let wd_state = app.state::<WebDavState>();
+                            if let Ok(mut wd) = wd_state.lock() {
+                                wd.stop();
+                            }
                             let state = app.state::<VaultState>();
                             if let Ok(mut v) = state.lock() {
                                 v.lock();
@@ -862,6 +1014,10 @@ pub fn run() {
                             }
                         }
                         "quit" => {
+                            let wd_state = app.state::<WebDavState>();
+                            if let Ok(mut wd) = wd_state.lock() {
+                                wd.stop();
+                            }
                             let state = app.state::<VaultState>();
                             if let Ok(mut v) = state.lock() {
                                 v.lock();
@@ -924,6 +1080,10 @@ pub fn run() {
                         result
                     };
                     if was_unlocked && !unlocked {
+                        let wd_state = handle.state::<WebDavState>();
+                        if let Ok(mut wd) = wd_state.lock() {
+                            wd.stop();
+                        }
                         let _ = handle.emit("vault-auto-locked", ());
                     }
                     was_unlocked = unlocked;
@@ -982,6 +1142,10 @@ pub fn run() {
             empty_trash,
             save_note,
             read_note,
+            set_entry_tags,
+            get_trash_retention_days,
+            set_trash_retention_days,
+            generate_secure_password,
             change_password,
             recover_password,
             temporary_export_url,
@@ -1010,6 +1174,16 @@ pub fn run() {
             set_biometrics_enabled,
             unlock_with_biometrics,
             panic_lock,
+            export_flock_pack,
+            inspect_flock_pack,
+            extract_flock_pack_to_dir,
+            import_flock_pack,
+            export_vault_backup,
+            import_vault_backup,
+            start_webdav_drive,
+            stop_webdav_drive,
+            get_webdav_status,
+            mount_webdav_drive,
         ])
         .on_window_event(|window, event| {
             match event {
@@ -1037,7 +1211,12 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
-                    if let Some(state) = window.try_state::<Mutex<VaultManager>>() {
+                    if let Some(wd_state) = window.try_state::<WebDavState>() {
+                        if let Ok(mut wd) = wd_state.lock() {
+                            wd.stop();
+                        }
+                    }
+                    if let Some(state) = window.try_state::<VaultState>() {
                         if let Ok(mut v) = state.lock() {
                             v.lock();
                         }
