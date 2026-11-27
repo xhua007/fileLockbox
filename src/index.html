@@ -364,11 +364,13 @@
   .sort-bar {
     display: flex;
     align-items: center;
-    padding: 8px 16px;
+    height: 44px;
+    padding: 0 16px;
     border-bottom: 1px solid var(--border-light);
     gap: 10px;
     background: var(--bg);
     font-size: 13px;
+    flex-shrink: 0;
   }
   .sort-label { color: var(--text-secondary); margin-right: 4px; }
   .seg-group {
@@ -656,8 +658,9 @@
   .filter-bar {
     display: flex;
     align-items: center;
+    height: 38px;
     gap: 6px;
-    padding: 6px 16px;
+    padding: 0 16px;
     border-bottom: 1px solid var(--border-light);
     background: var(--bg);
     overflow-x: auto;

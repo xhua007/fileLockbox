@@ -984,13 +984,20 @@ function renderMain() {
     el('span', {}, `${totalCount} 个项目 · 已用 ${formatSize(totalBytes)}`)
   ]);
 
-  // 快捷类型与自定义标签筛选栏（仅在“全部文件”视图且存在活跃条目时显示）
+  // 快捷类型与自定义标签筛选栏（在“全部文件”与“回收站”切换时保持等高稳定，避免布局抖动）
   const filterBar = el('div', {
     class: 'filter-bar',
     id: 'filterBar',
-    style: (!isTrash && activeCount > 0) ? '' : 'display:none;'
+    style: (isTrash || activeCount > 0) ? '' : 'display:none;'
   });
-  if (!isTrash && activeCount > 0) {
+  if (isTrash) {
+    const retentionText = state.trashRetentionDays > 0
+      ? `超过 ${state.trashRetentionDays} 天将自动物理粉碎`
+      : '当前为手动清空模式（可在设置中开启定时自动粉碎）';
+    filterBar.appendChild(el('span', {
+      style: 'font-size: 12px; color: var(--text-secondary); white-space: nowrap;'
+    }, `🗑 回收站中的文件仍保持强加密保护 · ${retentionText}`));
+  } else if (activeCount > 0) {
     const typeDefs = [
       ['all', '全部'],
       ['note', '📝 便签'],
