@@ -52,6 +52,7 @@ const state = {
   currentFolderId: null,
   thumbCache: new Map(), // 纯内存缩略图缓存（锁屏瞬间彻底清零，绝不落盘）
   internalDragging: false,
+  stripExifOnImport: false,
 };
 
 function hidePrivacyOverlay() {
@@ -126,10 +127,10 @@ function getCategory(item) {
   const name = String(item || '');
   const ext = (name.split('.').pop() || '').toLowerCase();
   if (ext === 'note') return '便签';
-  if (['jpg','jpeg','png','gif','bmp','webp','svg','heic','tiff','ico'].includes(ext)) return '图片';
+  if (['jpg','jpeg','png','gif','bmp','webp','svg','heic','heif','tif','tiff','ico'].includes(ext)) return '图片';
   if (['mp4','mov','avi','mkv','flv','wmv','webm','m4v'].includes(ext)) return '视频';
   if (['mp3','wav','flac','aac','ogg','m4a','wma'].includes(ext)) return '音频';
-  if (['pdf','doc','docx','xls','xlsx','ppt','pptx','txt','rtf','md','pages','numbers','key'].includes(ext)) return '文档';
+  if (['pdf','doc','docx','xls','xlsx','ppt','pptx','txt','rtf','md','markdown','csv','tsv','pages','numbers','key'].includes(ext)) return '文档';
   if (['zip','rar','7z','tar','gz','bz2'].includes(ext)) return '压缩包';
   if (['js','ts','jsx','tsx','py','java','c','cpp','h','rs','go','swift','html','css','json','xml','yml','yaml'].includes(ext)) return '代码';
   return '其他';
@@ -815,6 +816,7 @@ function enterMain() {
       state.activeEdits = new Set(edits.map(x => x.entry_id));
       state.privacyScreenProtection = await invoke('get_privacy_screen_protection');
       state.shredSourceEnabled = await invoke('get_shred_source');
+      state.stripExifOnImport = await invoke('get_strip_exif_on_import').catch(() => false);
       state.biometricsAvailable = await invoke('is_biometrics_available').catch(() => false);
       state.biometricsEnabled = await invoke('get_biometrics_enabled').catch(() => true);
       render();
@@ -1018,6 +1020,10 @@ function renderMain() {
         class: 'btn btn-outline',
         onclick: () => showMoveFolderModal(Array.from(state.selectedIds))
       }, '📂 移动到…'),
+      el('button', {
+        class: 'btn btn-outline',
+        onclick: () => showCrossVaultMoveModal(Array.from(state.selectedIds))
+      }, '🔀 跨库迁移…'),
       el('button', { class: 'btn btn-danger', onclick: moveSelectedToTrash }, '🗑 移入回收站'),
       el('button', {
         class: 'btn btn-outline',
@@ -1335,10 +1341,9 @@ function renderListInto(container) {
         const task = thumbQueue.shift();
         if (!task || !task.img.isConnected) continue;
         thumbRunning++;
-        invoke('read_entry_preview', { id: task.entry.id })
-          .then(data => {
-            if (data && data.kind === 'image' && data.data_base64) {
-              const url = `data:${data.mime_type};base64,${data.data_base64}`;
+        invoke('read_entry_thumbnail', { id: task.entry.id })
+          .then(url => {
+            if (typeof url === 'string' && url) {
               state.thumbCache.set(task.entry.id, url);
               if (task.img.isConnected) {
                 task.img.src = url;
@@ -1488,7 +1493,7 @@ function renderGridCard(entry, observer, thumbQueue) {
   if (isVdir) {
     const childCount = countFolderChildren(entry.id);
     thumbArea.appendChild(el('div', { class: 'grid-folder-badge' }, `${childCount} 项`));
-  } else if (category === '图片' && entry.size <= 30 * 1024 * 1024) {
+  } else if (category === '图片' && entry.size <= 40 * 1024 * 1024) {
     const img = el('img', { alt: entry.name, style: 'opacity:0;position:absolute;inset:0;' });
     thumbArea.appendChild(img);
     const cached = state.thumbCache.get(entry.id);
@@ -2072,15 +2077,64 @@ function showPreviewModal(initialPreviewData, initialEntry) {
       applyImgTransform();
       bodyEl.appendChild(currentImgEl);
     } else if (previewData.kind === 'text') {
-      bodyEl.appendChild(el('pre', { class: 'preview-text' }, previewData.text_content || ''));
+      const lowerName = entry.name.toLowerCase();
+      const rawText = previewData.text_content || '';
+      if (lowerName.endsWith('.csv') || lowerName.endsWith('.tsv')) {
+        const delim = lowerName.endsWith('.tsv') ? '\t' : ',';
+        const tableEl = buildDelimitedTablePreview(rawText, delim);
+        if (tableEl) {
+          let showRaw = false;
+          const preEl = el('pre', { class: 'preview-text', style: 'display:none;' }, rawText);
+          const wrap = el('div', { style: 'width:100%;height:100%;display:flex;flex-direction:column;gap:8px;' }, [
+            el('div', { style: 'display:flex;justify-content:flex-end;' }, [
+              el('button', {
+                class: 'btn btn-ghost',
+                style: 'padding:3px 10px;font-size:12px;width:auto;',
+                onclick: e => {
+                  showRaw = !showRaw;
+                  tableEl.style.display = showRaw ? 'none' : '';
+                  preEl.style.display = showRaw ? '' : 'none';
+                  e.target.textContent = showRaw ? '📊 切换表格视图' : '</> 查看 CSV 原文';
+                }
+              }, '</> 查看 CSV 原文')
+            ]),
+            el('div', { style: 'flex:1;min-height:0;' }, [tableEl, preEl])
+          ]);
+          bodyEl.appendChild(wrap);
+        } else {
+          bodyEl.appendChild(el('pre', { class: 'preview-text' }, rawText));
+        }
+      } else if (lowerName.endsWith('.md') || lowerName.endsWith('.markdown')) {
+        let showRawMd = false;
+        const mdEl = buildSafeMarkdownPreview(rawText);
+        const preEl = el('pre', { class: 'preview-text', style: 'display:none;' }, rawText);
+        const wrap = el('div', { style: 'width:100%;height:100%;display:flex;flex-direction:column;gap:8px;' }, [
+          el('div', { style: 'display:flex;justify-content:flex-end;' }, [
+            el('button', {
+              class: 'btn btn-ghost',
+              style: 'padding:3px 10px;font-size:12px;width:auto;',
+              onclick: e => {
+                showRawMd = !showRawMd;
+                mdEl.style.display = showRawMd ? 'none' : '';
+                preEl.style.display = showRawMd ? '' : 'none';
+                e.target.textContent = showRawMd ? '👁 切换排版视图' : '</> 查看 Markdown 原文';
+              }
+            }, '</> 查看 Markdown 原文')
+          ]),
+          el('div', { style: 'flex:1;min-height:0;' }, [mdEl, preEl])
+        ]);
+        bodyEl.appendChild(wrap);
+      } else {
+        bodyEl.appendChild(el('pre', { class: 'preview-text' }, rawText));
+      }
     } else if (previewData.kind === 'pdf') {
-      const src = `data:application/pdf;base64,${previewData.data_base64}`;
+      const src = previewData.stream_url || `data:application/pdf;base64,${previewData.data_base64}`;
       bodyEl.appendChild(el('iframe', { class: 'preview-iframe', src }));
     } else if (previewData.kind === 'audio') {
-      const src = `data:${previewData.mime_type};base64,${previewData.data_base64}`;
+      const src = previewData.stream_url || `data:${previewData.mime_type};base64,${previewData.data_base64}`;
       bodyEl.appendChild(el('audio', { class: 'preview-audio', controls: true, autoplay: false, src }));
     } else if (previewData.kind === 'video') {
-      const src = `data:${previewData.mime_type};base64,${previewData.data_base64}`;
+      const src = previewData.stream_url || `data:${previewData.mime_type};base64,${previewData.data_base64}`;
       bodyEl.appendChild(el('video', { class: 'preview-video', controls: true, autoplay: false, src }));
     } else {
       bodyEl.appendChild(el('div', {
@@ -2478,6 +2532,132 @@ async function emptyTrashAction() {
   });
 }
 
+  // 兼容：先定义表格解析辅助并接管增强版机密便签与结构化隐私卡片
+function buildDelimitedTablePreview(text, delim) {
+  const lines = String(text || '').split(/\r?\n/).filter(l => l.length > 0).slice(0, 300);
+  if (lines.length === 0) return null;
+  const parseRow = (line) => {
+    if (delim === '\t') return line.split('\t');
+    const cells = [];
+    let cur = '';
+    let inQuote = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuote && line[i + 1] === '"') { cur += '"'; i++; }
+        else inQuote = !inQuote;
+      } else if (ch === delim && !inQuote) {
+        cells.push(cur);
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    cells.push(cur);
+    return cells;
+  };
+  const headerCells = parseRow(lines[0]);
+  const thead = el('thead', {}, el('tr', {}, headerCells.map(h => el('th', {}, h))));
+  const tbody = el('tbody', {}, lines.slice(1).map(l => el('tr', {}, parseRow(l).map(c => el('td', {}, c)))));
+  return el('div', { class: 'preview-table-wrap' }, [
+    el('table', { class: 'preview-table' }, [thead, tbody])
+  ]);
+}
+
+function renderInlineMdNodes(text) {
+  const parts = String(text || '').split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  return parts.filter(Boolean).map(seg => {
+    if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
+      return el('code', {}, seg.slice(1, -1));
+    }
+    if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
+      return el('strong', {}, seg.slice(2, -2));
+    }
+    return document.createTextNode(seg);
+  });
+}
+
+function buildSafeMarkdownPreview(raw) {
+  const wrap = el('div', { class: 'preview-md' });
+  const lines = String(raw || '').split(/\r?\n/);
+  let inCode = false;
+  let codeBuf = [];
+  let listEl = null;
+  const flushList = () => {
+    if (listEl) { wrap.appendChild(listEl); listEl = null; }
+  };
+  for (const line of lines) {
+    if (line.trim().startsWith('```')) {
+      flushList();
+      if (inCode) {
+        wrap.appendChild(el('pre', {}, codeBuf.join('\n')));
+        codeBuf = [];
+        inCode = false;
+      } else {
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+    if (/^\s*[-*]\s+/.test(line)) {
+      if (!listEl) listEl = el('ul');
+      listEl.appendChild(el('li', {}, renderInlineMdNodes(line.replace(/^\s*[-*]\s+/, ''))));
+      continue;
+    }
+    flushList();
+    if (line.startsWith('### ')) wrap.appendChild(el('h3', {}, renderInlineMdNodes(line.slice(4))));
+    else if (line.startsWith('## ')) wrap.appendChild(el('h2', {}, renderInlineMdNodes(line.slice(3))));
+    else if (line.startsWith('# ')) wrap.appendChild(el('h1', {}, renderInlineMdNodes(line.slice(2))));
+    else if (line.startsWith('> ')) wrap.appendChild(el('blockquote', {}, renderInlineMdNodes(line.slice(2))));
+    else if (line.trim() === '') wrap.appendChild(el('div', { style: 'height:6px;' }));
+    else wrap.appendChild(el('p', { style: 'margin:4px 0;' }, renderInlineMdNodes(line)));
+  }
+  if (inCode && codeBuf.length > 0) wrap.appendChild(el('pre', {}, codeBuf.join('\n')));
+  flushList();
+  return wrap;
+}
+
+const CARD_PRESETS = {
+  bank: {
+    label: '💳 银行卡 / 支付账户',
+    fields: [
+      { label: '发卡行/机构', value: '', secret: false },
+      { label: '卡号/账号', value: '', secret: true },
+      { label: '有效期', value: '', secret: false },
+      { label: 'CVV / 安全码', value: '', secret: true },
+      { label: '取款/查询密码', value: '', secret: true }
+    ]
+  },
+  idcard: {
+    label: '🪪 身份证明 / 护照',
+    fields: [
+      { label: '证件类型/姓名', value: '', secret: false },
+      { label: '证件号码', value: '', secret: true },
+      { label: '签发机关', value: '', secret: false },
+      { label: '有效期限', value: '', secret: false },
+      { label: '备注说明', value: '', secret: false }
+    ]
+  },
+  account: {
+    label: '👤 网站 / 应用账号',
+    fields: [
+      { label: '网站/应用名称', value: '', secret: false },
+      { label: '登录账号/邮箱', value: '', secret: false },
+      { label: '登录密码', value: '', secret: true },
+      { label: '2FA 备用恢复码', value: '', secret: true }
+    ]
+  },
+  apikey: {
+    label: '🔐 API / SSH 密钥',
+    fields: [
+      { label: '服务名称', value: '', secret: false },
+      { label: 'Access Key / 公钥', value: '', secret: false },
+      { label: 'Secret Key / 私钥', value: '', secret: true },
+      { label: '备注/到期时间', value: '', secret: false }
+    ]
+  }
+};
+
 function openNoteModal(entry = null) {
   let noteTitle = '';
   let noteId = null;
@@ -2488,14 +2668,17 @@ function openNoteModal(entry = null) {
   }
 
   const overlay = el('div', { class: 'modal-overlay' });
-  const modal = el('div', { class: 'modal', style: 'max-width: 580px; width: 92%;' });
+  const modal = el('div', { class: 'modal', style: 'max-width: 600px; width: 92%;' });
 
   const titleInput = el('input', {
     class: 'form-input',
     style: 'font-weight: 600; font-size: 15px; margin-bottom: 10px;',
-    placeholder: '便签标题（如：服务器密钥、助记词、备忘录）',
+    placeholder: '便签 / 隐私卡片标题（如：招行储蓄卡、护照备份、服务器密钥）',
     value: noteTitle
   });
+
+  let cardMode = false;
+  let cardData = { __fl_card_v1: true, template: 'account', fields: JSON.parse(JSON.stringify(CARD_PRESETS.account.fields)) };
 
   const contentTextarea = el('textarea', {
     class: 'form-input',
@@ -2503,21 +2686,143 @@ function openNoteModal(entry = null) {
     placeholder: '在此输入机密文字内容（将直接在内存中强加密后存入保险箱，0 磁盘明文残留）…'
   });
 
+  const cardContainer = el('div', {
+    style: 'display:none; max-height: 260px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin-bottom: 8px; background: var(--bg-secondary);'
+  });
+
   const wordCountLabel = el('span', { style: 'font-size: 12px; color: var(--text-secondary);' }, '0 字符');
   const updateStats = () => {
-    const len = contentTextarea.value.length;
-    wordCountLabel.textContent = `${len} 字符`;
+    if (cardMode) {
+      wordCountLabel.textContent = `结构化隐私卡片 · ${cardData.fields.length} 个字段`;
+    } else {
+      wordCountLabel.textContent = `${contentTextarea.value.length} 字符`;
+    }
   };
   contentTextarea.addEventListener('input', updateStats);
+
+  function renderCardEditor() {
+    cardContainer.innerHTML = '';
+    const presetRow = el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;' }, [
+      el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;' }, Object.entries(CARD_PRESETS).map(([k, p]) => el('button', {
+        class: 'btn ' + (cardData.template === k ? 'btn-secondary' : 'btn-outline'),
+        style: 'width:auto;padding:3px 9px;font-size:11.5px;',
+        onclick: () => {
+          cardData.template = k;
+          if (cardData.fields.every(f => !f.value)) {
+            cardData.fields = JSON.parse(JSON.stringify(p.fields));
+          }
+          renderCardEditor();
+          updateStats();
+        }
+      }, p.label))),
+      el('button', {
+        class: 'btn btn-outline',
+        style: 'width:auto;padding:3px 9px;font-size:11.5px;',
+        onclick: () => {
+          cardData.fields.push({ label: '自定义字段', value: '', secret: false });
+          renderCardEditor();
+          updateStats();
+        }
+      }, '＋ 添加字段')
+    ]);
+    cardContainer.appendChild(presetRow);
+
+    cardData.fields.forEach((field, idx) => {
+      let revealed = !field.secret;
+      const lblInput = el('input', {
+        class: 'form-input',
+        style: 'width:128px;margin-bottom:0;font-size:12px;padding:6px 8px;',
+        value: field.label,
+        placeholder: '字段名',
+        oninput: e => { field.label = e.target.value; }
+      });
+      const valInput = el('input', {
+        type: revealed ? 'text' : 'password',
+        class: 'form-input',
+        style: 'flex:1;margin-bottom:0;font-size:12.5px;padding:6px 8px;font-family:monospace;',
+        value: field.value,
+        placeholder: '输入内容…',
+        oninput: e => { field.value = e.target.value; }
+      });
+      const eyeBtn = el('button', {
+        class: 'icon-btn',
+        style: 'width:28px;height:28px;font-size:13px;',
+        title: '显示 / 脱敏掩码',
+        onclick: () => {
+          revealed = !revealed;
+          valInput.type = revealed ? 'text' : 'password';
+        }
+      }, field.secret ? '👁' : '🔓');
+      const secToggle = el('button', {
+        class: 'icon-btn' + (field.secret ? ' active' : ''),
+        style: 'width:28px;height:28px;font-size:12px;',
+        title: field.secret ? '当前为敏感打码字段（点击取消打码）' : '设为默认打码敏感字段',
+        onclick: () => {
+          field.secret = !field.secret;
+          renderCardEditor();
+        }
+      }, field.secret ? '🔒' : '•');
+      const cpBtn = el('button', {
+        class: 'btn btn-secondary',
+        style: 'width:auto;padding:5px 8px;font-size:11.5px;',
+        title: '安全复制该字段（30秒后自动清剪贴板）',
+        onclick: async () => {
+          if (!field.value) return;
+          try {
+            await invoke('copy_sensitive_text', { text: field.value });
+            showToast(`已安全复制「${field.label}」（30秒后自动清除）`);
+          } catch (e) { showError('复制失败: ' + e); }
+        }
+      }, '📋');
+      const delBtn = el('button', {
+        class: 'icon-btn',
+        style: 'width:26px;height:26px;font-size:12px;color:var(--danger);',
+        title: '移除此字段',
+        onclick: () => {
+          cardData.fields.splice(idx, 1);
+          renderCardEditor();
+          updateStats();
+        }
+      }, '✕');
+      cardContainer.appendChild(el('div', { class: 'card-field-row' }, [lblInput, valInput, eyeBtn, secToggle, cpBtn, delBtn]));
+    });
+  }
+
+  const modeBtnText = el('button', { class: 'seg-btn active' }, '📝 自由文本');
+  const modeBtnCard = el('button', { class: 'seg-btn' }, '💳 隐私卡片');
+  const applyModeUI = (toCard) => {
+    cardMode = toCard;
+    modeBtnText.classList.toggle('active', !cardMode);
+    modeBtnCard.classList.toggle('active', cardMode);
+    contentTextarea.style.display = cardMode ? 'none' : '';
+    cardContainer.style.display = cardMode ? 'block' : 'none';
+    if (cardMode) renderCardEditor();
+    updateStats();
+  };
+  modeBtnText.onclick = () => applyModeUI(false);
+  modeBtnCard.onclick = () => applyModeUI(true);
+  const modeSeg = el('div', { class: 'seg-group' }, [modeBtnText, modeBtnCard]);
 
   if (noteId) {
     contentTextarea.value = '正在安全解密便签内容…';
     contentTextarea.disabled = true;
     invoke('read_note', { id: noteId })
       .then(text => {
-        contentTextarea.value = text;
         contentTextarea.disabled = false;
-        updateStats();
+        let parsedCard = null;
+        if (text && text.trim().startsWith('{')) {
+          try {
+            const obj = JSON.parse(text);
+            if (obj && obj.__fl_card_v1 && Array.isArray(obj.fields)) parsedCard = obj;
+          } catch {}
+        }
+        if (parsedCard) {
+          cardData = parsedCard;
+          applyModeUI(true);
+        } else {
+          contentTextarea.value = text;
+          applyModeUI(false);
+        }
       })
       .catch(e => {
         contentTextarea.value = '读取便签失败: ' + e;
@@ -2529,7 +2834,9 @@ function openNoteModal(entry = null) {
     style: 'font-size: 12px; padding: 4px 10px;',
     title: '复制机密文本，并在 30 秒后自动清空剪贴板',
     onclick: async () => {
-      const val = contentTextarea.value;
+      const val = cardMode
+        ? cardData.fields.map(f => `${f.label}: ${f.value}`).join('\n')
+        : contentTextarea.value;
       if (!val) return;
       try {
         await invoke('copy_sensitive_text', { text: val });
@@ -2663,8 +2970,8 @@ function openNoteModal(entry = null) {
   const saveBtn = el('button', {
     class: 'btn btn-primary',
     onclick: async () => {
-      const title = titleInput.value.trim() || '无标题便签';
-      const content = contentTextarea.value;
+      const title = titleInput.value.trim() || (cardMode ? '无标题隐私卡片' : '无标题便签');
+      const content = cardMode ? JSON.stringify(cardData) : contentTextarea.value;
       try {
         saveBtn.disabled = true;
         saveBtn.textContent = '保存中…';
@@ -2675,19 +2982,22 @@ function openNoteModal(entry = null) {
           parentId: noteId ? null : (state.currentFolderId || null)
         });
         state.entries = await invoke('list_entries');
-        showToast(noteId ? '便签已更新并加密' : '机密便签已加密保存');
+        showToast(noteId ? '已更新并加密保存' : '机密内容已加密保存');
         overlay.remove();
         render();
       } catch (e) {
-        showError('保存便签失败: ' + e);
+        showError('保存失败: ' + e);
         saveBtn.disabled = false;
-        saveBtn.textContent = '保存便签';
+        saveBtn.textContent = '💾 保存加密';
       }
     }
-  }, '💾 保存便签');
+  }, '💾 保存加密');
 
   const header = el('div', { style: 'display:flex; justify-content:space-between; align-items:center; margin-bottom: 12px; gap:8px; flex-wrap:wrap;' }, [
-    el('div', { class: 'modal-title', style: 'margin-bottom:0;' }, noteId ? '📝 编辑机密便签' : '📝 新建机密便签'),
+    el('div', { style: 'display:flex; align-items:center; gap:8px; flex-wrap:wrap;' }, [
+      el('div', { class: 'modal-title', style: 'margin-bottom:0;' }, noteId ? '📝 编辑机密资料' : '📝 新建机密资料'),
+      modeSeg
+    ]),
     el('div', { style: 'display:flex; gap:6px; align-items:center;' }, [tplSelect, pwToggleBtn, copyBtn])
   ]);
 
@@ -2696,7 +3006,7 @@ function openNoteModal(entry = null) {
     el('div', { style: 'display:flex; gap: 8px;' }, [cancelBtn, saveBtn])
   ]);
 
-  modal.append(header, pwGenPanel, titleInput, contentTextarea, footer);
+  modal.append(header, pwGenPanel, titleInput, contentTextarea, cardContainer, footer);
   overlay.appendChild(modal);
   document.body.appendChild(overlay);
   if (!noteId) titleInput.focus();
@@ -3114,6 +3424,33 @@ async function importVaultBackupAction(presetPath = null) {
   }
 }
 
+async function restoreZeroKnowledgeBackupAction(presetDir = null) {
+  try {
+    let sourceDir = presetDir;
+    if (!sourceDir) {
+      state.pickingFile = true;
+      const paths = await invoke('pick_paths', { directory: true, multiple: false }).catch(() => null);
+      if (!paths || paths.length === 0) return;
+      sourceDir = paths[0];
+    }
+    const info = await invoke('restore_zero_knowledge_backup', { sourceDir });
+    await loadVaultsInfo();
+    state.entries = [];
+    state.thumbCache.clear();
+    state.currentFolderId = null;
+    state.selectedIds.clear();
+    state.multiSelectMode = false;
+    state.screen = 'unlock';
+    closeModal();
+    showToast(`✓ 已从零知识镜像恢复保险箱「${info.name}」，请输入原主密码解锁`);
+    render();
+  } catch (e) {
+    showError('从零知识备份恢复失败: ' + e);
+  } finally {
+    setTimeout(() => { state.pickingFile = false; }, 500);
+  }
+}
+
 // ---- 💽 本地 WebDAV 虚拟盘控制面板 ----
 async function showWebDavModal() {
   const overlay = el('div', { class: 'modal-overlay' });
@@ -3459,14 +3796,18 @@ function showContextMenu(x, y) {
   const isTrash = !!(target && target.is_deleted);
   const isVdir = !!(target && target.kind === 'vdir');
   const isFolder = !!(target && target.kind === 'folder');
+  const ext = target && target.name ? target.name.split('.').pop().toLowerCase() : '';
+  const isExifPhoto = !!(target && target.kind === 'file' && ['jpg', 'jpeg', 'png'].includes(ext));
   menu.querySelectorAll('.context-menu-item').forEach(el => {
     const act = el.dataset.action;
     if (isTrash) {
       el.style.display = (act === 'restore' || act === 'delete') ? '' : 'none';
     } else if (isVdir) {
-      el.style.display = ['preview', 'edit', 'open', 'restore'].includes(act) ? 'none' : '';
+      el.style.display = ['preview', 'edit', 'open', 'restore', 'strip-exif'].includes(act) ? 'none' : '';
     } else if (isFolder) {
-      el.style.display = ['preview', 'edit', 'restore'].includes(act) ? 'none' : '';
+      el.style.display = ['preview', 'edit', 'restore', 'strip-exif'].includes(act) ? 'none' : '';
+    } else if (act === 'strip-exif') {
+      el.style.display = isExifPhoto ? '' : 'none';
     } else {
       el.style.display = '';
     }
@@ -3504,6 +3845,8 @@ document.addEventListener('click', e => {
     else if (action === 'open') openEntry(id);
     else if (action === 'rename') showRenameModal(entry);
     else if (action === 'move') showMoveFolderModal([entry.id]);
+    else if (action === 'cross-move') showCrossVaultMoveModal([entry.id]);
+    else if (action === 'strip-exif') stripEntryExifAction(entry);
     else if (action === 'tags') showTagsModal(entry);
     else if (action === 'expiration') showExpirationModal(entry);
     else if (action === 'export-pack') showExportFlockPackModal([entry.id], entry.name);
@@ -3541,6 +3884,7 @@ document.addEventListener('click', e => {
     else if (act === 'rename-vault') showRenameVaultModal();
     else if (act === 'export-vault-backup') exportVaultBackupAction();
     else if (act === 'import-vault-backup') importVaultBackupAction();
+    else if (act === 'restore-zk-backup') restoreZeroKnowledgeBackupAction();
     else if (act === 'delete-vault') showDeleteVaultConfirm();
     return;
   }
@@ -3599,6 +3943,22 @@ document.addEventListener('click', e => {
       })();
       hideGearMenu();
     }
+    else if (action === 'toggle-strip-exif') {
+      state.stripExifOnImport = !state.stripExifOnImport;
+      (async () => {
+        try {
+          await invoke('set_strip_exif_on_import', { enabled: state.stripExifOnImport });
+          const item = $('#gearStripExifItem');
+          if (item) item.textContent = `🧹 导入时剥离 EXIF 隐私：${state.stripExifOnImport ? '已开启' : '已关闭'}`;
+          showToast(state.stripExifOnImport ? '已开启导入照片自动抹除 EXIF/GPS 位置元数据' : '已关闭导入自动抹除 EXIF');
+        } catch (e) { showError('设置 EXIF 剥离失败: ' + e); }
+      })();
+      hideGearMenu();
+    }
+    else if (action === 'health-check') { hideGearMenu(); showHealthCheckModal(); }
+    else if (action === 'storage-analysis') { hideGearMenu(); showStorageAnalysisModal(); }
+    else if (action === 'zk-backup') { hideGearMenu(); showZeroKnowledgeBackupModal(); }
+    else if (action === 'audit-logs') { hideGearMenu(); showAuditLogsModal(); }
     else if (action === 'toggle-privacy-blur') {
       state.privacyBlurEnabled = !state.privacyBlurEnabled;
       localStorage.setItem('filelocker_privacy_blur', state.privacyBlurEnabled ? 'true' : 'false');
@@ -3886,6 +4246,10 @@ function toggleGearMenu(e) {
   if (shredItem) {
     shredItem.textContent = `🔥 导入时物理粉碎原文件：${state.shredSourceEnabled ? '已开启' : '已关闭'}`;
   }
+  const exifItem = $('#gearStripExifItem');
+  if (exifItem) {
+    exifItem.textContent = `🧹 导入时剥离 EXIF 隐私：${state.stripExifOnImport ? '已开启' : '已关闭'}`;
+  }
   const pbItem = $('#gearPrivacyBlurItem');
   if (pbItem) {
     pbItem.textContent = `👁️ 失去焦点防窥模糊：${state.privacyBlurEnabled ? '已开启' : '已关闭'}`;
@@ -3936,8 +4300,431 @@ function closeModal() {
     state.previewCleanup = null;
   }
   const o = $('#modalOverlay');
-  if (o) o.remove();
+  if (o) {
+    o.querySelectorAll('video, audio').forEach(m => {
+      try { m.pause(); m.src = ''; } catch {}
+    });
+    o.remove();
+  }
   state.modalOpen = false;
+}
+
+// ===== 高阶安全与实用功能弹窗：EXIF剥离 / 完整性体检 / 空间去重 / 跨库零明文迁移 / 零知识备份 / 审计日志 =====
+
+async function stripEntryExifAction(entry) {
+  try {
+    const updated = await invoke('strip_entry_exif', { id: entry.id });
+    state.thumbCache.delete(entry.id);
+    state.entries = await invoke('list_entries');
+    showToast(`已无损抹除「${updated.name}」的 EXIF/GPS 隐私数据`);
+    render();
+  } catch (e) {
+    showError('剥离 EXIF 失败: ' + e);
+  }
+}
+
+async function showHealthCheckModal() {
+  const body = el('div', { style: 'padding: 20px 0; text-align:center; color: var(--text-secondary);' }, '正在逐块认证校验保险箱密文完整性，请稍候…');
+  const modal = el('div', { class: 'modal', style: 'max-width: 560px; width: 92%;' }, [
+    el('div', { class: 'modal-title' }, '🩺 保险箱数据健康体检'),
+    body,
+    el('div', { class: 'modal-actions' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')
+    ])
+  ]);
+  showModal(modal);
+
+  try {
+    const rep = await invoke('audit_vault_integrity');
+    modal.innerHTML = '';
+    const statsGrid = el('div', { style: 'display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:10px 0 14px;' }, [
+      el('div', { style: 'padding:10px;border-radius:8px;background:var(--bg-secondary);text-align:center;' }, [
+        el('div', { style: 'font-size:18px;font-weight:700;' }, String(rep.total_entries)),
+        el('div', { style: 'font-size:11px;color:var(--text-secondary);' }, '总条目')
+      ]),
+      el('div', { style: 'padding:10px;border-radius:8px;background:rgba(52,199,89,0.12);text-align:center;' }, [
+        el('div', { style: 'font-size:18px;font-weight:700;color:#248a3d;' }, String(rep.healthy_entries)),
+        el('div', { style: 'font-size:11px;color:#248a3d;' }, '校验健康')
+      ]),
+      el('div', { style: `padding:10px;border-radius:8px;background:${rep.issues.length ? 'rgba(255,59,48,0.12)' : 'var(--bg-secondary)'};text-align:center;` }, [
+        el('div', { style: `font-size:18px;font-weight:700;color:${rep.issues.length ? '#d70015' : 'var(--text)'};` }, String(rep.issues.length)),
+        el('div', { style: 'font-size:11px;color:var(--text-secondary);' }, '坏损/缺失')
+      ]),
+      el('div', { style: 'padding:10px;border-radius:8px;background:var(--bg-secondary);text-align:center;' }, [
+        el('div', { style: 'font-size:18px;font-weight:700;' }, formatSize(rep.orphan_bytes)),
+        el('div', { style: 'font-size:11px;color:var(--text-secondary);' }, `孤立碎片 (${rep.orphan_files.length})`)
+      ])
+    ]);
+
+    const detailBox = el('div', { style: 'max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12.5px;' });
+    if (rep.issues.length === 0 && rep.orphan_files.length === 0 && rep.missing_thumb_count === 0) {
+      detailBox.appendChild(el('div', { style: 'color:#248a3d;text-align:center;padding:18px;' }, '✅ 所有加密文件块标签认证完整，无孤立碎片或缺失缩略图。'));
+    } else {
+      if (rep.issues.length > 0) {
+        detailBox.appendChild(el('div', { style: 'font-weight:600;margin-bottom:6px;color:#d70015;' }, '⚠️ 发现异常条目：'));
+        rep.issues.forEach(it => {
+          detailBox.appendChild(el('div', { style: 'padding:4px 0;border-bottom:1px solid var(--border-light);' }, `${it.entry_name} — ${it.detail}`));
+        });
+      }
+      if (rep.orphan_files.length > 0) {
+        detailBox.appendChild(el('div', { style: 'font-weight:600;margin:8px 0 4px;' }, `🧹 孤立密文碎片 (${rep.orphan_files.length} 个，共 ${formatSize(rep.orphan_bytes)})：`));
+        detailBox.appendChild(el('div', { style: 'color:var(--text-secondary);font-size:11.5px;' }, rep.orphan_files.slice(0, 8).join(', ') + (rep.orphan_files.length > 8 ? ' …' : '')));
+      }
+      if (rep.missing_thumb_count > 0) {
+        detailBox.appendChild(el('div', { style: 'margin-top:8px;color:var(--text-secondary);' }, `🖼️ 另有 ${rep.missing_thumb_count} 张历史图片尚未预生成加密缩略图（可一键重建提升网格速度）。`));
+      }
+    }
+
+    const rebuildCb = el('input', { type: 'checkbox' });
+    rebuildCb.checked = rep.missing_thumb_count > 0;
+    const cleanBrokenCb = el('input', { type: 'checkbox' });
+    cleanBrokenCb.checked = false;
+
+    const actionBtns = [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')
+    ];
+    if (rep.orphan_files.length > 0 || rep.issues.length > 0 || rep.missing_thumb_count > 0) {
+      actionBtns.push(el('button', {
+        class: 'btn btn-primary',
+        style: 'width:auto;padding:8px 18px;',
+        onclick: async () => {
+          try {
+            const res = await invoke('cleanup_vault_orphans', {
+              removeBrokenIds: cleanBrokenCb.checked ? rep.issues.map(i => i.entry_id) : [],
+              orphanFiles: rep.orphan_files,
+              rebuildThumbs: rebuildCb.checked
+            });
+            state.entries = await invoke('list_entries');
+            state.thumbCache.clear();
+            closeModal();
+            render();
+            showToast(`清理完成：释放 ${formatSize(res.reclaimed_bytes)}，清理坏记录 ${res.removed_broken_entries} 条，重建缩略图 ${res.rebuilt_thumbs} 张`);
+          } catch (e) { showError('清理失败: ' + e); }
+        }
+      }, '⚡ 一键清理与优化'));
+    }
+
+    const modalChildren = [
+      el('div', { class: 'modal-title' }, '🩺 保险箱数据健康体检'),
+      el('div', { class: 'modal-desc' }, '已完成所有加密文件头、AES-GCM 分块认证与索引一致性扫描。'),
+      statsGrid,
+      detailBox,
+    ];
+    if (rep.missing_thumb_count > 0) {
+      modalChildren.push(el('label', { class: 'form-checkbox', style: 'margin-top:10px;' }, [rebuildCb, ` 为 ${rep.missing_thumb_count} 张历史图片预生成加密缩略图`]));
+    }
+    if (rep.issues.length > 0) {
+      modalChildren.push(el('label', { class: 'form-checkbox', style: 'margin-top:6px;color:#d70015;' }, [cleanBrokenCb, ` 从索引中移除 ${rep.issues.length} 条已损坏且无法找回的失效记录`]));
+    }
+    modalChildren.push(el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, actionBtns));
+    modal.append(...modalChildren);
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      el('div', { class: 'modal-title' }, '🩺 保险箱数据健康体检'),
+      el('div', { class: 'error-text' }, '体检失败: ' + e),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+async function showStorageAnalysisModal() {
+  const modal = el('div', { class: 'modal', style: 'max-width: 620px; width: 92%;' }, [
+    el('div', { class: 'modal-title' }, '📊 空间占用分析与内容查重'),
+    el('div', { style: 'padding: 20px 0; text-align:center; color: var(--text-secondary);' }, '正在扫描分类空间占用与 SHA-256 重复内容…'),
+    el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+  ]);
+  showModal(modal);
+
+  try {
+    const data = await invoke('analyze_vault_storage');
+    modal.innerHTML = '';
+    const scrollBox = el('div', { style: 'max-height:360px;overflow-y:auto;padding-right:4px;' });
+
+    scrollBox.appendChild(el('div', { style: 'font-weight:600;font-size:13px;margin-bottom:8px;' }, `分类占用（共 ${data.total_entries} 项 · ${formatSize(data.total_bytes)}）`));
+    const maxBytes = Math.max(1, data.total_bytes);
+    data.categories.forEach(c => {
+      const pct = Math.max(2, Math.round((c.bytes / maxBytes) * 100));
+      scrollBox.appendChild(el('div', { style: 'display:flex;align-items:center;gap:10px;margin-bottom:6px;font-size:12px;' }, [
+        el('span', { style: 'width:52px;font-weight:500;' }, c.category),
+        el('div', { class: 'stat-bar-track' }, el('div', { class: 'stat-bar-fill', style: `width:${pct}%;` })),
+        el('span', { style: 'width:110px;text-align:right;color:var(--text-secondary);font-variant-numeric:tabular-nums;' }, `${c.count} 项 · ${formatSize(c.bytes)}`)
+      ]));
+    });
+
+    const dupIds = new Set();
+    scrollBox.appendChild(el('div', { style: 'font-weight:600;font-size:13px;margin:14px 0 8px;' },
+      data.duplicate_groups.length > 0
+        ? `♻️ 发现 ${data.duplicate_groups.length} 组完全相同文件内容（可回收 ${formatSize(data.total_duplicate_wasted_bytes)}）`
+        : '♻️ 重复文件检查：未发现内容重复的冗余文件'
+    ));
+    data.duplicate_groups.forEach(grp => {
+      const grpWrap = el('div', { style: 'border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px;background:var(--bg-secondary);font-size:12px;' });
+      grpWrap.appendChild(el('div', { style: 'color:var(--text-secondary);margin-bottom:6px;' }, `大小 ${formatSize(grp.size)} · SHA-256 ${grp.hash.slice(0, 12)}…（共 ${grp.entries.length} 份）`));
+      grp.entries.forEach((e, idx) => {
+        const cb = el('input', { type: 'checkbox' });
+        cb.checked = idx > 0;
+        if (idx > 0) dupIds.add(e.id);
+        cb.addEventListener('change', () => {
+          if (cb.checked) dupIds.add(e.id);
+          else dupIds.delete(e.id);
+        });
+        const pathLabel = getEntryPathLabel(e);
+        grpWrap.appendChild(el('label', { style: 'display:flex;align-items:center;gap:8px;padding:3px 0;cursor:pointer;' }, [
+          cb,
+          el('span', { style: 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }, e.name + (pathLabel ? ` (${pathLabel})` : '')),
+          el('span', { style: 'color:var(--text-secondary);font-size:11px;' }, idx === 0 ? '保留原件' : '副本')
+        ]));
+      });
+      scrollBox.appendChild(grpWrap);
+    });
+
+    if (data.top_largest.length > 0) {
+      scrollBox.appendChild(el('div', { style: 'font-weight:600;font-size:13px;margin:12px 0 6px;' }, '📦 体积最大条目 Top 10'));
+      data.top_largest.forEach((e, i) => {
+        scrollBox.appendChild(el('div', { style: 'display:flex;justify-content:space-between;font-size:12px;padding:4px 0;border-bottom:1px solid var(--border-light);' }, [
+          el('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:410px;' }, `${i + 1}. ${e.name}`),
+          el('span', { style: 'color:var(--text-secondary);font-variant-numeric:tabular-nums;' }, formatSize(e.size))
+        ]));
+      });
+    }
+
+    const footerBtns = [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')];
+    if (data.duplicate_groups.length > 0) {
+      footerBtns.push(el('button', {
+        class: 'btn btn-danger',
+        style: 'width:auto;padding:8px 16px;',
+        onclick: async () => {
+          const ids = Array.from(dupIds);
+          if (ids.length === 0) { showError('请至少勾选一个重复副本'); return; }
+          try {
+            await invoke('move_to_trash', { ids });
+            state.entries = await invoke('list_entries');
+            closeModal();
+            render();
+            showToast(`已将 ${ids.length} 个重复副本移入回收站`);
+          } catch (e) { showError('清理失败: ' + e); }
+        }
+      }, '🗑 将选中副本移入回收站'));
+    }
+
+    modal.append(
+      el('div', { class: 'modal-title' }, '📊 空间占用分析与内容查重'),
+      scrollBox,
+      el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, footerBtns)
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      el('div', { class: 'modal-title' }, '📊 空间占用分析与内容查重'),
+      el('div', { class: 'error-text' }, '分析失败: ' + e),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+function showCrossVaultMoveModal(ids) {
+  if (!ids || ids.length === 0) return;
+  const currentId = state.currentVault ? state.currentVault.id : 'default';
+  const candidates = state.vaults.filter(v => v.id !== currentId && v.exists);
+  if (candidates.length === 0) {
+    showError('请先通过左上角保险箱菜单创建至少另一个已设置密码的保险箱');
+    return;
+  }
+
+  const select = el('select', { class: 'form-input', style: 'margin-bottom:10px;' }, candidates.map(v => el('option', { value: v.id }, `🛡️ ${v.name}`)));
+  const pwdInput = el('input', { type: 'password', class: 'form-input', placeholder: '输入目标保险箱主密码以授权加密写入' });
+  const delSrcCb = el('input', { type: 'checkbox' });
+  delSrcCb.checked = true;
+  const errDiv = el('div', { class: 'error-text' });
+
+  const submit = async () => {
+    errDiv.textContent = '';
+    const pwd = pwdInput.value;
+    if (!pwd) { errDiv.textContent = '请输入目标保险箱密码'; return; }
+    try {
+      const moved = await invoke('move_entries_between_vaults', {
+        ids,
+        targetVaultId: select.value,
+        targetPassword: pwd,
+        deleteSource: delSrcCb.checked
+      });
+      state.selectedIds.clear();
+      state.entries = await invoke('list_entries');
+      closeModal();
+      render();
+      showToast(`已零明文加密迁移 ${moved} 个项目到目标保险箱`);
+    } catch (e) {
+      errDiv.textContent = String(e || '迁移失败');
+    }
+  };
+  pwdInput.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
+
+  const modal = el('div', { class: 'modal' }, [
+    el('div', { class: 'modal-title' }, '🔀 跨保险箱零明文迁移'),
+    el('div', { class: 'modal-desc' }, `将选中的 ${ids.length} 项（若含文件夹将连同内部目录树）直接在内存流式重加密转入目标保险箱，全程 0 明文落盘。`),
+    select,
+    pwdInput,
+    el('label', { class: 'form-checkbox' }, [delSrcCb, ' 迁移完成后从当前保险箱安全擦除源条目']),
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      el('button', { class: 'btn btn-primary', style: 'width:auto;padding:8px 18px;', onclick: submit }, '开始加密迁移')
+    ])
+  ]);
+  showModal(modal);
+  setTimeout(() => pwdInput.focus(), 50);
+}
+
+async function showZeroKnowledgeBackupModal() {
+  const modal = el('div', { class: 'modal', style: 'max-width: 540px; width: 92%;' }, [
+    el('div', { class: 'modal-title' }, '☁️ 零知识增量自动备份'),
+    el('div', { style: 'padding:16px 0;color:var(--text-secondary);text-align:center;' }, '正在读取备份配置…')
+  ]);
+  showModal(modal);
+
+  try {
+    const cfg = await invoke('get_backup_config');
+    modal.innerHTML = '';
+    const dirInput = el('input', {
+      class: 'form-input',
+      style: 'flex:1;margin-bottom:0;',
+      value: cfg.target_dir || '',
+      placeholder: '选择外部移动硬盘 / NAS / iCloud Drive 等同步目录'
+    });
+    const pickBtn = el('button', {
+      class: 'btn btn-outline',
+      style: 'width:auto;padding:8px 12px;',
+      onclick: async () => {
+        const picked = await invoke('pick_paths', { directory: true, multiple: false }).catch(() => null);
+        if (picked && picked.length > 0) dirInput.value = picked[0];
+      }
+    }, '选择目录…');
+    const autoCb = el('input', { type: 'checkbox' });
+    autoCb.checked = !!cfg.auto_enabled;
+    const statusLine = el('div', { style: 'font-size:12px;color:var(--text-secondary);margin-top:8px;' },
+      cfg.last_backup_at ? `上次同步时间：${formatDate(cfg.last_backup_at)}` : '尚未执行过增量备份同步'
+    );
+    const errDiv = el('div', { class: 'error-text' });
+
+    const saveOnly = async () => {
+      errDiv.textContent = '';
+      try {
+        await invoke('set_backup_config', {
+          targetDir: dirInput.value.trim() || null,
+          autoEnabled: autoCb.checked
+        });
+        showToast('零知识增量备份配置已保存');
+      } catch (e) { errDiv.textContent = String(e); }
+    };
+
+    const runSyncNow = async () => {
+      errDiv.textContent = '';
+      const dir = dirInput.value.trim();
+      if (!dir) { errDiv.textContent = '请先选择或输入备份目标目录'; return; }
+      try {
+        await invoke('set_backup_config', { targetDir: dir, autoEnabled: autoCb.checked });
+        statusLine.textContent = '正在执行增量密文镜像同步…';
+        const res = await invoke('sync_zero_knowledge_backup', { targetDir: dir });
+        statusLine.textContent = `✅ 已同步至 ${res.target_dir}：更新 ${res.copied_files}，跳过 ${res.skipped_files}，裁剪 ${res.pruned_files}（传输 ${formatSize(res.synced_bytes)}）`;
+        showToast(`零知识增量备份成功（新增/更新 ${res.copied_files} 项）`);
+      } catch (e) {
+        errDiv.textContent = String(e);
+      }
+    };
+
+    modal.append(
+      el('div', { class: 'modal-title' }, '☁️ 零知识增量自动备份'),
+      el('div', { class: 'modal-desc' }, '目标目录内仅保留经 AES-256-GCM 加密的密文块与加密索引，可放心存放在 iCloud Drive / OneDrive / U 盘中，无需担心云盘泄密。'),
+      el('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:10px;' }, [dirInput, pickBtn]),
+      el('label', { class: 'form-checkbox' }, [autoCb, ' 正常锁定保险箱时自动静默增量同步']),
+      statusLine,
+      errDiv,
+      el('div', { class: 'modal-actions', style: 'margin-top:16px;' }, [
+        el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭'),
+        el('button', {
+          class: 'btn btn-outline',
+          style: 'width:auto;padding:8px 12px;',
+          onclick: () => restoreZeroKnowledgeBackupAction(dirInput.value.trim() || null)
+        }, '📥 从目录恢复…'),
+        el('button', { class: 'btn btn-outline', style: 'width:auto;padding:8px 14px;', onclick: saveOnly }, '仅保存配置'),
+        el('button', { class: 'btn btn-primary', style: 'width:auto;padding:8px 16px;', onclick: runSyncNow }, '🔄 立即增量同步')
+      ])
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      el('div', { class: 'modal-title' }, '☁️ 零知识增量自动备份'),
+      el('div', { class: 'error-text' }, '加载失败: ' + e),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+async function showAuditLogsModal() {
+  const modal = el('div', { class: 'modal', style: 'max-width: 600px; width: 92%;' }, [
+    el('div', { class: 'modal-title' }, '🛡️ 库内安全审计日志'),
+    el('div', { style: 'padding:16px 0;color:var(--text-secondary);text-align:center;' }, '正在解密历史安全事件…')
+  ]);
+  showModal(modal);
+
+  try {
+    const logs = await invoke('list_audit_logs');
+    modal.innerHTML = '';
+    const listBox = el('div', { style: 'max-height:320px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:8px;margin-top:8px;' });
+    if (!logs || logs.length === 0) {
+      listBox.appendChild(el('div', { style: 'padding:20px;text-align:center;color:var(--text-secondary);font-size:13px;' }, '暂无安全审计记录'));
+    } else {
+      const evNames = {
+        unlock: '解锁成功',
+        unlock_failed: '异常尝试',
+        duress: '胁迫触发',
+        recovery: '恢复码重置',
+        password_change: '更改密码',
+        health_check: '库体检',
+        backup: '增量备份',
+        cross_move: '跨库迁移',
+        exif_strip: 'EXIF脱敏',
+        audit_cleared: '日志清理'
+      };
+      logs.forEach(l => {
+        listBox.appendChild(el('div', { style: 'display:flex;align-items:flex-start;gap:10px;padding:7px 4px;border-bottom:1px solid var(--border-light);font-size:12.5px;' }, [
+          el('span', { class: `audit-badge ${l.severity || 'info'}` }, evNames[l.event] || l.event),
+          el('div', { style: 'flex:1;min-width:0;' }, [
+            el('div', { style: 'color:var(--text);word-break:break-word;' }, l.detail),
+            el('div', { style: 'font-size:11px;color:var(--text-secondary);margin-top:2px;' }, formatDate(l.timestamp))
+          ])
+        ]));
+      });
+    }
+
+    modal.append(
+      el('div', { class: 'modal-title' }, '🛡️ 库内安全审计日志'),
+      el('div', { class: 'modal-desc' }, '全部日志使用主密钥加密保存于本地 audit.enc，涵盖主库成功/失败解锁、异常试错、胁迫触发、改密及备份记录。'),
+      listBox,
+      el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+        el('button', {
+          class: 'btn btn-outline',
+          style: 'width:auto;padding:8px 14px;color:var(--danger);',
+          onclick: async () => {
+            try {
+              await invoke('clear_audit_logs');
+              showToast('已清空历史安全审计日志');
+              showAuditLogsModal();
+            } catch (e) { showError('清理失败: ' + e); }
+          }
+        }, '🧹 清空历史记录'),
+        el('button', { class: 'btn btn-primary', style: 'width:auto;padding:8px 18px;', onclick: closeModal }, '完成')
+      ])
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      el('div', { class: 'modal-title' }, '🛡️ 库内安全审计日志'),
+      el('div', { class: 'error-text' }, '读取审计日志失败: ' + e),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
 }
 
 function showConfirm(message, onConfirm) {

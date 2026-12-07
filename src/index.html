@@ -1043,6 +1043,85 @@
     color: var(--fg);
     box-sizing: border-box;
   }
+  .preview-table-wrap {
+    width: 100%;
+    height: 100%;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+  }
+  .preview-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    user-select: text;
+  }
+  .preview-table th, .preview-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border-light);
+    border-right: 1px solid var(--border-light);
+    text-align: left;
+    max-width: 280px;
+    word-break: break-word;
+  }
+  .preview-table th {
+    position: sticky;
+    top: 0;
+    background: var(--bg-secondary);
+    font-weight: 600;
+  }
+  .card-field-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  .stat-bar-track {
+    height: 8px;
+    border-radius: 99px;
+    background: var(--bg-secondary);
+    overflow: hidden;
+    flex: 1;
+  }
+  .stat-bar-fill {
+    height: 100%;
+    background: var(--primary);
+    border-radius: 99px;
+  }
+  .audit-badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .audit-badge.info { background: rgba(52,199,89,0.14); color: #248a3d; }
+  .audit-badge.warn { background: rgba(255,159,10,0.16); color: #c96a00; }
+  .audit-badge.alert { background: rgba(255,59,48,0.16); color: #d70015; }
+  .preview-md {
+    width: 100%;
+    height: 100%;
+    overflow: auto;
+    padding: 16px 20px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13.5px;
+    line-height: 1.7;
+    user-select: text;
+    box-sizing: border-box;
+  }
+  .preview-md h1, .preview-md h2, .preview-md h3 { margin: 12px 0 6px; font-weight: 600; }
+  .preview-md h1 { font-size: 18px; border-bottom: 1px solid var(--border-light); padding-bottom: 4px; }
+  .preview-md h2 { font-size: 16px; }
+  .preview-md h3 { font-size: 14.5px; }
+  .preview-md pre { background: var(--bg-hover); padding: 10px 12px; border-radius: 6px; overflow-x: auto; font-size: 12.5px; }
+  .preview-md code { background: var(--bg-hover); padding: 1px 5px; border-radius: 4px; font-family: monospace; font-size: 12.5px; }
+  .preview-md blockquote { border-left: 3px solid var(--primary); margin: 8px 0; padding: 2px 12px; color: var(--text-secondary); }
+  .preview-md ul { margin: 6px 0 8px 20px; }
+  #gearMenu { max-height: 80vh; overflow-y: auto; }
   .preview-iframe {
     width: 100%;
     height: 100%;
@@ -1346,6 +1425,8 @@
   <div class="context-menu-item" data-action="open">📂 在系统应用中打开…</div>
   <div class="context-menu-item" data-action="rename">✏️ 重命名…</div>
   <div class="context-menu-item" data-action="move">📂 移动到文件夹…</div>
+  <div class="context-menu-item" data-action="cross-move">🔀 迁移到其他保险箱…</div>
+  <div class="context-menu-item" data-action="strip-exif">🧹 抹除 EXIF 隐私</div>
   <div class="context-menu-item" data-action="tags">🏷️ 编辑标签…</div>
   <div class="context-menu-item" data-action="expiration">⏳ 设置限时自毁…</div>
   <div class="context-menu-item" data-action="export-pack">📦 打包为 .flock 分享包…</div>
@@ -1361,6 +1442,7 @@
   <div class="dropdown-item" data-action="toggle-biometrics" id="gearBiometricsItem">👆 Touch ID 解锁：已开启</div>
   <div class="dropdown-item" data-action="toggle-screen-shield" id="gearScreenShieldItem">🛡️ 录屏截屏防窥遮罩：已开启</div>
   <div class="dropdown-item" data-action="toggle-shred-source" id="gearShredSourceItem">🔥 导入时物理粉碎原文件：已开启</div>
+  <div class="dropdown-item" data-action="toggle-strip-exif" id="gearStripExifItem">🧹 导入时剥离 EXIF 隐私：已关闭</div>
   <div class="dropdown-item" data-action="toggle-privacy-blur" id="gearPrivacyBlurItem">👁️ 失去焦点防窥模糊：已开启</div>
   <div class="dropdown-item has-submenu" data-action="autolock">
     <span>⏱ 自动锁定</span>
@@ -1384,6 +1466,12 @@
       <div class="submenu-item" data-days="90">90 天后粉碎</div>
     </div>
   </div>
+  <div class="menu-sep"></div>
+  <div class="dropdown-item" data-action="health-check">🩺 完整性体检与清理…</div>
+  <div class="dropdown-item" data-action="storage-analysis">📊 空间分析与去重清理…</div>
+  <div class="dropdown-item" data-action="zk-backup">☁️ 零知识增量备份…</div>
+  <div class="dropdown-item" data-action="audit-logs">🛡️ 安全审计日志…</div>
+  <div class="menu-sep"></div>
   <div class="dropdown-item" data-action="shred-temp">🧹 清理所有临时预览文件</div>
   <div class="dropdown-item" data-action="forget-pw">🔑 忘记已记住的密码</div>
   <div class="menu-sep"></div>
@@ -1407,6 +1495,7 @@
   <div class="dropdown-item" data-action="rename-vault">✏️ 重命名当前保险箱…</div>
   <div class="dropdown-item" data-action="export-vault-backup">📤 导出整库备份 (.flockvault)…</div>
   <div class="dropdown-item" data-action="import-vault-backup">📥 从备份包恢复保险箱…</div>
+  <div class="dropdown-item" data-action="restore-zk-backup">🗂️ 从零知识备份目录恢复…</div>
   <div class="dropdown-item danger" data-action="delete-vault">🗑 删除当前保险箱…</div>
 </div>
 

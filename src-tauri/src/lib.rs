@@ -2,8 +2,10 @@ pub mod biometrics;
 pub mod crypto;
 pub mod fs;
 pub mod keychain;
+pub mod media;
 pub mod models;
 pub mod pack;
+pub mod preview_server;
 pub mod vault;
 pub mod webdav;
 
@@ -12,11 +14,15 @@ use std::time::Duration;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::models::{ActiveEditSession, CreateVaultResult, VaultEntry, VaultInfo};
+use crate::models::{
+    ActiveEditSession, AuditLogEntry, BackupSyncResult, CreateVaultResult, VaultCleanupResult,
+    VaultEntry, VaultHealthReport, VaultInfo, VaultStorageAnalysis,
+};
 use crate::vault::VaultManager;
 
 type VaultState = Arc<Mutex<VaultManager>>;
 type WebDavState = Mutex<webdav::WebDavManager>;
+type PreviewServerState = Mutex<preview_server::PreviewServer>;
 
 // ---------- Tauri Commands ----------
 
@@ -46,11 +52,24 @@ fn unlock(
 }
 
 #[tauri::command]
-fn lock(state: State<VaultState>, webdav_state: State<WebDavState>) -> Result<(), String> {
+fn lock(
+    state: State<VaultState>,
+    webdav_state: State<WebDavState>,
+    preview_state: State<PreviewServerState>,
+) -> Result<(), String> {
     if let Ok(mut wd) = webdav_state.lock() {
         wd.stop();
     }
+    if let Ok(ps) = preview_state.lock() {
+        ps.revoke_tokens();
+    }
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    if v.is_unlocked && !v.is_duress_mode {
+        let (_, auto_bk, dir_opt) = v.get_backup_config();
+        if auto_bk && dir_opt.is_some() {
+            let _ = v.sync_zero_knowledge_backup(None);
+        }
+    }
     v.lock();
     Ok(())
 }
@@ -198,9 +217,13 @@ fn panic_lock(
     app: tauri::AppHandle,
     state: State<VaultState>,
     webdav_state: State<WebDavState>,
+    preview_state: State<PreviewServerState>,
 ) -> Result<(), String> {
     if let Ok(mut wd) = webdav_state.lock() {
         wd.stop();
+    }
+    if let Ok(ps) = preview_state.lock() {
+        ps.revoke_tokens();
     }
     {
         let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
@@ -304,9 +327,147 @@ fn move_entries_to_folder(
 fn read_entry_preview(
     id: String,
     state: State<VaultState>,
+    preview_state: State<PreviewServerState>,
 ) -> Result<models::EntryPreviewData, String> {
+    let mut data = {
+        let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.read_entry_preview_with_options(&id, true)?
+    };
+    if data.data_base64.is_none() && matches!(data.kind.as_str(), "video" | "audio" | "pdf") {
+        let mut ps = preview_state
+            .lock()
+            .map_err(|e| format!("预览服务锁已被污染: {e}"))?;
+        let url = ps.get_stream_url(Arc::clone(state.inner()), &id)?;
+        data.stream_url = Some(url);
+    }
+    Ok(data)
+}
+
+#[tauri::command]
+fn read_entry_thumbnail(id: String, state: State<VaultState>) -> Result<Option<String>, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.read_entry_thumbnail(&id)
+}
+
+#[tauri::command]
+fn get_strip_exif_on_import(state: State<VaultState>) -> bool {
+    state
+        .lock()
+        .map(|v| v.get_strip_exif_on_import())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_strip_exif_on_import(enabled: bool, state: State<VaultState>) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_strip_exif_on_import(enabled)
+}
+
+#[tauri::command]
+fn strip_entry_exif(id: String, state: State<VaultState>) -> Result<VaultEntry, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.strip_entry_exif_in_place(&id)
+}
+
+#[tauri::command]
+fn audit_vault_integrity(state: State<VaultState>) -> Result<VaultHealthReport, String> {
     let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.read_entry_preview(&id)
+    v.audit_vault_integrity()
+}
+
+#[tauri::command]
+fn cleanup_vault_orphans(
+    remove_broken_ids: Vec<String>,
+    orphan_files: Vec<String>,
+    rebuild_thumbs: bool,
+    state: State<VaultState>,
+) -> Result<VaultCleanupResult, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.cleanup_vault_orphans(remove_broken_ids, orphan_files, rebuild_thumbs)
+}
+
+#[tauri::command]
+fn analyze_vault_storage(state: State<VaultState>) -> Result<VaultStorageAnalysis, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.analyze_vault_storage()
+}
+
+#[tauri::command]
+fn move_entries_between_vaults(
+    ids: Vec<String>,
+    target_vault_id: String,
+    target_password: String,
+    delete_source: bool,
+    state: State<VaultState>,
+) -> Result<usize, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.move_entries_between_vaults(&ids, &target_vault_id, &target_password, delete_source)
+}
+
+#[derive(serde::Serialize)]
+struct BackupConfigInfo {
+    target_dir: Option<String>,
+    auto_enabled: bool,
+    last_backup_at: Option<i64>,
+}
+
+#[tauri::command]
+fn get_backup_config(state: State<VaultState>) -> Result<BackupConfigInfo, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    let (target_dir, auto_enabled, last_backup_at) = v.get_backup_config();
+    Ok(BackupConfigInfo {
+        target_dir,
+        auto_enabled,
+        last_backup_at,
+    })
+}
+
+#[tauri::command]
+fn set_backup_config(
+    target_dir: Option<String>,
+    auto_enabled: bool,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_backup_config(target_dir, auto_enabled)
+}
+
+#[tauri::command]
+fn sync_zero_knowledge_backup(
+    target_dir: Option<String>,
+    state: State<VaultState>,
+) -> Result<BackupSyncResult, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.sync_zero_knowledge_backup(target_dir)
+}
+
+#[tauri::command]
+fn restore_zero_knowledge_backup(
+    source_dir: String,
+    state: State<VaultState>,
+    webdav_state: State<WebDavState>,
+    preview_state: State<PreviewServerState>,
+) -> Result<VaultInfo, String> {
+    if let Ok(mut wd) = webdav_state.lock() {
+        wd.stop();
+    }
+    if let Ok(ps) = preview_state.lock() {
+        ps.revoke_tokens();
+    }
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.restore_zero_knowledge_backup(&source_dir)
+}
+
+#[tauri::command]
+fn list_audit_logs(state: State<VaultState>) -> Result<Vec<AuditLogEntry>, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.list_audit_logs()
+}
+
+#[tauri::command]
+fn clear_audit_logs(state: State<VaultState>) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.clear_audit_logs()
 }
 
 #[tauri::command]
@@ -615,7 +776,13 @@ fn set_auto_lock_minutes(mins: u64, state: State<VaultState>) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn reset_vault(state: State<VaultState>) -> Result<(), String> {
+fn reset_vault(
+    state: State<VaultState>,
+    preview_state: State<PreviewServerState>,
+) -> Result<(), String> {
+    if let Ok(ps) = preview_state.lock() {
+        ps.revoke_tokens();
+    }
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     v.reset_vault()
 }
@@ -646,7 +813,14 @@ fn list_vaults(state: State<VaultState>) -> Result<Vec<VaultInfo>, String> {
 }
 
 #[tauri::command]
-fn switch_vault(vault_id: String, state: State<VaultState>) -> Result<VaultInfo, String> {
+fn switch_vault(
+    vault_id: String,
+    state: State<VaultState>,
+    preview_state: State<PreviewServerState>,
+) -> Result<VaultInfo, String> {
+    if let Ok(ps) = preview_state.lock() {
+        ps.revoke_tokens();
+    }
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     v.switch_vault(&vault_id)
 }
@@ -673,7 +847,14 @@ fn rename_vault(
 }
 
 #[tauri::command]
-fn delete_vault(vault_id: String, state: State<VaultState>) -> Result<VaultInfo, String> {
+fn delete_vault(
+    vault_id: String,
+    state: State<VaultState>,
+    preview_state: State<PreviewServerState>,
+) -> Result<VaultInfo, String> {
+    if let Ok(ps) = preview_state.lock() {
+        ps.revoke_tokens();
+    }
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     v.delete_vault(&vault_id)
 }
@@ -1034,10 +1215,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(Mutex::new(VaultManager::new())))
         .manage(Mutex::new(webdav::WebDavManager::default()))
+        .manage(Mutex::new(preview_server::PreviewServer::new()))
         .setup(|app| {
             // 系统托盘常驻与菜单初始化
             let tray_menu = tauri::menu::MenuBuilder::new(app)
                 .text("show", "打开 FileLocker")
+                .text("lock_all", "🔒 立即锁定保险箱")
                 .text("boss_lock", "⚡ 紧急防窥锁屏 (Boss Key)")
                 .separator()
                 .text("quit", "退出 FileLocker")
@@ -1057,10 +1240,35 @@ pub fn run() {
                                 let _ = w.set_focus();
                             }
                         }
+                        "lock_all" => {
+                            let wd_state = app.state::<WebDavState>();
+                            if let Ok(mut wd) = wd_state.lock() {
+                                wd.stop();
+                            }
+                            let ps_state = app.state::<PreviewServerState>();
+                            if let Ok(ps) = ps_state.lock() {
+                                ps.revoke_tokens();
+                            }
+                            let state = app.state::<VaultState>();
+                            if let Ok(mut v) = state.lock() {
+                                if v.is_unlocked && !v.is_duress_mode {
+                                    let (_, auto_bk, dir_opt) = v.get_backup_config();
+                                    if auto_bk && dir_opt.is_some() {
+                                        let _ = v.sync_zero_knowledge_backup(None);
+                                    }
+                                }
+                                v.lock();
+                            }
+                            let _ = app.emit("vault-auto-locked", ());
+                        }
                         "boss_lock" => {
                             let wd_state = app.state::<WebDavState>();
                             if let Ok(mut wd) = wd_state.lock() {
                                 wd.stop();
+                            }
+                            let ps_state = app.state::<PreviewServerState>();
+                            if let Ok(ps) = ps_state.lock() {
+                                ps.revoke_tokens();
                             }
                             let state = app.state::<VaultState>();
                             if let Ok(mut v) = state.lock() {
@@ -1075,6 +1283,10 @@ pub fn run() {
                             let wd_state = app.state::<WebDavState>();
                             if let Ok(mut wd) = wd_state.lock() {
                                 wd.stop();
+                            }
+                            let ps_state = app.state::<PreviewServerState>();
+                            if let Ok(mut ps) = ps_state.lock() {
+                                ps.stop();
                             }
                             let state = app.state::<VaultState>();
                             if let Ok(mut v) = state.lock() {
@@ -1150,6 +1362,10 @@ pub fn run() {
                         if let Ok(mut wd) = wd_state.lock() {
                             wd.stop();
                         }
+                        let ps_state = handle.state::<PreviewServerState>();
+                        if let Ok(ps) = ps_state.lock() {
+                            ps.revoke_tokens();
+                        }
                         let _ = handle.emit("vault-auto-locked", ());
                     }
                     was_unlocked = unlocked;
@@ -1198,6 +1414,20 @@ pub fn run() {
             create_virtual_folder,
             move_entries_to_folder,
             read_entry_preview,
+            read_entry_thumbnail,
+            get_strip_exif_on_import,
+            set_strip_exif_on_import,
+            strip_entry_exif,
+            audit_vault_integrity,
+            cleanup_vault_orphans,
+            analyze_vault_storage,
+            move_entries_between_vaults,
+            get_backup_config,
+            set_backup_config,
+            sync_zero_knowledge_backup,
+            restore_zero_knowledge_backup,
+            list_audit_logs,
+            clear_audit_logs,
             open_entry,
             export_entry,
             export_entries_to_dir,
@@ -1286,6 +1516,11 @@ pub fn run() {
                     if let Some(wd_state) = window.try_state::<WebDavState>() {
                         if let Ok(mut wd) = wd_state.lock() {
                             wd.stop();
+                        }
+                    }
+                    if let Some(ps_state) = window.try_state::<PreviewServerState>() {
+                        if let Ok(mut ps) = ps_state.lock() {
+                            ps.stop();
                         }
                     }
                     if let Some(state) = window.try_state::<VaultState>() {

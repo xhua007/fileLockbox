@@ -2,22 +2,25 @@ use crate::biometrics;
 use crate::crypto;
 use crate::fs as vfs;
 use crate::keychain;
-use crate::models::{AppConfig, CreateVaultResult, Keyring, VaultEntry, VaultInfo, VaultProfile};
+use crate::media;
+use crate::models::{
+    ActiveEditSession, AppConfig, AuditLogEntry, BackupSyncResult, CreateVaultResult,
+    DuplicateGroup, Keyring, StorageCategoryStat, VaultCleanupResult, VaultEntry, VaultHealthIssue,
+    VaultHealthReport, VaultInfo, VaultProfile, VaultStorageAnalysis,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
 use directories::ProjectDirs;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 use zip::{write::FileOptions, CompressionMethod, ZipWriter};
-
-use crate::models::ActiveEditSession;
 
 #[derive(Clone, Debug)]
 pub struct ActiveEditTracking {
@@ -77,6 +80,8 @@ struct GuardState {
     recovery_failed_attempts: u32,
     #[serde(default)]
     recovery_lockout_until: Option<i64>,
+    #[serde(default)]
+    pending_audit_events: Vec<AuditLogEntry>,
 }
 
 /// security.json：按保险箱 id 隔离的防爆破状态集合。
@@ -503,6 +508,9 @@ impl VaultManager {
     fn keyring_path(&self) -> PathBuf {
         self.vault_dir.join("keyring.json")
     }
+    fn audit_path(&self) -> PathBuf {
+        self.vault_dir.join("audit.enc")
+    }
 
     pub fn vault_exists(&self) -> bool {
         self.salt_path().exists() && self.index_path().exists()
@@ -603,6 +611,11 @@ impl VaultManager {
             .ok()
             .and_then(|b| serde_json::from_slice::<GuardFile>(&b).ok())
             .unwrap_or_default();
+        let prev_pending = file
+            .vaults
+            .get(&self.current_vault_id)
+            .map(|g| g.pending_audit_events.clone())
+            .unwrap_or_default();
         file.vaults.insert(
             self.current_vault_id.clone(),
             GuardState {
@@ -610,6 +623,7 @@ impl VaultManager {
                 lockout_until: self.lockout_until,
                 recovery_failed_attempts: self.recovery_failed_attempts,
                 recovery_lockout_until: self.recovery_lockout_until,
+                pending_audit_events: prev_pending,
             },
         );
         let vaults_bytes = serde_json::to_vec(&file.vaults).unwrap_or_default();
@@ -644,6 +658,151 @@ impl VaultManager {
         self.recovery_lockout_until = g.recovery_lockout_until;
     }
 
+    /// 在未解锁（或伪装）阶段将安全告警事件记录到 HMAC 保护的 security.json 中，待主人下次真实解锁时转入加密 audit.enc
+    fn record_pending_audit(&self, event: &str, severity: &str, detail: &str) {
+        let key = guard_hmac_key(&self.data_base);
+        let mut file = fs::read(self.guard_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<GuardFile>(&b).ok())
+            .unwrap_or_default();
+        let mut g = file
+            .vaults
+            .get(&self.current_vault_id)
+            .cloned()
+            .unwrap_or_else(|| GuardState {
+                failed_attempts: self.failed_attempts,
+                lockout_until: self.lockout_until,
+                recovery_failed_attempts: self.recovery_failed_attempts,
+                recovery_lockout_until: self.recovery_lockout_until,
+                pending_audit_events: Vec::new(),
+            });
+        g.pending_audit_events.push(AuditLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now().timestamp_millis(),
+            event: event.to_string(),
+            severity: severity.to_string(),
+            detail: detail.to_string(),
+        });
+        if g.pending_audit_events.len() > 50 {
+            let overflow = g.pending_audit_events.len() - 50;
+            g.pending_audit_events.drain(..overflow);
+        }
+        file.vaults.insert(self.current_vault_id.clone(), g);
+        let vaults_bytes = serde_json::to_vec(&file.vaults).unwrap_or_default();
+        let mac = crypto::compute_hmac_sha256(&key, &vaults_bytes);
+        file.hmac = Some(STANDARD.encode(mac));
+        if let Ok(bytes) = serde_json::to_vec(&file) {
+            let _ = atomic_write(&self.guard_path(), &bytes);
+        }
+    }
+
+    /// 将安全审计记录追加到受 master_key 加密保护的 `audit.enc`（伪装模式下跳过以防泄露）
+    fn append_audit_log(&self, event: &str, severity: &str, detail: impl Into<String>) {
+        if !self.is_unlocked || self.is_duress_mode {
+            return;
+        }
+        let mk = match self.master_key.as_ref() {
+            Some(k) => k,
+            None => return,
+        };
+        let mut logs = self.read_audit_logs_with_key(mk).unwrap_or_default();
+        logs.push(AuditLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now().timestamp_millis(),
+            event: event.to_string(),
+            severity: severity.to_string(),
+            detail: detail.into(),
+        });
+        if logs.len() > 500 {
+            let overflow = logs.len() - 500;
+            logs.drain(..overflow);
+        }
+        if let Ok(json) = serde_json::to_vec(&logs) {
+            if let Ok(enc) = crypto::encrypt(&json, mk) {
+                let _ = atomic_write(&self.audit_path(), &enc);
+            }
+        }
+    }
+
+    fn flush_pending_audit_events(&self) {
+        if !self.is_unlocked || self.is_duress_mode {
+            return;
+        }
+        let key = guard_hmac_key(&self.data_base);
+        let mut file = match fs::read(self.guard_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<GuardFile>(&b).ok())
+        {
+            Some(f) => f,
+            None => return,
+        };
+        let pending = match file.vaults.get_mut(&self.current_vault_id) {
+            Some(g) if !g.pending_audit_events.is_empty() => {
+                std::mem::take(&mut g.pending_audit_events)
+            }
+            _ => return,
+        };
+        let vaults_bytes = serde_json::to_vec(&file.vaults).unwrap_or_default();
+        let mac = crypto::compute_hmac_sha256(&key, &vaults_bytes);
+        file.hmac = Some(STANDARD.encode(mac));
+        if let Ok(bytes) = serde_json::to_vec(&file) {
+            let _ = atomic_write(&self.guard_path(), &bytes);
+        }
+
+        if let Some(mk) = self.master_key.as_ref() {
+            let mut logs = self.read_audit_logs_with_key(mk).unwrap_or_default();
+            logs.extend(pending);
+            if logs.len() > 500 {
+                let overflow = logs.len() - 500;
+                logs.drain(..overflow);
+            }
+            if let Ok(json) = serde_json::to_vec(&logs) {
+                if let Ok(enc) = crypto::encrypt(&json, mk) {
+                    let _ = atomic_write(&self.audit_path(), &enc);
+                }
+            }
+        }
+    }
+
+    fn read_audit_logs_with_key(&self, key: &[u8; 32]) -> Result<Vec<AuditLogEntry>, String> {
+        let path = self.audit_path();
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let enc = fs::read(&path).map_err(|e| format!("读取审计日志失败: {e}"))?;
+        let plain = crypto::decrypt(&enc, key)?;
+        serde_json::from_slice::<Vec<AuditLogEntry>>(&plain)
+            .map_err(|e| format!("解析审计日志失败: {e}"))
+    }
+
+    pub fn list_audit_logs(&self) -> Result<Vec<AuditLogEntry>, String> {
+        let mk = self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Ok(Vec::new());
+        }
+        let mut logs = self.read_audit_logs_with_key(&mk)?;
+        logs.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        Ok(logs)
+    }
+
+    pub fn clear_audit_logs(&mut self) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Ok(());
+        }
+        let logs: Vec<AuditLogEntry> = vec![AuditLogEntry {
+            id: Uuid::new_v4().to_string(),
+            timestamp: Utc::now().timestamp_millis(),
+            event: "audit_cleared".to_string(),
+            severity: "info".to_string(),
+            detail: "主人已手动清空历史安全审计日志".to_string(),
+        }];
+        let json = serde_json::to_vec(&logs).map_err(|e| format!("序列化审计日志失败: {e}"))?;
+        let enc = crypto::encrypt(&json, &mk)?;
+        atomic_write(&self.audit_path(), &enc)?;
+        Ok(())
+    }
+
     fn lockout_cooldown(attempts: u32) -> i64 {
         match attempts {
             0..=2 => 0,
@@ -674,6 +833,12 @@ impl VaultManager {
         }
         let idle = Utc::now().timestamp() - self.last_activity.get();
         if idle >= (self.auto_lock_minutes as i64) * 60 {
+            if !self.is_duress_mode {
+                let (_, auto_bk, dir_opt) = self.get_backup_config();
+                if auto_bk && dir_opt.is_some() {
+                    let _ = self.sync_zero_knowledge_backup(None);
+                }
+            }
             self.lock();
         }
     }
@@ -810,6 +975,11 @@ impl VaultManager {
                 self.failed_attempts = 0;
                 self.lockout_until = None;
                 self.persist_guard();
+                self.record_pending_audit(
+                    "unlock_failed",
+                    "alert",
+                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
+                );
                 mk
             }
             Err(_) => {
@@ -818,6 +988,11 @@ impl VaultManager {
                     self.failed_attempts = 0;
                     self.lockout_until = None;
                     self.persist_guard();
+                self.record_pending_audit(
+                    "unlock_failed",
+                    "alert",
+                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
+                );
                     duress_mk = Some(d_mk);
                     d_mk
                 } else {
@@ -828,6 +1003,16 @@ impl VaultManager {
                         self.lockout_until = Some(Utc::now().timestamp() + cooldown);
                     }
                     self.persist_guard();
+                self.record_pending_audit(
+                    "unlock_failed",
+                    "alert",
+                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
+                );
+                    self.record_pending_audit(
+                        "unlock_failed",
+                        if self.failed_attempts >= 3 { "alert" } else { "warn" },
+                        &format!("密码解锁失败（连续第 {} 次尝试）", self.failed_attempts),
+                    );
                     if cooldown > 0 {
                         return Err(format!(
                             "密码错误！已连续输错 {} 次，安全保护触发，请等待 {} 秒后再试",
@@ -859,6 +1044,12 @@ impl VaultManager {
             self.data_dir = decoy_data;
             self.temp_dir = decoy_temp;
             self.is_duress_mode = true;
+            // 在切换 vault_dir 前向真实库静默记录胁迫密码触发告警（待主人真实解锁时审计呈现）
+            {
+                let real_guard_vault_id = self.current_vault_id.clone();
+                let _ = real_guard_vault_id;
+                self.record_pending_audit("duress", "alert", "检测到有人使用胁迫密码解锁进入伪装空间");
+            }
 
             self.entries = self.load_index_with_key(&d_mk)?;
             self.master_key = Some(crypto::ProtectedMasterKey::new(d_mk));
@@ -878,6 +1069,8 @@ impl VaultManager {
         self.touch();
         let _ = self.purge_expired_trash();
         let _ = self.purge_expired_entries();
+        self.flush_pending_audit_events();
+        self.append_audit_log("unlock", "info", "使用主密码成功解锁保险箱");
 
         if remember {
             let _ = self.remember_device_credentials(&master_key);
@@ -1204,9 +1397,16 @@ impl VaultManager {
                     self.recovery_failed_attempts = 0;
                     self.recovery_lockout_until = None;
                     self.persist_guard();
+                self.record_pending_audit(
+                    "unlock_failed",
+                    "alert",
+                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
+                );
                     self.touch();
                     let _ = self.purge_expired_trash();
                     let _ = self.purge_expired_entries();
+                    self.flush_pending_audit_events();
+                    self.append_audit_log("unlock", "info", "通过系统免密/生物识别安全通道解锁保险箱");
                     return Ok(self.entries.clone());
                 }
             }
@@ -1504,6 +1704,8 @@ impl VaultManager {
                 tags: Vec::new(),
                 expires_at: None,
                 parent_id: parent_id.clone(),
+                thumb_path: None,
+                content_hash: None,
             });
             vid
         };
@@ -1623,11 +1825,15 @@ impl VaultManager {
             name: String,
             blob_name: String,
             blob_path: PathBuf,
+            thumb_name: Option<String>,
+            thumb_full_path: Option<PathBuf>,
+            content_hash: Option<String>,
             size: u64,
             kind: String,
             target_parent_id: Option<String>,
         }
 
+        let strip_exif = self.get_strip_exif_on_import();
         let total_files = valid_paths.len();
         let existing = self.entries.clone();
         let concurrency = std::thread::available_parallelism()
@@ -1657,6 +1863,9 @@ impl VaultManager {
 
                     let blob_name = format!("{}.bin", Uuid::new_v4());
                     let blob_path = data_dir.join(&blob_name);
+                    let mut thumb_name_out: Option<String> = None;
+                    let mut thumb_full_out: Option<PathBuf> = None;
+                    let mut hash_out: Option<String> = None;
 
                     let res = if is_dir {
                         let zip_path = temp_dir.join(format!("zip-{}.tmp", Uuid::new_v4()));
@@ -1692,31 +1901,107 @@ impl VaultManager {
                             enc_res.map(|s| ("folder".to_string(), s))
                         }
                     } else {
-                        crypto::encrypt_file_stream_with_progress(
-                            &p,
-                            &blob_path,
-                            &mk_bytes,
-                            |done, total| {
-                                if let Ok(mut cb) = on_progress_mutex.lock() {
-                                    let percent = if total > 0 {
-                                        (done as f32 / total as f32) * 100.0
-                                    } else {
-                                        100.0
-                                    };
-                                    cb(crate::models::OperationProgress {
-                                        stage: "encrypt".to_string(),
-                                        current_file: idx + 1,
-                                        total_files,
-                                        file_name: name.clone(),
-                                        processed_bytes: done,
-                                        total_bytes: total,
-                                        percent,
-                                        is_finished: false,
-                                    });
+                        let ext = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let src_len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        let is_thumb_img = matches!(
+                            ext.as_str(),
+                            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+                        );
+                        let can_load_img = (is_thumb_img || (strip_exif && media::is_exif_strippable_ext(&ext)))
+                            && src_len <= 40 * 1024 * 1024;
+
+                        if can_load_img {
+                            if let Ok(raw_bytes) = fs::read(&p) {
+                                let cleaned = if strip_exif && media::is_exif_strippable_ext(&ext) {
+                                    media::strip_image_metadata_bytes(&ext, &raw_bytes)
+                                } else {
+                                    None
+                                };
+                                let final_bytes = cleaned.as_deref().unwrap_or(&raw_bytes);
+                                hash_out = Some(crypto::sha256_bytes(final_bytes));
+
+                                if is_thumb_img {
+                                    if let Some(thumb_jpeg) = media::generate_image_thumbnail_jpeg(final_bytes, 320) {
+                                        let tn = format!("{}.thumb.bin", Uuid::new_v4());
+                                        let tp = data_dir.join(&tn);
+                                        if crypto::encrypt_bytes_to_file(&thumb_jpeg, &tp, &mk_bytes).is_ok() {
+                                            thumb_name_out = Some(tn);
+                                            thumb_full_out = Some(tp);
+                                        }
+                                    }
                                 }
-                            },
-                        )
-                        .map(|s| ("file".to_string(), s))
+
+                                let enc_res = if cleaned.is_some() {
+                                    crypto::encrypt_bytes_to_file(final_bytes, &blob_path, &mk_bytes)
+                                } else {
+                                    crypto::encrypt_file_stream_with_progress(
+                                        &p,
+                                        &blob_path,
+                                        &mk_bytes,
+                                        |done, total| {
+                                            if let Ok(mut cb) = on_progress_mutex.lock() {
+                                                let percent = if total > 0 {
+                                                    (done as f32 / total as f32) * 100.0
+                                                } else {
+                                                    100.0
+                                                };
+                                                cb(crate::models::OperationProgress {
+                                                    stage: "encrypt".to_string(),
+                                                    current_file: idx + 1,
+                                                    total_files,
+                                                    file_name: name.clone(),
+                                                    processed_bytes: done,
+                                                    total_bytes: total,
+                                                    percent,
+                                                    is_finished: false,
+                                                });
+                                            }
+                                        },
+                                    )
+                                };
+                                enc_res.map(|s| ("file".to_string(), s))
+                            } else {
+                                hash_out = crypto::sha256_file(&p).ok();
+                                crypto::encrypt_file_stream_with_progress(
+                                    &p,
+                                    &blob_path,
+                                    &mk_bytes,
+                                    |_, _| {},
+                                )
+                                .map(|s| ("file".to_string(), s))
+                            }
+                        } else {
+                            hash_out = crypto::sha256_file(&p).ok();
+                            crypto::encrypt_file_stream_with_progress(
+                                &p,
+                                &blob_path,
+                                &mk_bytes,
+                                |done, total| {
+                                    if let Ok(mut cb) = on_progress_mutex.lock() {
+                                        let percent = if total > 0 {
+                                            (done as f32 / total as f32) * 100.0
+                                        } else {
+                                            100.0
+                                        };
+                                        cb(crate::models::OperationProgress {
+                                            stage: "encrypt".to_string(),
+                                            current_file: idx + 1,
+                                            total_files,
+                                            file_name: name.clone(),
+                                            processed_bytes: done,
+                                            total_bytes: total,
+                                            percent,
+                                            is_finished: false,
+                                        });
+                                    }
+                                },
+                            )
+                            .map(|s| ("file".to_string(), s))
+                        }
                     };
 
                     let mut res_lock = results.lock().unwrap();
@@ -1727,12 +2012,18 @@ impl VaultManager {
                                 name,
                                 blob_name,
                                 blob_path,
+                                thumb_name: thumb_name_out,
+                                thumb_full_path: thumb_full_out,
+                                content_hash: hash_out,
                                 size,
                                 kind,
                                 target_parent_id,
                             }));
                         }
                         Err(e) => {
+                            if let Some(ref tfp) = thumb_full_out {
+                                let _ = fs::remove_file(tfp);
+                            }
                             res_lock.push(Err(e));
                         }
                     }
@@ -1750,6 +2041,9 @@ impl VaultManager {
                         if !entry.cipher_path.is_empty() {
                             let _ = fs::remove_file(self.data_dir.join(&entry.cipher_path));
                         }
+                        if let Some(ref tn) = entry.thumb_path {
+                            let _ = fs::remove_file(self.data_dir.join(tn));
+                        }
                     }
                     return Err(err);
                 }
@@ -1763,6 +2057,9 @@ impl VaultManager {
             });
             if is_dup {
                 let _ = fs::remove_file(&item.blob_path);
+                if let Some(ref tfp) = item.thumb_full_path {
+                    let _ = fs::remove_file(tfp);
+                }
                 skipped += 1;
                 continue;
             }
@@ -1780,6 +2077,8 @@ impl VaultManager {
                 tags: Vec::new(),
                 expires_at: None,
                 parent_id: item.target_parent_id,
+                thumb_path: item.thumb_name,
+                content_hash: item.content_hash,
             };
             added.push(entry);
         }
@@ -1852,9 +2151,17 @@ impl VaultManager {
         Ok(final_dir)
     }
 
-    /// 内存无痕预览：针对常见图片、文本、PDF 等在 RAM 中直接解密，
+    /// 内存无痕预览：针对常见图片（含 HEIC 转码）、文本、Office(.docx/.xlsx)、PDF、音视频流在 RAM 中直接解密，
     /// 0 字节写入磁盘，彻底避免外部 App 缓存、系统 Spotlight 索引与物理磁盘残留。
     pub fn read_entry_preview(&self, id: &str) -> Result<crate::models::EntryPreviewData, String> {
+        self.read_entry_preview_with_options(id, false)
+    }
+
+    pub fn read_entry_preview_with_options(
+        &self,
+        id: &str,
+        prefer_stream: bool,
+    ) -> Result<crate::models::EntryPreviewData, String> {
         let entry = self
             .entries
             .iter()
@@ -1873,6 +2180,7 @@ impl VaultManager {
                 data_base64: None,
                 text_content: None,
                 size: entry.size,
+                stream_url: None,
             });
         }
 
@@ -1887,6 +2195,7 @@ impl VaultManager {
                 data_base64: None,
                 text_content: Some(text),
                 size: entry.size,
+                stream_url: None,
             });
         }
 
@@ -1896,10 +2205,12 @@ impl VaultManager {
             .and_then(|s| s.to_str())
             .unwrap_or("");
 
-        let is_image = matches!(
+        let is_web_image = matches!(
             ext,
             "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico"
         );
+        let is_transcode_image = matches!(ext, "heic" | "heif" | "tif" | "tiff");
+        let is_office = matches!(ext, "docx" | "xlsx");
         let is_text = matches!(
             ext,
             "txt"
@@ -1922,6 +2233,7 @@ impl VaultManager {
                 | "scss"
                 | "log"
                 | "csv"
+                | "tsv"
                 | "xml"
                 | "toml"
                 | "yaml"
@@ -1936,12 +2248,12 @@ impl VaultManager {
         );
         let is_pdf = ext == "pdf";
         let is_audio = matches!(ext, "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac");
-        let is_video = matches!(ext, "mp4" | "webm");
+        let is_video = matches!(ext, "mp4" | "m4v" | "mov" | "webm");
 
-        let max_text_size = 5 * 1024 * 1024; // 5 MB
-        let max_media_size = 30 * 1024 * 1024; // 30 MB
+        let max_text_size = 5 * 1024 * 1024;
+        let max_media_size = 40 * 1024 * 1024;
 
-        if is_image && entry.size <= max_media_size {
+        if is_web_image && entry.size <= max_media_size {
             let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
             let mime = match ext {
                 "png" => "image/png",
@@ -1962,7 +2274,40 @@ impl VaultManager {
                 data_base64: Some(b64),
                 text_content: None,
                 size: entry.size,
+                stream_url: None,
             });
+        }
+
+        if is_transcode_image && entry.size <= max_media_size {
+            let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+            if let Some(jpeg) = media::transcode_image_to_jpeg(&data, 2560) {
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "image".to_string(),
+                    mime_type: "image/jpeg".to_string(),
+                    data_base64: Some(STANDARD.encode(&jpeg)),
+                    text_content: None,
+                    size: entry.size,
+                    stream_url: None,
+                });
+            }
+        }
+
+        if is_office && entry.size <= 20 * 1024 * 1024 {
+            let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+            if let Some(text) = media::extract_office_preview_text(ext, &data) {
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "text".to_string(),
+                    mime_type: "text/plain".to_string(),
+                    data_base64: None,
+                    text_content: Some(text),
+                    size: entry.size,
+                    stream_url: None,
+                });
+            }
         }
 
         if is_text && entry.size <= max_text_size {
@@ -1976,61 +2321,106 @@ impl VaultManager {
                 data_base64: None,
                 text_content: Some(text),
                 size: entry.size,
+                stream_url: None,
             });
         }
 
-        if is_pdf && entry.size <= max_media_size {
-            let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
-            let b64 = STANDARD.encode(&data);
-            return Ok(crate::models::EntryPreviewData {
-                id: entry.id,
-                name: entry.name,
-                kind: "pdf".to_string(),
-                mime_type: "application/pdf".to_string(),
-                data_base64: Some(b64),
-                text_content: None,
-                size: entry.size,
-            });
+        if is_pdf {
+            if prefer_stream && entry.size > 4 * 1024 * 1024 {
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "pdf".to_string(),
+                    mime_type: "application/pdf".to_string(),
+                    data_base64: None,
+                    text_content: None,
+                    size: entry.size,
+                    stream_url: None,
+                });
+            }
+            if entry.size <= max_media_size {
+                let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+                let b64 = STANDARD.encode(&data);
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "pdf".to_string(),
+                    mime_type: "application/pdf".to_string(),
+                    data_base64: Some(b64),
+                    text_content: None,
+                    size: entry.size,
+                    stream_url: None,
+                });
+            }
         }
 
-        if is_audio && entry.size <= max_media_size {
-            let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        if is_audio {
             let mime = match ext {
                 "mp3" => "audio/mpeg",
                 "wav" => "audio/wav",
                 "ogg" => "audio/ogg",
-                "m4a" => "audio/mp4",
+                "m4a" | "aac" => "audio/mp4",
+                "flac" => "audio/flac",
                 _ => "audio/mpeg",
             };
-            let b64 = STANDARD.encode(&data);
-            return Ok(crate::models::EntryPreviewData {
-                id: entry.id,
-                name: entry.name,
-                kind: "audio".to_string(),
-                mime_type: mime.to_string(),
-                data_base64: Some(b64),
-                text_content: None,
-                size: entry.size,
-            });
+            if prefer_stream {
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "audio".to_string(),
+                    mime_type: mime.to_string(),
+                    data_base64: None,
+                    text_content: None,
+                    size: entry.size,
+                    stream_url: None,
+                });
+            }
+            if entry.size <= max_media_size {
+                let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "audio".to_string(),
+                    mime_type: mime.to_string(),
+                    data_base64: Some(STANDARD.encode(&data)),
+                    text_content: None,
+                    size: entry.size,
+                    stream_url: None,
+                });
+            }
         }
 
-        if is_video && entry.size <= max_media_size {
-            let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        if is_video {
             let mime = match ext {
-                "mp4" => "video/mp4",
                 "webm" => "video/webm",
+                "mov" => "video/quicktime",
                 _ => "video/mp4",
             };
-            let b64 = STANDARD.encode(&data);
-            return Ok(crate::models::EntryPreviewData {
-                id: entry.id,
-                name: entry.name,
-                kind: "video".to_string(),
-                mime_type: mime.to_string(),
-                data_base64: Some(b64),
-                text_content: None,
-                size: entry.size,
-            });
+            if prefer_stream {
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "video".to_string(),
+                    mime_type: mime.to_string(),
+                    data_base64: None,
+                    text_content: None,
+                    size: entry.size,
+                    stream_url: None,
+                });
+            }
+            if entry.size <= max_media_size {
+                let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "video".to_string(),
+                    mime_type: mime.to_string(),
+                    data_base64: Some(STANDARD.encode(&data)),
+                    text_content: None,
+                    size: entry.size,
+                    stream_url: None,
+                });
+            }
         }
 
         Ok(crate::models::EntryPreviewData {
@@ -2041,7 +2431,83 @@ impl VaultManager {
             data_base64: None,
             text_content: None,
             size: entry.size,
+            stream_url: None,
         })
+    }
+
+    /// 读取图片缩略图（优先使用独立加密的 `.thumb.bin`；若旧条目尚未生成，则纯内存惰性生成并落盘密文缩略图）
+    pub fn read_entry_thumbnail(&mut self, id: &str) -> Result<Option<String>, String> {
+        let mk = self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+
+        if let Some(ref tp_rel) = self.entries[pos].thumb_path {
+            if !tp_rel.is_empty() {
+                let tp = self.data_dir.join(tp_rel);
+                if tp.exists() {
+                    if let Ok(bytes) = crypto::decrypt_file_to_bytes(&tp, &mk) {
+                        return Ok(Some(format!(
+                            "data:image/jpeg;base64,{}",
+                            STANDARD.encode(&bytes)
+                        )));
+                    }
+                }
+            }
+        }
+
+        let entry = self.entries[pos].clone();
+        if entry.kind == "vdir" || entry.kind == "folder" || entry.size > 40 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let lower = entry.name.to_lowercase();
+        let ext = Path::new(&lower)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let is_img = matches!(
+            ext,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "svg"
+        );
+        if !is_img {
+            return Ok(None);
+        }
+
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        if let Some(jpeg) = media::generate_image_thumbnail_jpeg(&data, 320) {
+            let tn = format!("{}.thumb.bin", Uuid::new_v4());
+            let tp = self.data_dir.join(&tn);
+            if crypto::encrypt_bytes_to_file(&jpeg, &tp, &mk).is_ok() {
+                self.entries[pos].thumb_path = Some(tn);
+                let _ = self.save_index();
+            }
+            return Ok(Some(format!(
+                "data:image/jpeg;base64,{}",
+                STANDARD.encode(&jpeg)
+            )));
+        }
+
+        if data.len() <= 2 * 1024 * 1024
+            && matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg")
+        {
+            let mime = match ext {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "gif" => "image/gif",
+                "webp" => "image/webp",
+                "svg" => "image/svg+xml",
+                "bmp" => "image/bmp",
+                _ => "image/png",
+            };
+            return Ok(Some(format!(
+                "data:{mime};base64,{}",
+                STANDARD.encode(&data)
+            )));
+        }
+        Ok(None)
     }
 
     pub fn open_entry(&self, id: &str) -> Result<(), String> {
@@ -2351,6 +2817,8 @@ impl VaultManager {
             tags: Vec::new(),
             expires_at: None,
             parent_id,
+            thumb_path: None,
+            content_hash: None,
         };
         self.entries.push(entry.clone());
         self.save_index()?;
@@ -2705,6 +3173,8 @@ impl VaultManager {
             tags: vec!["日常".into()],
             expires_at: None,
             parent_id: None,
+            thumb_path: None,
+            content_hash: None,
         }];
 
         let decoy_anchor = format!("{}__decoy", self.current_vault_id);
@@ -3076,6 +3546,8 @@ impl VaultManager {
             tags: Vec::new(),
             expires_at: None,
             parent_id: None,
+            thumb_path: None,
+            content_hash: Some(crypto::sha256_bytes(data)),
         };
         self.entries.push(entry);
         self.save_index()?;
@@ -3155,6 +3627,8 @@ impl VaultManager {
                 tags: Vec::new(),
                 expires_at: None,
                 parent_id,
+                thumb_path: None,
+                content_hash: Some(crypto::sha256_bytes(note_bytes)),
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -3182,6 +3656,11 @@ impl VaultManager {
             if !entry.cipher_path.is_empty() {
                 let blob = self.data_dir.join(&entry.cipher_path);
                 let _ = best_effort_erase_file(&blob);
+            }
+            if let Some(ref tp) = entry.thumb_path {
+                if !tp.is_empty() {
+                    let _ = best_effort_erase_file(&self.data_dir.join(tp));
+                }
             }
             let _ = self.finish_entry_edit(id);
         }
@@ -3238,6 +3717,7 @@ impl VaultManager {
         if self.has_saved_password() {
             let _ = self.remember_device_credentials(&mk);
         }
+        self.append_audit_log("password_change", "info", "已更改保险箱主密码并刷新恢复码");
         Ok(new_recovery)
     }
 
@@ -3273,6 +3753,11 @@ impl VaultManager {
                 self.recovery_failed_attempts = 0;
                 self.recovery_lockout_until = None;
                 self.persist_guard();
+                self.record_pending_audit(
+                    "unlock_failed",
+                    "alert",
+                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
+                );
                 mk
             }
             Err(_) => {
@@ -3282,6 +3767,11 @@ impl VaultManager {
                     self.recovery_lockout_until = Some(Utc::now().timestamp() + cooldown);
                 }
                 self.persist_guard();
+                self.record_pending_audit(
+                    "unlock_failed",
+                    "alert",
+                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
+                );
                 if cooldown > 0 {
                     return Err(format!(
                         "恢复码错误！已连续输错 {} 次，安全保护触发，请等待 {} 秒后再试",
@@ -3310,6 +3800,8 @@ impl VaultManager {
         self.touch();
         let _ = self.purge_expired_trash();
         let _ = self.purge_expired_entries();
+        self.flush_pending_audit_events();
+        self.append_audit_log("recovery", "warn", "已通过恢复码重置主密码并解锁");
         Ok(new_recovery)
     }
 
@@ -3749,6 +4241,11 @@ impl VaultManager {
                                 if atomic_replace(&temp_blob, &blob_path).is_ok() {
                                     self.entries[pos].size = cur_size;
                                     self.entries[pos].added_at = Utc::now().timestamp_millis();
+                                    self.entries[pos].content_hash =
+                                        crypto::sha256_file(&tracking.temp_path).ok();
+                                    if let Some(old_tp) = self.entries[pos].thumb_path.take() {
+                                        let _ = best_effort_erase_file(&self.data_dir.join(old_tp));
+                                    }
                                     let _ = self.save_index();
                                 }
                             }
@@ -3826,6 +4323,899 @@ impl VaultManager {
             total
         }
         Ok(dir_size(&self.vault_dir))
+    }
+
+    pub fn get_strip_exif_on_import(&self) -> bool {
+        load_config(&self.config_path)
+            .and_then(|c| c.strip_exif_on_import)
+            .unwrap_or(false)
+    }
+
+    pub fn set_strip_exif_on_import(&mut self, enabled: bool) -> Result<(), String> {
+        let mut cfg = load_config(&self.config_path).unwrap_or_default();
+        cfg.strip_exif_on_import = Some(enabled);
+        save_meta_json(&self.config_path, &cfg)?;
+        Ok(())
+    }
+
+    /// 对保险箱内单张照片原地无损剥离 EXIF / IPTC / XMP / GPS 隐私元数据并重加密
+    pub fn strip_entry_exif_in_place(&mut self, id: &str) -> Result<VaultEntry, String> {
+        let mk = self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if self.entries[pos].kind != "file" {
+            return Err("仅支持对普通图片文件剥离 EXIF 元数据".into());
+        }
+        let ext = Path::new(&self.entries[pos].name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !media::is_exif_strippable_ext(&ext) {
+            return Err("当前仅支持对 JPEG / PNG 照片无损剥离 EXIF 元数据".into());
+        }
+        let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+        let plain = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let cleaned = match media::strip_image_metadata_bytes(&ext, &plain) {
+            Some(c) => c,
+            None => return Ok(self.entries[pos].clone()),
+        };
+
+        let temp_blob = self.temp_dir.join(format!("{}.exif.tmp", Uuid::new_v4()));
+        crypto::encrypt_bytes_to_file(&cleaned, &temp_blob, &mk)?;
+        atomic_replace(&temp_blob, &blob_path)?;
+
+        self.entries[pos].size = cleaned.len() as u64;
+        self.entries[pos].content_hash = Some(crypto::sha256_bytes(&cleaned));
+        if let Some(old_tp) = self.entries[pos].thumb_path.take() {
+            let _ = best_effort_erase_file(&self.data_dir.join(old_tp));
+        }
+        if let Some(jpeg) = media::generate_image_thumbnail_jpeg(&cleaned, 320) {
+            let tn = format!("{}.thumb.bin", Uuid::new_v4());
+            if crypto::encrypt_bytes_to_file(&jpeg, &self.data_dir.join(&tn), &mk).is_ok() {
+                self.entries[pos].thumb_path = Some(tn);
+            }
+        }
+        let updated = self.entries[pos].clone();
+        self.save_index()?;
+        self.append_audit_log(
+            "exif_strip",
+            "info",
+            format!("已无损抹除图片「{}」的 EXIF/GPS 隐私元数据", updated.name),
+        );
+        Ok(updated)
+    }
+
+    /// 保险箱数据一致性与密码学完整性深度体检
+    pub fn audit_vault_integrity(&self) -> Result<VaultHealthReport, String> {
+        let mk = self.require_unlocked()?;
+        let mut issues = Vec::new();
+        let mut healthy_entries = 0usize;
+        let mut missing_thumb_count = 0usize;
+        let mut referenced_files: HashSet<String> = HashSet::new();
+
+        for entry in &self.entries {
+            if entry.kind == "vdir" || entry.cipher_path.is_empty() {
+                healthy_entries += 1;
+                continue;
+            }
+            referenced_files.insert(entry.cipher_path.clone());
+            if let Some(ref tp) = entry.thumb_path {
+                if !tp.is_empty() {
+                    referenced_files.insert(tp.clone());
+                    if !self.data_dir.join(tp).exists() {
+                        missing_thumb_count += 1;
+                    }
+                }
+            } else if !entry.is_deleted {
+                let lower = entry.name.to_ascii_lowercase();
+                let ext = Path::new(&lower)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if matches!(
+                    ext,
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+                ) {
+                    missing_thumb_count += 1;
+                }
+            }
+
+            let blob_path = self.data_dir.join(&entry.cipher_path);
+            if !blob_path.exists() {
+                issues.push(VaultHealthIssue {
+                    issue_type: "missing_blob".to_string(),
+                    entry_id: entry.id.clone(),
+                    entry_name: entry.name.clone(),
+                    detail: format!("密文文件缺失（{}）", entry.cipher_path),
+                });
+                continue;
+            }
+            match crypto::verify_encrypted_file_integrity(&blob_path, &mk) {
+                Ok(_) => healthy_entries += 1,
+                Err(err) => issues.push(VaultHealthIssue {
+                    issue_type: "corrupted_blob".to_string(),
+                    entry_id: entry.id.clone(),
+                    entry_name: entry.name.clone(),
+                    detail: err,
+                }),
+            }
+        }
+
+        let mut orphan_files = Vec::new();
+        let mut orphan_bytes = 0u64;
+        if let Ok(rd) = fs::read_dir(&self.data_dir) {
+            for item in rd.flatten() {
+                let fname = item.file_name().to_string_lossy().to_string();
+                if fname.starts_with('.') {
+                    continue;
+                }
+                if !referenced_files.contains(&fname) {
+                    if let Ok(meta) = item.metadata() {
+                        if meta.is_file() {
+                            orphan_bytes += meta.len();
+                            orphan_files.push(fname);
+                        }
+                    }
+                }
+            }
+        }
+        orphan_files.sort();
+
+        self.append_audit_log(
+            "health_check",
+            if issues.is_empty() { "info" } else { "warn" },
+            format!(
+                "完成完整性体检：总条目 {}，健康 {}，异常 {}，孤立碎片 {}",
+                self.entries.len(),
+                healthy_entries,
+                issues.len(),
+                orphan_files.len()
+            ),
+        );
+
+        Ok(VaultHealthReport {
+            checked_at: Utc::now().timestamp_millis(),
+            total_entries: self.entries.len(),
+            healthy_entries,
+            missing_thumb_count,
+            issues,
+            orphan_files,
+            orphan_bytes,
+        })
+    }
+
+    /// 清理孤立密文碎片、移除无法修复的坏损索引项，并可顺便为缺失缩略图的历史图片重建密文缩略图
+    pub fn cleanup_vault_orphans(
+        &mut self,
+        remove_broken_ids: Vec<String>,
+        orphan_files: Vec<String>,
+        rebuild_thumbs: bool,
+    ) -> Result<VaultCleanupResult, String> {
+        let mk = self.require_unlocked()?;
+        let mut removed_orphans = 0usize;
+        let mut reclaimed_bytes = 0u64;
+
+        let mut referenced_files: HashSet<String> = HashSet::new();
+        for e in &self.entries {
+            if !e.cipher_path.is_empty() {
+                referenced_files.insert(e.cipher_path.clone());
+            }
+            if let Some(ref tp) = e.thumb_path {
+                if !tp.is_empty() {
+                    referenced_files.insert(tp.clone());
+                }
+            }
+        }
+
+        for fname in orphan_files {
+            if fname.contains('/') || fname.contains('\\') || fname.contains("..") {
+                continue;
+            }
+            if referenced_files.contains(&fname) {
+                continue;
+            }
+            let p = self.data_dir.join(&fname);
+            if p.is_file() {
+                let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                if best_effort_erase_file(&p).is_ok() {
+                    removed_orphans += 1;
+                    reclaimed_bytes += sz;
+                }
+            }
+        }
+
+        let broken_set: HashSet<String> = remove_broken_ids.into_iter().collect();
+        let before_len = self.entries.len();
+        if !broken_set.is_empty() {
+            let ids_to_del: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|e| broken_set.contains(&e.id))
+                .map(|e| e.id.clone())
+                .collect();
+            for id in ids_to_del {
+                self.delete_stored_entry(&id);
+            }
+        }
+        let removed_broken_entries = before_len.saturating_sub(self.entries.len());
+
+        let mut rebuilt_thumbs = 0usize;
+        if rebuild_thumbs {
+            let candidate_ids: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|e| {
+                    !e.is_deleted
+                        && e.kind == "file"
+                        && e.size <= 40 * 1024 * 1024
+                        && e.thumb_path
+                            .as_ref()
+                            .map(|tp| tp.is_empty() || !self.data_dir.join(tp).exists())
+                            .unwrap_or(true)
+                })
+                .filter(|e| {
+                    let lower = e.name.to_ascii_lowercase();
+                    matches!(
+                        Path::new(&lower).extension().and_then(|s| s.to_str()).unwrap_or(""),
+                        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+                    )
+                })
+                .map(|e| e.id.clone())
+                .collect();
+
+            for id in candidate_ids {
+                if self.read_entry_thumbnail(&id).ok().flatten().is_some() {
+                    rebuilt_thumbs += 1;
+                }
+            }
+        }
+
+        if removed_broken_entries > 0 {
+            self.save_index()?;
+        }
+        self.append_audit_log(
+            "health_check",
+            "info",
+            format!(
+                "执行库清理：擦除孤立密文 {} 个，清理坏记录 {} 条，重建缩略图 {} 张",
+                removed_orphans, removed_broken_entries, rebuilt_thumbs
+            ),
+        );
+        let _ = mk;
+        Ok(VaultCleanupResult {
+            removed_orphans,
+            reclaimed_bytes,
+            removed_broken_entries,
+            rebuilt_thumbs,
+        })
+    }
+
+    fn category_for_entry(e: &VaultEntry) -> &'static str {
+        if e.kind == "vdir" || e.kind == "folder" {
+            return "文件夹";
+        }
+        if e.kind == "note" {
+            return "便签";
+        }
+        let ext = Path::new(&e.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "svg" | "bmp" | "heic" | "heif" | "ico" | "tif" | "tiff"
+        ) {
+            return "图片";
+        }
+        if matches!(ext.as_str(), "mp4" | "mov" | "avi" | "mkv" | "webm" | "flv" | "m4v") {
+            return "视频";
+        }
+        if matches!(ext.as_str(), "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg") {
+            return "音频";
+        }
+        if matches!(
+            ext.as_str(),
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "markdown" | "csv" | "tsv" | "rtf"
+        ) {
+            return "文档";
+        }
+        if matches!(ext.as_str(), "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "dmg") {
+            return "压缩包";
+        }
+        if matches!(
+            ext.as_str(),
+            "js" | "ts" | "jsx" | "tsx" | "py" | "rs" | "go" | "java" | "c" | "cpp" | "h" | "css" | "html" | "json" | "xml" | "yaml" | "yml" | "toml" | "sh" | "sql"
+        ) {
+            return "代码";
+        }
+        "其他"
+    }
+
+    /// 保险箱空间占用分析与内容 SHA-256 重复项查重
+    pub fn analyze_vault_storage(&mut self) -> Result<VaultStorageAnalysis, String> {
+        let mk = self.require_unlocked()?;
+        let mut hash_updated = false;
+
+        for pos in 0..self.entries.len() {
+            if self.entries[pos].is_deleted
+                || self.entries[pos].kind == "vdir"
+                || self.entries[pos].cipher_path.is_empty()
+            {
+                continue;
+            }
+            if self.entries[pos].content_hash.is_none() {
+                let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+                if blob_path.exists() {
+                    if let Ok(h) = crypto::sha256_encrypted_file(&blob_path, &mk) {
+                        self.entries[pos].content_hash = Some(h);
+                        hash_updated = true;
+                    }
+                }
+            }
+        }
+        if hash_updated {
+            let _ = self.save_index();
+        }
+
+        let active: Vec<VaultEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_deleted && e.kind != "vdir")
+            .cloned()
+            .collect();
+
+        let total_bytes: u64 = active.iter().map(|e| e.size).sum();
+        let mut cat_map: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+        let mut by_hash: HashMap<(u64, String), Vec<VaultEntry>> = HashMap::new();
+
+        for e in &active {
+            let cat = Self::category_for_entry(e);
+            let slot = cat_map.entry(cat).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 += e.size;
+
+            if e.size > 0 {
+                if let Some(ref h) = e.content_hash {
+                    by_hash
+                        .entry((e.size, h.clone()))
+                        .or_default()
+                        .push(e.clone());
+                }
+            }
+        }
+
+        let mut categories: Vec<StorageCategoryStat> = cat_map
+            .into_iter()
+            .map(|(category, (count, bytes))| StorageCategoryStat {
+                category: category.to_string(),
+                count,
+                bytes,
+            })
+            .collect();
+        categories.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+
+        let mut top_largest = active.clone();
+        top_largest.sort_by(|a, b| b.size.cmp(&a.size));
+        top_largest.truncate(10);
+
+        let mut duplicate_groups = Vec::new();
+        let mut total_duplicate_wasted_bytes = 0u64;
+        for ((size, hash), mut grp) in by_hash {
+            if grp.len() >= 2 {
+                grp.sort_by(|a, b| a.added_at.cmp(&b.added_at));
+                let wasted = size * ((grp.len() - 1) as u64);
+                total_duplicate_wasted_bytes += wasted;
+                duplicate_groups.push(DuplicateGroup {
+                    hash,
+                    size,
+                    wasted_bytes: wasted,
+                    entries: grp,
+                });
+            }
+        }
+        duplicate_groups.sort_by(|a, b| b.wasted_bytes.cmp(&a.wasted_bytes));
+
+        Ok(VaultStorageAnalysis {
+            total_entries: active.len(),
+            total_bytes,
+            categories,
+            top_largest,
+            duplicate_groups,
+            total_duplicate_wasted_bytes,
+        })
+    }
+
+    /// 多保险箱间“零明文”流式直接迁移条目（支持单个文件、便签或嵌套虚拟文件夹子树，全程不落盘明文）
+    pub fn move_entries_between_vaults(
+        &mut self,
+        ids: &[String],
+        target_vault_id: &str,
+        target_password: &str,
+        delete_source: bool,
+    ) -> Result<usize, String> {
+        let src_mk = self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Err("当前模式不支持跨保险箱迁移操作".into());
+        }
+        if ids.is_empty() {
+            return Err("请至少选择要迁移的条目".into());
+        }
+        if target_vault_id == self.current_vault_id {
+            return Err("不能迁移到当前所在的同一个保险箱".into());
+        }
+        let profiles = load_vault_profiles(&self.data_base);
+        let target_profile = profiles
+            .iter()
+            .find(|p| p.id == target_vault_id)
+            .cloned()
+            .ok_or_else(|| "目标保险箱不存在".to_string())?;
+
+        let target_vdir = vault_dir_for(&self.data_base, &target_profile.id);
+        let target_ddir = target_vdir.join("data");
+        let target_tdir = target_vdir.join("tmp");
+        let mut target_vm = VaultManager {
+            entries: Vec::new(),
+            master_key: None,
+            is_unlocked: false,
+            data_base: self.data_base.clone(),
+            current_vault_id: target_profile.id.clone(),
+            current_vault_name: target_profile.name.clone(),
+            vault_dir: target_vdir,
+            data_dir: target_ddir,
+            temp_dir: target_tdir,
+            config_path: self.config_path.clone(),
+            auto_lock_minutes: self.auto_lock_minutes,
+            failed_attempts: 0,
+            lockout_until: None,
+            recovery_failed_attempts: 0,
+            recovery_lockout_until: None,
+            last_activity: Cell::new(Utc::now().timestamp()),
+            shred_source: true,
+            privacy_screen_protection: false,
+            biometrics_enabled: false,
+            trash_retention_days: 30,
+            is_duress_mode: false,
+            real_paths: None,
+            active_edits: std::collections::HashMap::new(),
+        };
+        if !target_vm.vault_exists() {
+            return Err("目标保险箱尚未设置密码，请先切换到目标库完成初始化".into());
+        }
+        target_vm.refresh_guard();
+        let now = Utc::now().timestamp();
+        if let Some(lockout) = target_vm.lockout_until {
+            if now < lockout {
+                return Err(format!(
+                    "目标保险箱处于安全冷却中，请等待 {} 秒后再试",
+                    lockout - now
+                ));
+            }
+        }
+
+        let target_mk = if target_vm.keyring_path().exists() {
+            match target_vm.unwrap_with_password(target_password) {
+                Ok(k) => {
+                    target_vm.failed_attempts = 0;
+                    target_vm.lockout_until = None;
+                    target_vm.persist_guard();
+                    k
+                }
+                Err(_) => {
+                    target_vm.failed_attempts += 1;
+                    let cd = Self::lockout_cooldown(target_vm.failed_attempts);
+                    if cd > 0 {
+                        target_vm.lockout_until = Some(Utc::now().timestamp() + cd);
+                    }
+                    target_vm.persist_guard();
+                    target_vm.record_pending_audit(
+                        "unlock_failed",
+                        "warn",
+                        "跨库迁移时目标密码校验失败",
+                    );
+                    return Err("目标保险箱主密码错误".into());
+                }
+            }
+        } else {
+            return Err("目标保险箱配置不完整（缺少 keyring）".into());
+        };
+        target_vm.entries = target_vm.load_index_with_key(&target_mk)?;
+        target_vm.master_key = Some(crypto::ProtectedMasterKey::new(target_mk));
+        target_vm.is_unlocked = true;
+
+        let selected_roots: HashSet<String> = ids.iter().cloned().collect();
+        let full_id_set = self.collect_descendant_ids(ids);
+        let to_migrate: Vec<VaultEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_deleted && full_id_set.contains(&e.id))
+            .cloned()
+            .collect();
+        if to_migrate.is_empty() {
+            target_vm.lock();
+            return Err("未找到可迁移的活跃条目".into());
+        }
+
+        let mut id_map: HashMap<String, String> = HashMap::new();
+        for e in &to_migrate {
+            id_map.insert(e.id.clone(), Uuid::new_v4().to_string());
+        }
+
+        let mut migrated_entries: Vec<VaultEntry> = Vec::with_capacity(to_migrate.len());
+        let mut created_files: Vec<PathBuf> = Vec::new();
+        let transfer_res = (|| -> Result<(), String> {
+            for e in to_migrate.iter().filter(|e| e.kind == "vdir") {
+                let new_id = id_map.get(&e.id).unwrap().clone();
+                let new_parent = if selected_roots.contains(&e.id) {
+                    None
+                } else {
+                    e.parent_id
+                        .as_ref()
+                        .and_then(|pid| id_map.get(pid).cloned())
+                };
+                let mut cloned = e.clone();
+                cloned.id = new_id;
+                cloned.parent_id = new_parent;
+                if target_vm
+                    .entries
+                    .iter()
+                    .chain(migrated_entries.iter())
+                    .any(|x| !x.is_deleted && x.parent_id == cloned.parent_id && x.name == cloned.name)
+                {
+                    return Err(format!("目标保险箱中已存在同名目录「{}」", cloned.name));
+                }
+                migrated_entries.push(cloned);
+            }
+
+            for e in to_migrate.iter().filter(|e| e.kind != "vdir") {
+                let new_id = id_map.get(&e.id).unwrap().clone();
+                let new_parent = if selected_roots.contains(&e.id) {
+                    None
+                } else {
+                    e.parent_id.as_ref().and_then(|pid| id_map.get(pid).cloned())
+                };
+                if target_vm
+                    .entries
+                    .iter()
+                    .chain(migrated_entries.iter())
+                    .any(|x| !x.is_deleted && x.parent_id == new_parent && x.name == e.name)
+                {
+                    return Err(format!("目标保险箱中已存在同名条目「{}」", e.name));
+                }
+
+                let src_blob = self.data_dir.join(&e.cipher_path);
+                let new_blob_name = format!("{new_id}.bin");
+                let dst_blob = target_vm.data_dir.join(&new_blob_name);
+                crypto::reencrypt_file_stream(&src_blob, &src_mk, &dst_blob, &target_mk)?;
+                created_files.push(dst_blob);
+
+                let new_thumb_name = if let Some(ref old_tp) = e.thumb_path {
+                    let src_thumb = self.data_dir.join(old_tp);
+                    if src_thumb.exists() {
+                        let tn = format!("{new_id}.thumb.bin");
+                        let dst_thumb = target_vm.data_dir.join(&tn);
+                        if crypto::reencrypt_file_stream(&src_thumb, &src_mk, &dst_thumb, &target_mk)
+                            .is_ok()
+                        {
+                            created_files.push(dst_thumb);
+                            Some(tn)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut cloned = e.clone();
+                cloned.id = new_id;
+                cloned.parent_id = new_parent;
+                cloned.cipher_path = new_blob_name;
+                cloned.thumb_path = new_thumb_name;
+                migrated_entries.push(cloned);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = transfer_res {
+            for p in created_files {
+                let _ = best_effort_erase_file(&p);
+            }
+            target_vm.lock();
+            return Err(err);
+        }
+
+        let moved_count = migrated_entries.len();
+        target_vm.entries.extend(migrated_entries);
+        target_vm.save_index()?;
+        target_vm.append_audit_log(
+            "cross_move",
+            "info",
+            format!("从保险箱「{}」转入 {} 个项目", self.current_vault_name, moved_count),
+        );
+        target_vm.lock();
+
+        if delete_source {
+            let del_ids: Vec<String> = to_migrate.iter().map(|e| e.id.clone()).collect();
+            for id in del_ids {
+                self.delete_stored_entry(&id);
+            }
+            self.save_index()?;
+        }
+
+        self.append_audit_log(
+            "cross_move",
+            "info",
+            format!(
+                "向「{}」零明文迁移 {} 个项目（源库{}）",
+                target_profile.name,
+                moved_count,
+                if delete_source { "已移除" } else { "保留副本" }
+            ),
+        );
+        Ok(moved_count)
+    }
+
+    pub fn get_backup_config(&self) -> (Option<String>, bool, Option<i64>) {
+        let cfg = load_config(&self.config_path).unwrap_or_default();
+        (
+            cfg.backup_target_dir,
+            cfg.auto_backup_enabled.unwrap_or(false),
+            cfg.last_backup_at,
+        )
+    }
+
+    pub fn set_backup_config(
+        &mut self,
+        target_dir: Option<String>,
+        auto_enabled: bool,
+    ) -> Result<(), String> {
+        let cleaned_dir = target_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref dir) = cleaned_dir {
+            let target_path = PathBuf::from(dir);
+            if target_path == self.vault_dir || target_path.starts_with(&self.vault_dir) {
+                return Err("备份目录不能设在保险箱内部数据目录之中".into());
+            }
+        }
+        let mut cfg = load_config(&self.config_path).unwrap_or_default();
+        cfg.backup_target_dir = cleaned_dir;
+        cfg.auto_backup_enabled = Some(auto_enabled);
+        save_meta_json(&self.config_path, &cfg)?;
+        Ok(())
+    }
+
+    /// 执行当前保险箱的零知识增量镜像备份（目标目录中仅包含 AES-256-GCM 密文与索引，可安全托管于云盘/移动硬盘）
+    pub fn sync_zero_knowledge_backup(
+        &mut self,
+        override_target_dir: Option<String>,
+    ) -> Result<BackupSyncResult, String> {
+        let _mk = self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Err("当前模式不支持执行外部备份同步".into());
+        }
+        let cfg = load_config(&self.config_path).unwrap_or_default();
+        let target_str = override_target_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(cfg.backup_target_dir.clone())
+            .ok_or_else(|| "请先设置零知识增量备份的目标文件夹路径".to_string())?;
+
+        let root_backup_dir = PathBuf::from(&target_str);
+        if root_backup_dir == self.vault_dir || root_backup_dir.starts_with(&self.vault_dir) {
+            return Err("备份目标不能指向保险箱内部数据目录".into());
+        }
+
+        let vault_backup_dir = root_backup_dir.join(format!("FileLocker_Backup_{}", self.current_vault_id));
+        let backup_data_dir = vault_backup_dir.join("data");
+        fs::create_dir_all(&backup_data_dir)
+            .map_err(|e| format!("创建备份目录失败: {e}"))?;
+
+        let mut copied_files = 0usize;
+        let mut skipped_files = 0usize;
+        let mut pruned_files = 0usize;
+        let mut synced_bytes = 0u64;
+
+        for meta_name in ["salt.bin", "keyring.json", "index.enc", "index.enc.bak"] {
+            let src = self.vault_dir.join(meta_name);
+            let dst = vault_backup_dir.join(meta_name);
+            if src.exists() {
+                if let Ok(bytes) = fs::read(&src) {
+                    let same = fs::read(&dst).map(|b| b == bytes).unwrap_or(false);
+                    if same {
+                        skipped_files += 1;
+                    } else {
+                        atomic_write(&dst, &bytes)?;
+                        copied_files += 1;
+                        synced_bytes += bytes.len() as u64;
+                    }
+                }
+            } else if dst.exists() {
+                let _ = fs::remove_file(&dst);
+            }
+        }
+
+        let mut active_blobs = HashSet::new();
+        if let Ok(rd) = fs::read_dir(&self.data_dir) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let src = entry.path();
+                if !src.is_file() {
+                    continue;
+                }
+                active_blobs.insert(fname.clone());
+                let dst = backup_data_dir.join(&fname);
+                let src_meta = fs::metadata(&src).map_err(|e| format!("读取密文属性失败: {e}"))?;
+                let is_unchanged = if let Ok(dst_meta) = fs::metadata(&dst) {
+                    dst_meta.len() == src_meta.len()
+                        && dst_meta.modified().ok() >= src_meta.modified().ok()
+                } else {
+                    false
+                };
+                if is_unchanged {
+                    skipped_files += 1;
+                } else {
+                    fs::copy(&src, &dst).map_err(|e| format!("增量拷贝密文 {fname} 失败: {e}"))?;
+                    copied_files += 1;
+                    synced_bytes += src_meta.len();
+                }
+            }
+        }
+
+        if let Ok(rd) = fs::read_dir(&backup_data_dir) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                if !active_blobs.contains(&fname) && entry.path().is_file() {
+                    if fs::remove_file(entry.path()).is_ok() {
+                        pruned_files += 1;
+                    }
+                }
+            }
+        }
+
+        if copied_files > 0 || pruned_files > 0 {
+            self.append_audit_log(
+                "backup",
+                "info",
+                format!(
+                    "完成零知识增量备份至「{}」：新增/更新 {}，跳过 {}，裁剪 {}",
+                    vault_backup_dir.to_string_lossy(),
+                    copied_files,
+                    skipped_files,
+                    pruned_files
+                ),
+            );
+        }
+
+        let audit_src = self.vault_dir.join("audit.enc");
+        let audit_dst = vault_backup_dir.join("audit.enc");
+        if audit_src.exists() {
+            if let Ok(bytes) = fs::read(&audit_src) {
+                let same = fs::read(&audit_dst).map(|b| b == bytes).unwrap_or(false);
+                if same {
+                    skipped_files += 1;
+                } else {
+                    atomic_write(&audit_dst, &bytes)?;
+                    copied_files += 1;
+                    synced_bytes += bytes.len() as u64;
+                }
+            }
+        } else if audit_dst.exists() {
+            let _ = fs::remove_file(&audit_dst);
+        }
+
+        let synced_at = Utc::now().timestamp_millis();
+        let mut updated_cfg = load_config(&self.config_path).unwrap_or_default();
+        updated_cfg.backup_target_dir = Some(target_str.clone());
+        updated_cfg.last_backup_at = Some(synced_at);
+        let _ = save_meta_json(&self.config_path, &updated_cfg);
+
+        Ok(BackupSyncResult {
+            target_dir: vault_backup_dir.to_string_lossy().to_string(),
+            copied_files,
+            skipped_files,
+            pruned_files,
+            synced_bytes,
+            synced_at,
+        })
+    }
+
+    /// 从零知识增量备份镜像目录（`FileLocker_Backup_<id>` 或包含单个备份目录的父目录）恢复为一个独立的新保险箱
+    pub fn restore_zero_knowledge_backup(&mut self, source_dir: &str) -> Result<VaultInfo, String> {
+        let raw_dir = PathBuf::from(source_dir.trim());
+        if !raw_dir.is_dir() {
+            return Err("请选择有效的零知识备份文件夹路径".into());
+        }
+
+        // 支持直接选择 FileLocker_Backup_<id>，或选择其上层目录（当上层仅含一个备份子目录时自动定位）
+        let backup_root = if raw_dir.join("salt.bin").exists() && raw_dir.join("index.enc").exists() {
+            raw_dir
+        } else {
+            let mut candidates = Vec::new();
+            if let Ok(rd) = fs::read_dir(&raw_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() && p.join("salt.bin").exists() && p.join("index.enc").exists() {
+                        candidates.push(p);
+                    }
+                }
+            }
+            if candidates.len() == 1 {
+                candidates.remove(0)
+            } else if candidates.len() > 1 {
+                return Err("该目录下包含多个保险箱备份镜像，请直接选中具体的 FileLocker_Backup_* 文件夹".into());
+            } else {
+                return Err("所选目录不是有效的零知识备份镜像（缺少 salt.bin 或 index.enc）".into());
+            }
+        };
+
+        let new_id = Uuid::new_v4().to_string();
+        let target_dir = vault_dir_for(&self.data_base, &new_id);
+        let target_data = target_dir.join("data");
+        let target_tmp = target_dir.join("tmp");
+        create_private_dir(&target_data).map_err(|e| format!("创建目标数据目录失败: {e}"))?;
+        let _ = ensure_temp_dir_hidden(&target_tmp);
+
+        let copy_res = (|| -> Result<(), String> {
+            for meta in ["salt.bin", "keyring.json", "index.enc", "index.enc.bak", "audit.enc"] {
+                let s = backup_root.join(meta);
+                if s.exists() {
+                    fs::copy(&s, target_dir.join(meta))
+                        .map_err(|e| format!("恢复核心密文 {meta} 失败: {e}"))?;
+                }
+            }
+            let src_data = backup_root.join("data");
+            if src_data.is_dir() {
+                let rd = fs::read_dir(&src_data).map_err(|e| format!("读取备份密文目录失败: {e}"))?;
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        let fname = ent.file_name();
+                        fs::copy(&p, target_data.join(fname))
+                            .map_err(|e| format!("拷贝备份数据块失败: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = copy_res {
+            let _ = fs::remove_dir_all(&target_dir);
+            return Err(err);
+        }
+
+        let mut profiles = load_vault_profiles(&self.data_base);
+        let folder_label = backup_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("镜像恢复保险箱")
+            .trim_start_matches("FileLocker_Backup_");
+        let mut final_name = if folder_label.is_empty() || folder_label.len() > 20 {
+            "镜像恢复保险箱".to_string()
+        } else {
+            format!("恢复_{folder_label}")
+        };
+        while profiles.iter().any(|p| p.name == final_name) {
+            final_name.push_str(" (恢复)");
+        }
+        profiles.push(VaultProfile {
+            id: new_id.clone(),
+            name: final_name,
+            created_at: Utc::now().timestamp_millis(),
+        });
+        save_vault_profiles(&self.data_base, &profiles)?;
+        self.switch_vault(&new_id)?;
+        Ok(self.get_current_vault_info())
     }
 }
 
@@ -3919,7 +5309,7 @@ mod tests {
     use super::*;
 
     /// 构造测试用 VaultManager：security.json 位于 base 根目录，各保险箱数据在 base/<id> 下。
-    fn make_test_vm(base: &std::path::Path, vault_id: &str) -> VaultManager {
+    pub(super) fn make_test_vm(base: &std::path::Path, vault_id: &str) -> VaultManager {
         let vault_dir = base.join(vault_id);
         let data_dir = vault_dir.join("data");
         let temp_sub = vault_dir.join("tmp");
@@ -4049,6 +5439,8 @@ mod tests {
             tags: Vec::new(),
             expires_at: None,
             parent_id: None,
+            thumb_path: None,
+            content_hash: None,
         });
         vm.save_index().unwrap();
 
@@ -4113,6 +5505,8 @@ mod tests {
             tags: Vec::new(),
             expires_at: None,
             parent_id: None,
+            thumb_path: None,
+            content_hash: None,
         });
         vm.save_index().unwrap();
 
@@ -4131,6 +5525,8 @@ mod tests {
             tags: Vec::new(),
             expires_at: None,
             parent_id: None,
+            thumb_path: None,
+            content_hash: None,
         });
         vm.save_index().unwrap();
 
@@ -5375,5 +6771,207 @@ mod tests {
         assert!(!imported.is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_health_audit_storage_dedup_and_orphan_cleanup() {
+        let base = tmp_base("health_dedup");
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("AuditPass!2026", false).unwrap();
+
+        let f1 = base.join("doc_one.txt");
+        let f2 = base.join("doc_copy.txt");
+        let f3 = base.join("doc_missing.txt");
+        let f4 = base.join("doc_corrupt.txt");
+        fs::write(&f1, b"IDENTICAL SECRET PAYLOAD 2026").unwrap();
+        fs::write(&f2, b"IDENTICAL SECRET PAYLOAD 2026").unwrap();
+        fs::write(&f3, b"will be deleted externally").unwrap();
+        fs::write(&f4, b"will be tampered externally").unwrap();
+
+        vm.set_shred_source(false).unwrap();
+        vm.add_files(vec![
+            f1.to_string_lossy().to_string(),
+            f2.to_string_lossy().to_string(),
+            f3.to_string_lossy().to_string(),
+            f4.to_string_lossy().to_string(),
+        ])
+        .unwrap();
+
+        let analysis = vm.analyze_vault_storage().unwrap();
+        assert_eq!(analysis.total_entries, 4);
+        assert_eq!(analysis.duplicate_groups.len(), 1);
+        assert_eq!(analysis.duplicate_groups[0].entries.len(), 2);
+        assert!(analysis.total_duplicate_wasted_bytes > 0);
+
+        let e_missing = vm.entries.iter().find(|e| e.name == "doc_missing.txt").unwrap().clone();
+        let e_corrupt = vm.entries.iter().find(|e| e.name == "doc_corrupt.txt").unwrap().clone();
+        fs::remove_file(vm.data_dir.join(&e_missing.cipher_path)).unwrap();
+        let corrupt_path = vm.data_dir.join(&e_corrupt.cipher_path);
+        let mut raw = fs::read(&corrupt_path).unwrap();
+        let last = raw.len() - 4;
+        raw[last] ^= 0xAA;
+        fs::write(&corrupt_path, &raw).unwrap();
+        fs::write(vm.data_dir.join("orphan_junk.bin"), vec![1u8; 256]).unwrap();
+
+        let report = vm.audit_vault_integrity().unwrap();
+        assert_eq!(report.healthy_entries, 2);
+        assert_eq!(report.issues.len(), 2);
+        assert_eq!(report.orphan_files, vec!["orphan_junk.bin".to_string()]);
+        assert_eq!(report.orphan_bytes, 256);
+
+        let cleaned = vm
+            .cleanup_vault_orphans(
+                vec![e_missing.id.clone(), e_corrupt.id.clone()],
+                report.orphan_files.clone(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(cleaned.removed_orphans, 1);
+        assert_eq!(cleaned.reclaimed_bytes, 256);
+        assert_eq!(cleaned.removed_broken_entries, 2);
+
+        let report2 = vm.audit_vault_integrity().unwrap();
+        assert!(report2.issues.is_empty());
+        assert!(report2.orphan_files.is_empty());
+        assert_eq!(report2.healthy_entries, 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cross_vault_zero_plaintext_move() {
+        let base = tmp_base("cross_vault_move");
+        let profiles = vec![
+            VaultProfile {
+                id: "default".into(),
+                name: "源保险箱".into(),
+                created_at: 1000,
+            },
+            VaultProfile {
+                id: "vault_target".into(),
+                name: "目标保险箱".into(),
+                created_at: 1001,
+            },
+        ];
+        fs::create_dir_all(&base).unwrap();
+        save_vault_profiles(&base, &profiles).unwrap();
+
+        let mut vm_a = make_test_vm(&base, "default");
+        vm_a.set_password("SourcePass!2026", false).unwrap();
+
+        let mut vm_b = make_test_vm(&base, "vault_target");
+        vm_b.vault_dir = vault_dir_for(&base, "vault_target");
+        vm_b.data_dir = vm_b.vault_dir.join("data");
+        vm_b.temp_dir = vm_b.vault_dir.join("tmp");
+        fs::create_dir_all(&vm_b.data_dir).unwrap();
+        fs::create_dir_all(&vm_b.temp_dir).unwrap();
+        vm_b.set_password("TargetPass!2026", false).unwrap();
+        vm_b.lock();
+
+        let dir = vm_a.create_virtual_folder("敏感归档", None).unwrap();
+        let src_file = base.join("bank_card.txt");
+        fs::write(&src_file, b"CARD-6222-SECRET-NO-DISK").unwrap();
+        vm_a.add_files_in_folder_with_progress(
+            vec![src_file.to_string_lossy().to_string()],
+            Some(dir.id.clone()),
+            true,
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(vm_a
+            .move_entries_between_vaults(&[dir.id.clone()], "vault_target", "WrongTarget!1", true)
+            .is_err());
+
+        let moved = vm_a
+            .move_entries_between_vaults(&[dir.id.clone()], "vault_target", "TargetPass!2026", true)
+            .unwrap();
+        assert_eq!(moved, 2);
+        assert!(vm_a.entries.is_empty(), "启用删除源条目后源库应清空");
+
+        let b_entries = vm_b.unlock("TargetPass!2026", false).unwrap();
+        assert_eq!(b_entries.len(), 2);
+        let b_dir = b_entries.iter().find(|e| e.kind == "vdir").unwrap();
+        let b_file = b_entries.iter().find(|e| e.name == "bank_card.txt").unwrap();
+        assert_eq!(b_file.parent_id.as_deref(), Some(b_dir.id.as_str()));
+        let preview = vm_b.read_entry_preview(&b_file.id).unwrap();
+        assert_eq!(preview.text_content.as_deref(), Some("CARD-6222-SECRET-NO-DISK"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_zero_knowledge_backup_audit_logs_and_exif_strip() {
+        let base = tmp_base("zk_backup_audit_exif");
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("OwnerStrong!2026", false).unwrap();
+        vm.set_duress_password("DecoyWeak!2026").unwrap();
+
+        vm.set_strip_exif_on_import(true).unwrap();
+        assert!(vm.get_strip_exif_on_import());
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x05, 1, 2, 3]);
+        jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0, 0]);
+        jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x11, 0x22, 0xAA, 0xBB, 0xFF, 0xD9]);
+        let photo_path = base.join("gps_photo.jpg");
+        fs::write(&photo_path, &jpeg).unwrap();
+        vm.set_shred_source(false).unwrap();
+        vm.add_files(vec![photo_path.to_string_lossy().to_string()])
+            .unwrap();
+        let photo_id = vm.entries[0].id.clone();
+        let stripped_bytes = crypto::decrypt_file_to_bytes(
+            &vm.data_dir.join(&vm.entries[0].cipher_path),
+            &**vm.master_key.as_ref().unwrap(),
+        )
+        .unwrap();
+        assert!(!stripped_bytes.windows(4).any(|w| w == b"Exif"));
+
+        let backup_root = base.join("cloud_sync_drive");
+        vm.set_backup_config(Some(backup_root.to_string_lossy().to_string()), true)
+            .unwrap();
+        let res1 = vm.sync_zero_knowledge_backup(None).unwrap();
+        assert!(res1.copied_files >= 4);
+        let res2 = vm.sync_zero_knowledge_backup(None).unwrap();
+        assert_eq!(res2.copied_files, 0, "第二次增量无变动应跳过全部文件");
+
+        vm.permanently_delete_entries(&[photo_id]).unwrap();
+        let res3 = vm.sync_zero_knowledge_backup(None).unwrap();
+        assert!(res3.pruned_files >= 1);
+
+        vm.lock();
+        assert!(vm.unlock("WrongPass123", false).is_err());
+        let _ = vm.unlock("DecoyWeak!2026", false).unwrap();
+        assert!(vm.is_duress_mode);
+        assert!(vm.list_audit_logs().unwrap().is_empty(), "伪装态绝不返回真实审计日志");
+
+        vm.lock();
+        let _ = vm.unlock("OwnerStrong!2026", false).unwrap();
+        let logs = vm.list_audit_logs().unwrap();
+        assert!(logs.iter().any(|l| l.event == "unlock_failed"));
+        assert!(logs.iter().any(|l| l.event == "duress"));
+        assert!(logs.iter().any(|l| l.event == "unlock"));
+
+        // 测试从零知识备份镜像目录恢复成独立新保险箱并验证原文可解密
+        let keep_note = vm.save_note(None, "备份前便签", "ZK_RESTORE_OK").unwrap();
+        let _ = vm.sync_zero_knowledge_backup(None).unwrap();
+        let info = vm
+            .restore_zero_knowledge_backup(&backup_root.to_string_lossy())
+            .unwrap();
+        assert!(!info.is_unlocked);
+        let restored_entries = vm.unlock("OwnerStrong!2026", false).unwrap();
+        let restored_note = restored_entries
+            .iter()
+            .find(|e| e.id == keep_note.id)
+            .expect("恢复的镜像中应包含原有便签");
+        assert_eq!(vm.read_note(&restored_note.id).unwrap(), "ZK_RESTORE_OK");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+impl VaultManager {
+    pub fn new_with_base_for_test(base: &Path, vault_id: &str) -> Self {
+        tests::make_test_vm(base, vault_id)
     }
 }

@@ -28,6 +28,12 @@ pub struct VaultEntry {
     /// 定时自毁过期时间戳（unix ms），None 表示永久有效
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// 独立加密缩略图相对路径（位于 data_dir 下，仅图片条目可选生成）
+    #[serde(default)]
+    pub thumb_path: Option<String>,
+    /// 明文内容 SHA-256 十六进制指纹（随加密索引一起保存，用于快速重复内容检测）
+    #[serde(default)]
+    pub content_hash: Option<String>,
 }
 
 /// 落盘的 keyring：保存用「密码」和「恢复码」分别包装后的主密钥。
@@ -110,6 +116,18 @@ pub struct AppConfig {
     /// 回收站自动物理粉碎保留天数（0 表示关闭自动清理，默认 30 天）
     #[serde(default)]
     pub trash_retention_days: Option<u32>,
+    /// 导入照片时是否自动剥离 EXIF 地理位置/设备隐私元数据
+    #[serde(default)]
+    pub strip_exif_on_import: Option<bool>,
+    /// 零知识增量备份目标目录路径（支持外接磁盘 / 同步盘文件夹）
+    #[serde(default)]
+    pub backup_target_dir: Option<String>,
+    /// 解锁态数据变更时是否静默自动增量备份（仅在已配置备份目录时生效）
+    #[serde(default)]
+    pub auto_backup_enabled: Option<bool>,
+    /// 最近一次零知识备份完成时间（unix ms）
+    #[serde(default)]
+    pub last_backup_at: Option<i64>,
 }
 
 /// 保险箱概况
@@ -161,6 +179,89 @@ pub struct EntryPreviewData {
     pub data_base64: Option<String>,
     pub text_content: Option<String>,
     pub size: u64,
+    /// 本地回环一次性流式解密预览 URL（用于大视频/音频/PDF 拖拽播放，0 落盘）
+    #[serde(default)]
+    pub stream_url: Option<String>,
+}
+
+/// 完整性体检中的单条异常记录
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct VaultHealthIssue {
+    pub issue_type: String, // "missing_blob" | "corrupted_blob" | "missing_thumb"
+    pub entry_id: String,
+    pub entry_name: String,
+    pub detail: String,
+}
+
+/// 保险箱数据健康体检报告
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct VaultHealthReport {
+    pub checked_at: i64,
+    pub total_entries: usize,
+    pub healthy_entries: usize,
+    pub missing_thumb_count: usize,
+    pub issues: Vec<VaultHealthIssue>,
+    pub orphan_files: Vec<String>,
+    pub orphan_bytes: u64,
+}
+
+/// 体检清理结果
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct VaultCleanupResult {
+    pub removed_orphans: usize,
+    pub reclaimed_bytes: u64,
+    pub removed_broken_entries: usize,
+    pub rebuilt_thumbs: usize,
+}
+
+/// 空间占用分类统计项
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StorageCategoryStat {
+    pub category: String,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+/// 重复内容分组
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DuplicateGroup {
+    pub hash: String,
+    pub size: u64,
+    pub wasted_bytes: u64,
+    pub entries: Vec<VaultEntry>,
+}
+
+/// 保险箱空间占用与重复文件分析报告
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct VaultStorageAnalysis {
+    pub total_entries: usize,
+    pub total_bytes: u64,
+    pub categories: Vec<StorageCategoryStat>,
+    pub top_largest: Vec<VaultEntry>,
+    pub duplicate_groups: Vec<DuplicateGroup>,
+    pub total_duplicate_wasted_bytes: u64,
+}
+
+/// 零知识增量备份结果
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct BackupSyncResult {
+    pub target_dir: String,
+    pub copied_files: usize,
+    pub skipped_files: usize,
+    pub pruned_files: usize,
+    pub synced_bytes: u64,
+    pub synced_at: i64,
+}
+
+/// 库内加密操作审计日志条目（受 master_key 加密存盘）
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AuditLogEntry {
+    pub id: String,
+    pub timestamp: i64,
+    /// "unlock" | "unlock_failed" | "recovery" | "duress" | "export" | "password_change" | "health_check" | "backup" | "cross_move"
+    pub event: String,
+    pub severity: String, // "info" | "warn" | "alert"
+    pub detail: String,
 }
 
 /// 正在原地编辑的会话信息

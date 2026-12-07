@@ -438,12 +438,28 @@ async function createHarness() {
         if (cmd === 'vault_exists') return true;
         if (cmd === 'get_auto_lock_minutes') return 5;
         if (cmd === 'list_entries') return mockEntries;
+        if (cmd === 'read_entry_thumbnail') {
+          const item = mockEntries.find(e => e.id === (args && args.id));
+          if (item && /\.(jpg|jpeg|png|heic)$/i.test(item.name)) {
+            return 'data:image/jpeg;base64,AQID';
+          }
+          return null;
+        }
         if (cmd === 'read_entry_preview') {
           const item = mockEntries.find(e => e.id === (args && args.id));
-          if (item && /\.(jpg|jpeg|png)$/i.test(item.name)) {
-            return { kind: 'image', name: item.name, mime_type: 'image/jpeg', data_base64: 'AQID' };
+          if (item && /\.(mp4|mov)$/i.test(item.name)) {
+            return { kind: 'video', name: item.name, mime_type: 'video/mp4', data_base64: null, text_content: null, stream_url: `http://127.0.0.1:49999/stream/${item.id}?token=tok`, size: item.size };
           }
-          return { kind: 'text', name: item ? item.name : 'file.txt', text_content: 'preview text', mime_type: 'text/plain', data_base64: '' };
+          if (item && /\.(csv)$/i.test(item.name)) {
+            return { kind: 'text', name: item.name, mime_type: 'text/plain', data_base64: null, text_content: 'col1,col2\nval1,val2', stream_url: null, size: item.size };
+          }
+          if (item && /\.(md|markdown)$/i.test(item.name)) {
+            return { kind: 'text', name: item.name, mime_type: 'text/plain', data_base64: null, text_content: '# Heading\n\n- item **bold** `code`\n\n> quote', stream_url: null, size: item.size };
+          }
+          if (item && /\.(jpg|jpeg|png)$/i.test(item.name)) {
+            return { kind: 'image', name: item.name, mime_type: 'image/jpeg', data_base64: 'AQID', stream_url: null };
+          }
+          return { kind: 'text', name: item ? item.name : 'file.txt', text_content: 'preview text', mime_type: 'text/plain', data_base64: '', stream_url: null };
         }
         return null;
       }
@@ -756,7 +772,115 @@ async function runTests() {
     console.log('✅ Test 6: 预览左右切换、图片缩放旋转及清理监听正常');
   }
 
-  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (6/6 组场景)！');
+  // ---- Test 7: 流式视频预览、CSV表格预览、结构化隐私卡片、体检/查重/跨库迁移/备份/审计面板 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [
+      s.currentVault,
+      { id: 'vault2', name: '隐私备份库', exists: true, is_unlocked: false }
+    ];
+    s.screen = 'main';
+    s.currentFolderId = null;
+
+    h.setEntries([
+      { id: 'vid1', name: 'clip.mp4', kind: 'file', size: 1024 * 1024 * 80, cipher_path: 'v.enc', added_at: 10, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'csv1', name: 'ledger.csv', kind: 'file', size: 120, cipher_path: 'c.enc', added_at: 9, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'jpg1', name: 'pic.jpg', kind: 'file', size: 1000, cipher_path: 'j.enc', added_at: 8, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'md1', name: 'readme.md', kind: 'file', size: 90, cipher_path: 'm.enc', added_at: 7, parent_id: null, is_deleted: false, tags: [] },
+    ]);
+    h.sandbox.applyFilterAndSort();
+
+    h.setInvokeHandler(async (cmd, args) => {
+      if (cmd === 'audit_vault_integrity') {
+        return { checked_at: 100, total_entries: 4, healthy_entries: 4, missing_thumb_count: 1, issues: [], orphan_files: ['junk.bin'], orphan_bytes: 512 };
+      }
+      if (cmd === 'analyze_vault_storage') {
+        return { total_entries: 4, total_bytes: 8000, categories: [{ category: '图片', count: 1, bytes: 1000 }], top_largest: [s.entries[0]], duplicate_groups: [], total_duplicate_wasted_bytes: 0 };
+      }
+      if (cmd === 'get_backup_config') {
+        return { target_dir: '/tmp/zk_bak', auto_enabled: true, last_backup_at: 1700000000000 };
+      }
+      if (cmd === 'restore_zero_knowledge_backup') {
+        return { id: 'restored_zk', name: '镜像恢复库', exists: true, is_unlocked: false, has_saved_password: false };
+      }
+      if (cmd === 'list_audit_logs') {
+        return [{ id: 'a1', timestamp: 1700000000000, event: 'unlock_failed', severity: 'alert', detail: '模拟异常尝试告警' }];
+      }
+      if (cmd === 'read_note') {
+        return JSON.stringify({ __fl_card_v1: true, template: 'bank', fields: [{ label: '卡号', value: '62220000', secret: true }] });
+      }
+      if (cmd === 'move_entries_between_vaults') return 1;
+      return undefined;
+    });
+
+    // 1. 流式视频预览（使用 stream_url 而非 base64）
+    await h.sandbox.previewOrOpenEntry(s.entries[0]);
+    h.flushTimers();
+    const vidEl = h.doc.querySelector('#modalOverlay video');
+    assert(vidEl && vidEl.src.startsWith('http://127.0.0.1:'), '视频预览应挂载一次性本地流式 URL');
+    h.sandbox.closeModal();
+
+    // 2. CSV 表格化与原文切换预览 + Markdown 富文本排版预览
+    await h.sandbox.previewOrOpenEntry(s.entries[1]);
+    h.flushTimers();
+    assert(h.doc.querySelector('#modalOverlay .preview-table'), 'CSV 文件应渲染为交互式表格');
+    const csvToggleBtn = h.doc.querySelectorAll('#modalOverlay button').find(b => b.textContent.includes('CSV 原文'));
+    assert(csvToggleBtn, 'CSV 预览应提供表格/原文切换按钮');
+    csvToggleBtn.click();
+    h.sandbox.closeModal();
+
+    await h.sandbox.previewOrOpenEntry(s.entries[3]);
+    h.flushTimers();
+    const mdNode = h.doc.querySelector('#modalOverlay .preview-md');
+    assert(mdNode && mdNode.textContent.includes('Heading'), 'Markdown 文件应渲染富文本排版');
+    h.sandbox.closeModal();
+
+    // 3. 结构化隐私卡片编辑弹窗（openNoteModal 兼容 JSON 卡片）
+    h.sandbox.openNoteModal({ id: 'n_card', kind: 'note', name: '银行卡.note' });
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.doc.querySelectorAll('.card-field-row').length === 1, '结构化卡片应解析出字段行');
+    const noteOverlays = h.doc.querySelectorAll('.modal-overlay');
+    noteOverlays.forEach(o => o.remove());
+
+    // 4. 体检、空间查重、跨库迁移、零知识备份、审计日志弹窗均能正常打开与渲染
+    await h.sandbox.showHealthCheckModal();
+    assert(h.doc.querySelector('#modalOverlay').textContent.includes('孤立碎片'), '体检弹窗应渲染孤立碎片统计');
+    h.sandbox.closeModal();
+
+    await h.sandbox.showStorageAnalysisModal();
+    assert(h.doc.querySelector('#modalOverlay').textContent.includes('空间占用分析'), '空间分析弹窗应正常渲染');
+    h.sandbox.closeModal();
+
+    h.sandbox.showCrossVaultMoveModal(['jpg1']);
+    assert(h.doc.querySelector('#modalOverlay').textContent.includes('跨保险箱零明文迁移'), '跨库迁移弹窗应正常渲染');
+    h.sandbox.closeModal();
+
+    await h.sandbox.showZeroKnowledgeBackupModal();
+    assert(h.doc.querySelector('#modalOverlay').textContent.includes('零知识增量自动备份'), '零知识备份弹窗应正常渲染');
+    h.sandbox.closeModal();
+
+    await h.sandbox.showAuditLogsModal();
+    assert(h.doc.querySelector('#modalOverlay').textContent.includes('模拟异常尝试告警'), '审计日志弹窗应展示告警内容');
+    h.sandbox.closeModal();
+
+    // 5. strip-exif 上下文菜单仅在 jpg/png 条目展示
+    s.contextMenuTargetId = 'jpg1';
+    h.sandbox.showContextMenu(10, 10);
+    assert.strictEqual(h.doc.querySelector('#contextMenu [data-action="strip-exif"]').style.display, '', 'JPG 上下文菜单应展示 EXIF 剥离');
+    s.contextMenuTargetId = 'csv1';
+    h.sandbox.showContextMenu(10, 10);
+    assert.strictEqual(h.doc.querySelector('#contextMenu [data-action="strip-exif"]').style.display, 'none', '非图片应隐藏 EXIF 剥离');
+
+    // 6. 从零知识备份目录恢复
+    await h.sandbox.restoreZeroKnowledgeBackupAction('/tmp/zk_bak');
+    assert(h.ipcCalls.some(c => c.cmd === 'restore_zero_knowledge_backup' && c.args.sourceDir === '/tmp/zk_bak'), '零知识目录恢复应调用正确命令');
+
+    console.log('✅ Test 7: 流式视频/CSV/Markdown预览、隐私卡片、体检/去重/跨库迁移/备份恢复/审计弹窗全部正常');
+  }
+
+  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (7/7 组场景)！');
 }
 
 runTests().catch(err => {

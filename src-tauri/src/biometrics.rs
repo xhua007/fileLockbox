@@ -149,14 +149,70 @@ mod macos {
 
 #[cfg(target_os = "windows")]
 mod windows {
-    pub fn is_biometrics_available() -> bool {
-        // Windows 上若需要验证，可通过 UserConsentVerifier 或 Credential UI，
-        // 默认可作为凭据安全代理
-        false
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn run_winrt_ps(script: &str) -> Result<String, String> {
+        let output = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("无法调用 Windows Hello 组件: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "Windows Hello 校验调用失败".to_string()
+            } else {
+                err
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    pub fn authenticate(_reason: &str) -> Result<(), String> {
-        Ok(())
+    pub fn is_biometrics_available() -> bool {
+        let script = r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+$null = [Windows.Security.Credentials.UI.UserConsentVerifier, Windows.Security.Credentials.UI, ContentType=WindowsRuntime]
+$op = [Windows.Security.Credentials.UI.UserConsentVerifier]::CheckAvailabilityAsync()
+$t = [System.WindowsRuntimeSystemExtensions]::AsTask($op)
+$t.Result.ToString()
+"#;
+        run_winrt_ps(script)
+            .map(|out| out.eq_ignore_ascii_case("Available"))
+            .unwrap_or(false)
+    }
+
+    pub fn authenticate(reason: &str) -> Result<(), String> {
+        let safe_reason = reason.replace('\'', "''").replace('\n', " ").replace('\r', "");
+        let script = format!(
+            r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
+$null = [Windows.Security.Credentials.UI.UserConsentVerifier, Windows.Security.Credentials.UI, ContentType=WindowsRuntime]
+$op = [Windows.Security.Credentials.UI.UserConsentVerifier]::RequestVerificationAsync('{safe_reason}')
+$t = [System.WindowsRuntimeSystemExtensions]::AsTask($op)
+$t.Result.ToString()
+"#
+        );
+        let result = run_winrt_ps(&script)?;
+        match result.as_str() {
+            "Verified" => Ok(()),
+            "Canceled" => Err("已取消 Windows Hello 生物识别验证".into()),
+            "DeviceNotPresent" | "NotConfiguredForUser" => {
+                Err("当前系统尚未配置 Windows Hello（指纹/人脸或 PIN）".into())
+            }
+            "DisabledByPolicy" => Err("Windows Hello 已被系统策略禁用".into()),
+            "DeviceBusy" => Err("生物识别设备正忙，请稍后重试".into()),
+            other => Err(format!("Windows Hello 验证未通过: {other}")),
+        }
     }
 }
 
