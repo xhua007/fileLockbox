@@ -8,11 +8,14 @@ pub struct VaultEntry {
     pub size: u64,
     /// unix timestamp (milliseconds)
     pub added_at: i64,
-    /// "file" | "folder"
+    /// "file" | "folder" | "note" | "vdir"
     pub kind: String,
     pub original_path: Option<String>,
     /// 密文文件相对路径（位于 data_dir 下）
     pub cipher_path: String,
+    /// 所属库内虚拟目录 ID（None 表示位于根目录）
+    #[serde(default)]
+    pub parent_id: Option<String>,
     /// 是否处于回收站中（软删除）
     #[serde(default)]
     pub is_deleted: bool,

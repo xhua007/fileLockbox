@@ -1,0 +1,765 @@
+#!/usr/bin/env node
+/**
+ * FileLocker 前端零依赖自动化渲染与交互回归测试
+ * 通过 Node vm + 轻量 DOM 沙盒直接执行 src/app.js，捕获诸如未声明变量 (ReferenceError)、
+ * 异步渲染崩溃导致的空白页、列表/网格/虚拟文件夹/回收站/预览轮播交互故障。
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+const HTML_PATH = path.join(ROOT_DIR, 'src', 'index.html');
+const APP_JS_PATH = path.join(ROOT_DIR, 'src', 'app.js');
+
+const htmlSource = fs.readFileSync(HTML_PATH, 'utf8');
+const appSource = fs.readFileSync(APP_JS_PATH, 'utf8');
+
+function toCamel(s) {
+  return s.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function parseCompoundSelector(part) {
+  let tag = null;
+  let id = null;
+  const classes = [];
+  const attrs = [];
+  let rest = part.trim();
+
+  const tagMatch = rest.match(/^[a-zA-Z0-9_-]+/);
+  if (tagMatch) {
+    tag = tagMatch[0].toUpperCase();
+    rest = rest.slice(tagMatch[0].length);
+  }
+  while (rest.length > 0) {
+    if (rest[0] === '#') {
+      const m = rest.match(/^#([a-zA-Z0-9_-]+)/);
+      if (!m) break;
+      id = m[1];
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === '.') {
+      const m = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+      if (!m) break;
+      classes.push(m[1]);
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === '[') {
+      const m = rest.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/);
+      if (!m) break;
+      attrs.push({ name: m[1], value: m[2] });
+      rest = rest.slice(m[0].length);
+    } else {
+      break;
+    }
+  }
+  return { tag, id, classes, attrs };
+}
+
+function matchSimple(node, parsed) {
+  if (!node || node.nodeType !== 1) return false;
+  if (parsed.tag && node.tagName !== parsed.tag) return false;
+  if (parsed.id && node.id !== parsed.id) return false;
+  for (const c of parsed.classes) {
+    if (!node.classList.contains(c)) return false;
+  }
+  for (const a of parsed.attrs) {
+    const val = node.getAttribute(a.name);
+    if (a.value === undefined ? val === null : val !== a.value) return false;
+  }
+  return true;
+}
+
+function matchSelector(node, selector) {
+  const parts = selector.trim().split(/\s+/).map(parseCompoundSelector);
+  if (parts.length === 0) return false;
+  if (!matchSimple(node, parts[parts.length - 1])) return false;
+  let cur = node.parentNode;
+  for (let i = parts.length - 2; i >= 0; i--) {
+    while (cur && !matchSimple(cur, parts[i])) {
+      cur = cur.parentNode;
+    }
+    if (!cur) return false;
+    cur = cur.parentNode;
+  }
+  return true;
+}
+
+async function createHarness() {
+  const pendingTimers = [];
+  const runtimeErrors = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const ipcCalls = [];
+  const registeredEvents = new Map();
+
+  function createElement(tag) {
+    const isText = tag === '#text';
+    const classSet = new Set();
+    const attrMap = new Map();
+    const listeners = new Map();
+    const children = [];
+
+    const styleObj = {
+      _css: '',
+      display: '',
+      opacity: '',
+      transform: '',
+      width: '',
+      left: '',
+      top: '',
+      color: '',
+      set cssText(v) {
+        this._css = String(v || '');
+        const m = this._css.match(/display\s*:\s*([^;]+)/i);
+        if (m) this.display = m[1].trim();
+        else if (!this._css.includes('display')) this.display = '';
+      },
+      get cssText() { return this._css; }
+    };
+
+    const node = {
+      nodeType: isText ? 3 : 1,
+      tagName: isText ? '#TEXT' : String(tag).toUpperCase(),
+      nodeValue: '',
+      parentNode: null,
+      children,
+      value: '',
+      checked: false,
+      disabled: false,
+      src: '',
+      alt: '',
+      title: '',
+      clientHeight: 600,
+      scrollTop: 0,
+      dataset: {},
+      style: styleObj,
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === doc.body || cur === doc.documentElement) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      get id() { return attrMap.get('id') || ''; },
+      set id(v) { attrMap.set('id', String(v)); },
+      get className() { return Array.from(classSet).join(' '); },
+      set className(v) {
+        classSet.clear();
+        String(v || '').split(/\s+/).filter(Boolean).forEach(c => classSet.add(c));
+      },
+      classList: {
+        add: (...cs) => cs.forEach(c => classSet.add(c)),
+        remove: (...cs) => cs.forEach(c => classSet.delete(c)),
+        contains: (c) => classSet.has(c),
+        toggle: (c, force) => {
+          if (force === undefined ? !classSet.has(c) : !!force) {
+            classSet.add(c);
+            return true;
+          }
+          classSet.delete(c);
+          return false;
+        }
+      },
+      get textContent() {
+        if (isText) return this.nodeValue;
+        return children.map(c => c.textContent).join('');
+      },
+      set textContent(v) {
+        if (isText) {
+          this.nodeValue = String(v ?? '');
+        } else {
+          children.forEach(c => { c.parentNode = null; });
+          children.length = 0;
+          if (v !== '' && v != null) {
+            this.appendChild(doc.createTextNode(String(v)));
+          }
+        }
+      },
+      set innerHTML(v) {
+        children.forEach(c => { c.parentNode = null; });
+        children.length = 0;
+        if (v && typeof v === 'string' && !v.trim().startsWith('<')) {
+          this.appendChild(doc.createTextNode(v));
+        }
+      },
+      get innerHTML() { return ''; },
+      setAttribute(k, v) {
+        const key = String(k);
+        const val = String(v);
+        attrMap.set(key, val);
+        if (key === 'class') this.className = val;
+        else if (key === 'id') attrMap.set('id', val);
+        else if (key === 'value') this.value = val;
+        else if (key === 'title' || key === 'src' || key === 'alt' || key === 'placeholder' || key === 'type') this[key] = val;
+        else if (key.startsWith('data-')) this.dataset[toCamel(key.slice(5))] = val;
+      },
+      getAttribute(k) {
+        if (k === 'id') return attrMap.has('id') ? attrMap.get('id') : null;
+        if (k === 'class') return this.className;
+        if (k.startsWith('data-')) {
+          const dk = toCamel(k.slice(5));
+          return dk in this.dataset ? this.dataset[dk] : null;
+        }
+        return attrMap.has(k) ? attrMap.get(k) : null;
+      },
+      appendChild(ch) {
+        if (!ch) return ch;
+        if (ch.parentNode && Array.isArray(ch.parentNode.children)) {
+          const idx = ch.parentNode.children.indexOf(ch);
+          if (idx !== -1) ch.parentNode.children.splice(idx, 1);
+        }
+        ch.parentNode = this;
+        children.push(ch);
+        return ch;
+      },
+      append(...chs) { chs.forEach(c => this.appendChild(c)); },
+      prepend(...chs) {
+        for (let i = chs.length - 1; i >= 0; i--) {
+          const ch = chs[i];
+          if (!ch) continue;
+          ch.parentNode = this;
+          children.unshift(ch);
+        }
+      },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx !== -1) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        const arr = listeners.get(ev);
+        if (arr) listeners.set(ev, arr.filter(x => x !== fn));
+      },
+      dispatchEvent(evObj) {
+        const arr = (listeners.get(evObj.type) || []).slice();
+        for (const fn of arr) fn(evObj);
+      },
+      click() {
+        this.dispatchEvent({ type: 'click', target: this, currentTarget: this, stopPropagation() {}, preventDefault() {} });
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur && cur.nodeType === 1) {
+          if (matchSelector(cur, sel)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelectorAll(sel) {
+        const out = [];
+        const parts = sel.split(',').map(s => s.trim()).filter(Boolean);
+        function walk(n) {
+          for (const ch of n.children) {
+            if (ch.nodeType === 1) {
+              if (parts.some(p => matchSelector(ch, p))) out.push(ch);
+              walk(ch);
+            }
+          }
+        }
+        walk(this);
+        return out;
+      },
+      focus() {},
+      select() {},
+      setSelectionRange() {},
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      }
+    };
+    return node;
+  }
+
+  const doc = {
+    documentElement: null,
+    body: null,
+    activeElement: null,
+    createElement: (t) => createElement(t),
+    createTextNode: (t) => {
+      const n = createElement('#text');
+      n.nodeValue = String(t ?? '');
+      return n;
+    },
+    querySelector: (s) => doc.body.querySelector(s),
+    querySelectorAll: (s) => doc.body.querySelectorAll(s),
+    addEventListener(ev, fn) {
+      if (!docListeners.has(ev)) docListeners.set(ev, []);
+      docListeners.get(ev).push(fn);
+    },
+    removeEventListener(ev, fn) {
+      const arr = docListeners.get(ev);
+      if (arr) docListeners.set(ev, arr.filter(x => x !== fn));
+    },
+    dispatchEvent(evObj) {
+      const arr = (docListeners.get(evObj.type) || []).slice();
+      for (const fn of arr) fn(evObj);
+    }
+  };
+  doc.documentElement = createElement('html');
+  doc.body = createElement('body');
+  doc.documentElement.appendChild(doc.body);
+  doc.activeElement = doc.body;
+
+  // 从 src/index.html 真实提取静态骨架元素和菜单 action 节点
+  const staticIds = new Set();
+  for (const m of htmlSource.matchAll(/id="([^"]+)"/g)) {
+    staticIds.add(m[1]);
+  }
+  const idEls = new Map();
+  for (const id of staticIds) {
+    const el = createElement('div');
+    el.id = id;
+    if (id === 'operationProgressCard' || id === 'dropOverlay' || id === 'privacyOverlay') {
+      el.classList.add('hidden');
+    }
+    idEls.set(id, el);
+    doc.body.appendChild(el);
+  }
+  // 提取 #contextMenu 菜单项（兼容多行及任意属性顺序）
+  const ctxStart = htmlSource.indexOf('id="contextMenu"');
+  if (ctxStart !== -1 && idEls.has('contextMenu')) {
+    const endGear = htmlSource.indexOf('id="gearMenu"', ctxStart);
+    const ctxSlice = endGear !== -1 ? htmlSource.slice(ctxStart, endGear) : htmlSource.slice(ctxStart, ctxStart + 1500);
+    for (const m of ctxSlice.matchAll(/<div[^>]*data-action="([^"]+)"[^>]*>/g)) {
+      const clsMatch = m[0].match(/class="([^"]+)"/);
+      const item = createElement('div');
+      item.className = clsMatch ? clsMatch[1] : 'context-menu-item';
+      item.setAttribute('data-action', m[1]);
+      idEls.get('contextMenu').appendChild(item);
+    }
+  }
+
+  let nextTimerId = 1;
+  const mockIntersectionObservers = [];
+  class MockIntersectionObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.targets = [];
+      mockIntersectionObservers.push(this);
+    }
+    observe(target) { this.targets.push(target); }
+    unobserve(target) { this.targets = this.targets.filter(t => t !== target); }
+    disconnect() { this.targets = []; }
+    triggerAll() {
+      const items = this.targets.map(target => ({ target, isIntersecting: true }));
+      if (items.length > 0) this.cb(items, this);
+    }
+  }
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    Set,
+    Map,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Intl,
+    encodeURIComponent,
+    decodeURIComponent,
+    parseInt,
+    parseFloat,
+    isNaN,
+    IntersectionObserver: MockIntersectionObserver,
+    document: doc,
+    setTimeout(fn, delay) {
+      const id = nextTimerId++;
+      // 0ms / 渲染队列捕获后统一 flush，立即捕捉回调内部的未捕获异常
+      if (!delay || delay <= 20) {
+        pendingTimers.push({ id, fn });
+      }
+      return id;
+    },
+    clearTimeout(id) {
+      const idx = pendingTimers.findIndex(t => t.id === id);
+      if (idx !== -1) pendingTimers.splice(idx, 1);
+    },
+    setInterval() { return nextTimerId++; },
+    clearInterval() {},
+    requestAnimationFrame(fn) {
+      const id = nextTimerId++;
+      pendingTimers.push({ id, fn });
+      return id;
+    },
+    localStorage: {
+      _map: new Map(),
+      getItem(k) { return this._map.has(k) ? this._map.get(k) : null; },
+      setItem(k, v) { this._map.set(k, String(v)); }
+    },
+    navigator: { platform: 'MacIntel', clipboard: { writeText: async () => {} } },
+    window: null,
+  };
+
+  let mockEntries = [];
+  let customInvoke = null;
+  let callbackSeq = 1;
+
+  sandbox.window = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    addEventListener(ev, fn) {
+      if (!winListeners.has(ev)) winListeners.set(ev, []);
+      winListeners.get(ev).push(fn);
+    },
+    __TAURI_INTERNALS__: {
+      transformCallback: () => callbackSeq++,
+      invoke: async (cmd, args) => {
+        ipcCalls.push({ cmd, args });
+        if (cmd === 'plugin:event|listen') {
+          registeredEvents.set(args.event, true);
+          return callbackSeq++;
+        }
+        if (customInvoke) {
+          const res = await customInvoke(cmd, args);
+          if (res !== undefined) return res;
+        }
+        if (cmd === 'list_vaults') return [{ id: 'default', name: '默认保险箱', exists: true, is_unlocked: true }];
+        if (cmd === 'get_current_vault') return { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+        if (cmd === 'vault_exists') return true;
+        if (cmd === 'get_auto_lock_minutes') return 5;
+        if (cmd === 'list_entries') return mockEntries;
+        if (cmd === 'read_entry_preview') {
+          const item = mockEntries.find(e => e.id === (args && args.id));
+          if (item && /\.(jpg|jpeg|png)$/i.test(item.name)) {
+            return { kind: 'image', name: item.name, mime_type: 'image/jpeg', data_base64: 'AQID' };
+          }
+          return { kind: 'text', name: item ? item.name : 'file.txt', text_content: 'preview text', mime_type: 'text/plain', data_base64: '' };
+        }
+        return null;
+      }
+    }
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(appSource, sandbox, { filename: 'src/app.js' });
+  const appState = vm.runInContext('state', sandbox);
+  // 等待 app.js 末尾自动触发的异步 init() 完成，避免测试中途被 init() 覆盖 state
+  await new Promise(r => setTimeout(r, 10));
+  pendingTimers.length = 0;
+  runtimeErrors.length = 0;
+
+  function flushTimers() {
+    let guard = 0;
+    while (pendingTimers.length > 0 && guard < 100) {
+      guard++;
+      const batch = pendingTimers.splice(0, pendingTimers.length);
+      for (const t of batch) {
+        try {
+          t.fn();
+        } catch (err) {
+          runtimeErrors.push(err);
+        }
+      }
+    }
+    if (runtimeErrors.length > 0) {
+      const first = runtimeErrors.shift();
+      throw first;
+    }
+  }
+
+  return {
+    sandbox,
+    state: appState,
+    doc,
+    idEls,
+    ipcCalls,
+    docListeners,
+    mockIntersectionObservers,
+    setEntries(list) { mockEntries = list; appState.entries = list; },
+    setInvokeHandler(fn) { customInvoke = fn; },
+    flushTimers,
+  };
+}
+
+async function runTests() {
+  // ---- Test 1: Setup 与 Unlock 页面及恢复码流程 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: false, is_unlocked: false };
+    s.vaults = [s.currentVault];
+    s.screen = 'setup';
+    h.sandbox.render();
+    h.flushTimers();
+    assert(h.doc.querySelector('#app').textContent.includes('创建并解锁'), 'Setup 页应正常渲染');
+
+    s.currentVault.exists = true;
+    s.biometricsAvailable = true;
+    s.biometricsEnabled = true;
+    s.screen = 'unlock';
+    h.sandbox.render();
+    h.flushTimers();
+    assert(h.doc.querySelector('#app').textContent.includes('解锁'), 'Unlock 页应正常渲染');
+
+    s.screen = 'recovery-flow';
+    h.sandbox.render();
+    h.flushTimers();
+    assert(h.doc.querySelector('#app').textContent.includes('使用恢复码重置'), 'Recovery 找回密码页应正常渲染');
+    console.log('✅ Test 1: Setup / Unlock / Recover 页面渲染正常');
+  }
+
+  // ---- Test 2: 主界面列表视图（根目录隔离 + 大数据量虚拟列表分支） ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.viewMode = 'list';
+    s.currentTab = 'files';
+    s.currentFolderId = null;
+
+    h.setEntries([
+      { id: 'v1', name: '证件照', kind: 'vdir', size: 0, cipher_path: '', added_at: 1700000001000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'f1', name: '开户行信息.txt', kind: 'file', size: 155, cipher_path: 'a.enc', added_at: 1700000002000, parent_id: null, is_deleted: false, tags: ['银行'] },
+      { id: 'f2', name: 'passport.jpg', kind: 'file', size: 2048, cipher_path: 'b.enc', added_at: 1700000003000, parent_id: 'v1', is_deleted: false, tags: [] },
+      { id: 'd1', name: 'trashed.txt', kind: 'file', size: 64, cipher_path: 'c.enc', added_at: 1700000004000, deleted_at: 1700000005000, parent_id: null, is_deleted: true, tags: [] },
+    ]);
+
+    h.sandbox.render();
+    h.flushTimers();
+
+    const listEl = h.doc.querySelector('#listContainer');
+    assert(listEl, '应存在 #listContainer');
+    const rows = listEl.querySelectorAll('.file-item');
+    assert.strictEqual(rows.length, 2, '根目录列表只应渲染 2 个直接子项（v1 与 f1），过滤掉子目录文件与回收站条目');
+    assert(rows.some(r => r.dataset.id === 'v1') && rows.some(r => r.dataset.id === 'f1'), '渲染的条目 ID 应准确');
+
+    // 大数据量虚拟列表分支（>35 项）
+    const many = [];
+    for (let i = 0; i < 50; i++) {
+      many.push({ id: `m_${i}`, name: `file_${i}.txt`, kind: 'file', size: 100, cipher_path: `m_${i}.enc`, added_at: 1700000000000 + i, parent_id: null, is_deleted: false, tags: [] });
+    }
+    h.setEntries(many);
+    h.sandbox.render();
+    h.flushTimers();
+    const listEl2 = h.doc.querySelector('#listContainer');
+    assert(listEl2.querySelector('.virtual-spacer'), '超过 35 项时应启用虚拟列表渲染');
+    assert(listEl2.querySelectorAll('.file-item').length > 0, '虚拟列表窗口内必须渲染可见行');
+    console.log('✅ Test 2: 主界面列表视图（根目录隔离 & 虚拟滚动）渲染正常');
+  }
+
+  // ---- Test 3: 相册网格视图 + 内存缩略图懒加载与锁屏彻底清理 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.viewMode = 'grid';
+    s.currentTab = 'files';
+    s.currentFolderId = null;
+
+    h.setEntries([
+      { id: 'v1', name: '旅游相册', kind: 'vdir', size: 0, cipher_path: '', added_at: 1700000001000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'p1', name: 'photo1.jpg', kind: 'file', size: 2048, cipher_path: 'p1.enc', added_at: 1700000002000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'p2', name: 'id_front.png', kind: 'file', size: 4096, cipher_path: 'p2.enc', added_at: 1700000003000, parent_id: 'v1', is_deleted: false, tags: [] },
+    ]);
+
+    h.sandbox.render();
+    h.flushTimers();
+
+    const listEl = h.doc.querySelector('#listContainer');
+    const cards = listEl.querySelectorAll('.grid-card');
+    assert.strictEqual(cards.length, 2, '相册网格应渲染根目录 2 张卡片');
+    const badge = cards.find(c => c.dataset.id === 'v1').querySelector('.grid-folder-badge');
+    assert(badge && badge.textContent.includes('1 项'), '虚拟文件夹卡片应显示子项数');
+
+    // 触发 IntersectionObserver 懒加载缩略图
+    h.mockIntersectionObservers.forEach(obs => obs.triggerAll());
+    await new Promise(r => setTimeout(r, 15));
+    assert(s.thumbCache.has('p1'), '图片卡片应通过内存预览填充 thumbCache');
+
+    // 触发锁屏并断言隐私状态与缩略图缓存清零
+    await h.sandbox.doLock();
+    h.flushTimers();
+    assert.strictEqual(s.thumbCache.size, 0, '锁定后 thumbCache 必须立即清零');
+    assert.strictEqual(s.currentFolderId, null, '锁定后应重置当前目录指针');
+    assert.strictEqual(s.screen, 'unlock', '锁定后应切回解锁页');
+    console.log('✅ Test 3: 相册网格视图、懒加载缩略图与锁屏清零正常');
+  }
+
+  // ---- Test 4: 多级虚拟目录进出、面包屑、空目录、搜索与回收站回归 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.viewMode = 'list';
+
+    h.setEntries([
+      { id: 'v1', name: '一级目录', kind: 'vdir', size: 0, cipher_path: '', added_at: 1700000001000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'v2', name: '空子目录', kind: 'vdir', size: 0, cipher_path: '', added_at: 1700000002000, parent_id: 'v1', is_deleted: false, tags: [] },
+      { id: 'f_nested', name: 'nested.txt', kind: 'file', size: 120, cipher_path: 'fn.enc', added_at: 1700000003000, parent_id: 'v1', is_deleted: false, tags: ['关键'] },
+      { id: 'd1', name: 'trash_item.txt', kind: 'file', size: 80, cipher_path: 'd1.enc', added_at: 1700000004000, deleted_at: 1700000005000, parent_id: null, is_deleted: true, tags: [] },
+    ]);
+
+    // 进入 v1
+    s.currentFolderId = 'v1';
+    h.sandbox.render();
+    h.flushTimers();
+    const crumbs = h.doc.querySelectorAll('.breadcrumb-bar .crumb-item');
+    assert.strictEqual(crumbs.length, 2, '进入二级目录时面包屑应有 2 个节点');
+    assert.strictEqual(h.doc.querySelectorAll('#listContainer .file-item').length, 2, 'v1 内应显示 v2 与 f_nested');
+
+    // 进入空子目录 v2
+    s.currentFolderId = 'v2';
+    h.sandbox.render();
+    h.flushTimers();
+    const emptyBox = h.doc.querySelector('#listContainer .empty-state');
+    assert(emptyBox && emptyBox.textContent.includes('当前虚拟文件夹为空'), '空目录应展示空状态提示');
+
+    // 全局搜索跨目录匹配 & 无结果分支
+    s.searchQuery = 'nested';
+    h.sandbox.render();
+    h.flushTimers();
+    assert.strictEqual(h.doc.querySelectorAll('#listContainer .file-item').length, 1, '搜索关键字应跨目录命中 nested.txt');
+
+    s.searchQuery = 'definitely_not_found_xyz';
+    h.sandbox.render();
+    h.flushTimers();
+    assert(h.doc.querySelector('#listContainer .no-results'), '无匹配应展示 .no-results');
+
+    // 切到回收站（含内容与空回收站分支 —— 曾因漏定义 isTrash 导致列表空白）
+    s.searchQuery = '';
+    s.currentTab = 'trash';
+    h.sandbox.render();
+    h.flushTimers();
+    assert.strictEqual(h.doc.querySelectorAll('#listContainer .file-item').length, 1, '非空回收站应渲染 d1');
+
+    h.setEntries([]);
+    h.sandbox.render();
+    h.flushTimers();
+    assert(h.doc.querySelector('#listContainer .empty-state').textContent.includes('回收站为空'), '空回收站应展示空状态');
+    console.log('✅ Test 4: 多级虚拟目录、面包屑、空态、搜索及回收站切换回归正常');
+  }
+
+  // ---- Test 5: 虚拟文件夹创建/移动弹窗与上下文菜单权限控制 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.currentFolderId = 'v1';
+
+    h.setEntries([
+      { id: 'v1', name: '主目录', kind: 'vdir', size: 0, cipher_path: '', added_at: 1, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'v_child', name: '不能成为自己子目标的子目录', kind: 'vdir', size: 0, cipher_path: '', added_at: 2, parent_id: 'v1', is_deleted: false, tags: [] },
+      { id: 'v_other', name: '有效目标目录', kind: 'vdir', size: 0, cipher_path: '', added_at: 3, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'f1', name: 'secret.txt', kind: 'file', size: 10, cipher_path: 'x.enc', added_at: 4, parent_id: 'v1', is_deleted: false, tags: [] },
+    ]);
+    h.setInvokeHandler(async (cmd, args) => {
+      if (cmd === 'create_virtual_folder') {
+        return { id: 'v_new', name: args.name, kind: 'vdir', size: 0, cipher_path: '', added_at: 5, parent_id: args.parentId, is_deleted: false, tags: [] };
+      }
+      if (cmd === 'move_entries_to_folder') return null;
+      return undefined;
+    });
+
+    // 新建文件夹弹窗
+    h.sandbox.showCreateFolderModal();
+    h.flushTimers();
+    const input = h.doc.querySelector('#modalOverlay input.form-input');
+    input.value = '发票归档';
+    const btns = h.doc.querySelectorAll('#modalOverlay button');
+    btns[btns.length - 1].click();
+    await new Promise(r => setTimeout(r, 15));
+    const createCall = h.ipcCalls.find(c => c.cmd === 'create_virtual_folder');
+    assert(createCall && createCall.args.parentId === 'v1' && createCall.args.name === '发票归档', '创建文件夹应传递当前目录 parentId');
+
+    // 移动弹窗：移动 v1 时，不能在列表里出现 v_child
+    h.sandbox.showMoveFolderModal(['v1']);
+    h.flushTimers();
+    const moveModalText = h.doc.querySelector('#modalOverlay').textContent;
+    assert(!moveModalText.includes('不能成为自己子目标的子目录'), '移动弹窗必须过滤被移动文件夹的后代节点');
+    assert(moveModalText.includes('有效目标目录'), '移动弹窗应列出可选的外部文件夹');
+    h.sandbox.closeModal();
+
+    // 上下文菜单对 vdir 隐藏 open/edit/preview
+    s.contextMenuTargetId = 'v1';
+    h.sandbox.showContextMenu(100, 100);
+    const ctxPreview = h.doc.querySelector('#contextMenu [data-action="preview"]');
+    const ctxMove = h.doc.querySelector('#contextMenu [data-action="move"]');
+    assert.strictEqual(ctxPreview.style.display, 'none', 'vdir 上下文菜单应隐藏无痕预览');
+    assert.strictEqual(ctxMove.style.display, '', 'vdir 上下文菜单应保留移动到文件夹');
+
+    // addFilesByPaths 应写入当前所在目录且进度浮窗能自愈关闭
+    await h.sandbox.addFilesByPaths(['/tmp/a.txt']);
+    const addCall = h.ipcCalls.find(c => c.cmd === 'add_files');
+    assert(addCall && addCall.args.parentId === 'v1' && addCall.args.expandDirs === true, '导入文件应传当前目录 ID 与目录展开标记');
+    console.log('✅ Test 5: 建目录/移动弹窗、上下文菜单显隐与当前目录导入正常');
+  }
+
+  // ---- Test 6: 预览左右切换、图片缩放/旋转与清理监听 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.currentFolderId = null;
+
+    h.setEntries([
+      { id: 'v1', name: '相册目录', kind: 'vdir', size: 0, cipher_path: '', added_at: 1, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'p1', name: 'one.jpg', kind: 'file', size: 100, cipher_path: '1.enc', added_at: 3, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'p2', name: 'two.jpg', kind: 'file', size: 200, cipher_path: '2.enc', added_at: 2, parent_id: null, is_deleted: false, tags: [] },
+    ]);
+    h.sandbox.applyFilterAndSort();
+    // filteredEntries 中应排除 vdir，按顺序为 p1, p2
+    await h.sandbox.previewOrOpenEntry(s.entries[1]);
+    h.flushTimers();
+
+    const counter = h.doc.querySelector('#modalOverlay .preview-counter');
+    assert(counter && counter.textContent === '1 / 2', '预览头部计数器应跳过目录并显示 1 / 2');
+
+    // 缩放与旋转
+    const zoomInBtn = h.doc.querySelectorAll('#modalOverlay button').find(b => b.title === '放大 (+)');
+    const rotBtn = h.doc.querySelectorAll('#modalOverlay button').find(b => b.title.includes('顺时针旋转'));
+    assert(zoomInBtn && rotBtn, '图片预览应展示缩放与旋转控件');
+    zoomInBtn.click();
+    rotBtn.click();
+    const imgEl = h.doc.querySelector('#modalOverlay .preview-img');
+    assert(imgEl.style.transform.includes('scale(1.25)') && imgEl.style.transform.includes('rotate(90deg)'), '图片缩放旋转 transform 应生效');
+
+    // 按方向右箭头切换到下一张
+    h.doc.dispatchEvent({ type: 'keydown', key: 'ArrowRight', target: h.doc.body, preventDefault() {} });
+    await new Promise(r => setTimeout(r, 15));
+    assert.strictEqual(h.doc.querySelector('#modalOverlay .preview-counter').textContent, '2 / 2', '按右方向键应切换到第 2 张');
+    assert.strictEqual(h.doc.querySelector('#modalOverlay .preview-title').textContent, 'two.jpg', '切换后标题应更新为 two.jpg');
+
+    // 关闭弹窗清理监听
+    assert.strictEqual(typeof s.previewCleanup, 'function', '打开预览时应注册 previewCleanup');
+    h.sandbox.closeModal();
+    assert.strictEqual(s.previewCleanup, null, '关闭预览模态框必须注销键盘监听并清理 previewCleanup');
+    console.log('✅ Test 6: 预览左右切换、图片缩放旋转及清理监听正常');
+  }
+
+  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (6/6 组场景)！');
+}
+
+runTests().catch(err => {
+  console.error('\n❌ 前端 UI 测试失败:', err);
+  process.exit(1);
+});

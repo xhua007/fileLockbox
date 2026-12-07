@@ -31,4 +31,5 @@
 1. **语法检查**：`cargo check --manifest-path src-tauri/Cargo.toml`
 2. **自动化兼容测试**：`cargo test --manifest-path src-tauri/Cargo.toml`（必须全绿通过，不能破坏任何回归用例）
 3. **前端代码静态检查**：`node -c src/app.js`
+4. **前端 UI 渲染与交互回归测试**：`node scripts/test_frontend_ui.js`（或通过 `npm test` / `./scripts/check_compatibility.sh` 统一执行）
 

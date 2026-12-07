@@ -893,8 +893,8 @@ impl VaultManager {
         }
         let keyring_bytes =
             fs::read(self.keyring_path()).map_err(|e| format!("读取 keyring 失败: {e}"))?;
-        let keyring: Keyring =
-            serde_json::from_slice(&keyring_bytes).map_err(|e| format!("解析 keyring 失败: {e}"))?;
+        let keyring: Keyring = serde_json::from_slice(&keyring_bytes)
+            .map_err(|e| format!("解析 keyring 失败: {e}"))?;
 
         let wrap = keyring
             .duress_wrap
@@ -1232,7 +1232,7 @@ impl VaultManager {
         Ok(self.entries.clone())
     }
 
-    /// 条目行内重命名
+    /// 条目行内重命名（仅同一所属目录下不允许重名）
     pub fn rename_entry(&mut self, id: &str, new_name: &str) -> Result<VaultEntry, String> {
         let _mk = self.require_unlocked()?;
         let trimmed = new_name.trim();
@@ -1242,8 +1242,16 @@ impl VaultManager {
         if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
             return Err("条目名称不能包含路径分隔符".to_string());
         }
-        if self.entries.iter().any(|e| e.id != id && e.name == trimmed) {
-            return Err("已存在相同名称的条目".to_string());
+        let target_parent = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| e.parent_id.clone())
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if self.entries.iter().any(|e| {
+            e.id != id && !e.is_deleted && e.parent_id == target_parent && e.name == trimmed
+        }) {
+            return Err("同级目录下已存在相同名称的条目".to_string());
         }
         let entry = self
             .entries
@@ -1441,22 +1449,124 @@ impl VaultManager {
 
     /// 添加文件/文件夹：支持超大文件流式分块加密，内存占用恒定 ~4MB，支持任意 GB 级大文件。
     pub fn add_files(&mut self, paths: Vec<String>) -> Result<Vec<VaultEntry>, String> {
-        self.add_files_with_progress(paths, |_| {})
+        self.add_files_in_folder_with_progress(paths, None, false, |_| {})
     }
 
     /// 添加文件/文件夹：支持多核 CPU 并发流式分块加密与进度上报，内存占用恒定 ~4MB，支持任意 GB 级大文件。
     pub fn add_files_with_progress<F>(
         &mut self,
         paths: Vec<String>,
+        on_progress: F,
+    ) -> Result<Vec<VaultEntry>, String>
+    where
+        F: FnMut(crate::models::OperationProgress) + Send + Sync,
+    {
+        self.add_files_in_folder_with_progress(paths, None, false, on_progress)
+    }
+
+    /// 递归遍历磁盘文件夹并创建对应的库内多级虚拟文件夹（vdir），同时收集需要加密的底层文件。
+    fn collect_dir_tree_for_vdir(
+        dir_path: &Path,
+        parent_id: Option<String>,
+        existing: &[VaultEntry],
+        new_vdirs: &mut Vec<VaultEntry>,
+        file_tasks: &mut Vec<(String, PathBuf, String, bool, Option<String>)>,
+    ) -> Result<(), String> {
+        let dir_name = dir_path
+            .file_name()
+            .ok_or_else(|| format!("目录无名称: {}", redact_path(dir_path)))?
+            .to_string_lossy()
+            .to_string();
+
+        // 若目标层级下已有同名虚拟目录则直接合并复用，否则新建
+        let existing_vdir_id = existing
+            .iter()
+            .chain(new_vdirs.iter())
+            .find(|e| {
+                !e.is_deleted && e.kind == "vdir" && e.parent_id == parent_id && e.name == dir_name
+            })
+            .map(|e| e.id.clone());
+
+        let this_vdir_id = if let Some(eid) = existing_vdir_id {
+            eid
+        } else {
+            let vid = Uuid::new_v4().to_string();
+            new_vdirs.push(VaultEntry {
+                id: vid.clone(),
+                name: dir_name,
+                size: 0,
+                added_at: Utc::now().timestamp_millis(),
+                kind: "vdir".to_string(),
+                original_path: None,
+                cipher_path: String::new(),
+                is_deleted: false,
+                deleted_at: None,
+                tags: Vec::new(),
+                expires_at: None,
+                parent_id: parent_id.clone(),
+            });
+            vid
+        };
+
+        let rd = fs::read_dir(dir_path).map_err(|e| format!("读取目录失败: {e}"))?;
+        for entry_res in rd {
+            let entry = entry_res.map_err(|e| format!("遍历目录项失败: {e}"))?;
+            let child_path = entry.path();
+            let child_name = entry.file_name().to_string_lossy().to_string();
+            if matches!(
+                child_name.as_str(),
+                ".DS_Store" | "Thumbs.db" | "desktop.ini"
+            ) {
+                continue;
+            }
+            if child_path.is_dir() {
+                Self::collect_dir_tree_for_vdir(
+                    &child_path,
+                    Some(this_vdir_id.clone()),
+                    existing,
+                    new_vdirs,
+                    file_tasks,
+                )?;
+            } else if child_path.is_file() {
+                file_tasks.push((
+                    child_path.to_string_lossy().to_string(),
+                    child_path,
+                    child_name,
+                    false,
+                    Some(this_vdir_id.clone()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 添加文件/文件夹到指定库内虚拟目录（支持可选将真实文件夹展开为多级库内目录树）。
+    pub fn add_files_in_folder_with_progress<F>(
+        &mut self,
+        paths: Vec<String>,
+        parent_id: Option<String>,
+        expand_dirs: bool,
         mut on_progress: F,
     ) -> Result<Vec<VaultEntry>, String>
     where
         F: FnMut(crate::models::OperationProgress) + Send + Sync,
     {
         let mk = self.require_unlocked()?;
+        if let Some(ref pid) = parent_id {
+            if !self
+                .entries
+                .iter()
+                .any(|e| e.id == *pid && e.kind == "vdir" && !e.is_deleted)
+            {
+                return Err("目标虚拟文件夹不存在".into());
+            }
+        }
         create_private_dir(&self.data_dir).map_err(|e| format!("创建 data 目录失败: {e}"))?;
 
-        let mut valid_paths: Vec<(String, PathBuf, String, bool)> = Vec::with_capacity(paths.len());
+        let mut valid_paths: Vec<(String, PathBuf, String, bool, Option<String>)> =
+            Vec::with_capacity(paths.len());
+        let mut new_vdirs: Vec<VaultEntry> = Vec::new();
+        let mut source_roots_to_clean: Vec<PathBuf> = Vec::new();
         let mut skipped = 0usize;
         let tmp_canon = self.temp_dir.canonicalize().ok();
 
@@ -1482,21 +1592,40 @@ impl VaultManager {
                 .to_string_lossy()
                 .to_string();
             let is_dir = p.is_dir();
-            valid_paths.push((p_str, p, name, is_dir));
+            if is_dir && expand_dirs {
+                source_roots_to_clean.push(p.clone());
+                Self::collect_dir_tree_for_vdir(
+                    &p,
+                    parent_id.clone(),
+                    &self.entries,
+                    &mut new_vdirs,
+                    &mut valid_paths,
+                )?;
+            } else {
+                source_roots_to_clean.push(p.clone());
+                valid_paths.push((p_str, p, name, is_dir, parent_id.clone()));
+            }
+        }
+
+        if valid_paths.is_empty() && new_vdirs.is_empty() {
+            return Ok(Vec::new());
         }
 
         if valid_paths.is_empty() {
-            return Ok(Vec::new());
+            // 仅创建了空目录树
+            self.entries.extend(new_vdirs.iter().cloned());
+            self.save_index()?;
+            return Ok(new_vdirs);
         }
 
         struct EncryptedItem {
             p_str: String,
-            p: PathBuf,
             name: String,
             blob_name: String,
             blob_path: PathBuf,
             size: u64,
             kind: String,
+            target_parent_id: Option<String>,
         }
 
         let total_files = valid_paths.len();
@@ -1521,7 +1650,7 @@ impl VaultManager {
                         let mut lock = tasks.lock().unwrap();
                         lock.pop()
                     };
-                    let (idx, (p_str, p, name, is_dir)) = match item {
+                    let (idx, (p_str, p, name, is_dir, target_parent_id)) = match item {
                         Some(val) => val,
                         None => break,
                     };
@@ -1595,12 +1724,12 @@ impl VaultManager {
                         Ok((kind, size)) => {
                             res_lock.push(Ok(EncryptedItem {
                                 p_str,
-                                p,
                                 name,
                                 blob_name,
                                 blob_path,
                                 size,
                                 kind,
+                                target_parent_id,
                             }));
                         }
                         Err(e) => {
@@ -1612,22 +1741,26 @@ impl VaultManager {
         });
 
         let items = results.into_inner().unwrap();
-        let mut added: Vec<VaultEntry> = Vec::new();
+        let mut added: Vec<VaultEntry> = new_vdirs;
         for item_res in items {
             let item = match item_res {
                 Ok(it) => it,
                 Err(err) => {
                     for entry in &added {
-                        let _ = fs::remove_file(self.data_dir.join(&entry.cipher_path));
+                        if !entry.cipher_path.is_empty() {
+                            let _ = fs::remove_file(self.data_dir.join(&entry.cipher_path));
+                        }
                     }
                     return Err(err);
                 }
             };
 
-            let is_dup = existing
-                .iter()
-                .chain(added.iter())
-                .any(|e| e.name == item.name && e.size == item.size);
+            let is_dup = existing.iter().chain(added.iter()).any(|e| {
+                !e.is_deleted
+                    && e.parent_id == item.target_parent_id
+                    && e.name == item.name
+                    && e.size == item.size
+            });
             if is_dup {
                 let _ = fs::remove_file(&item.blob_path);
                 skipped += 1;
@@ -1646,24 +1779,28 @@ impl VaultManager {
                 deleted_at: None,
                 tags: Vec::new(),
                 expires_at: None,
+                parent_id: item.target_parent_id,
             };
             added.push(entry);
+        }
 
+        // 所有条目成功入库后，再对最外层用户拖入/选择的源路径执行安全粉碎或移入系统废纸篓
+        for root_p in source_roots_to_clean {
             if let Ok(vault_canon) = self.vault_dir.canonicalize() {
-                if let Ok(p_canon) = item.p.canonicalize() {
+                if let Ok(p_canon) = root_p.canonicalize() {
                     if p_canon.starts_with(&vault_canon) {
                         continue;
                     }
                 }
             }
             if self.shred_source {
-                if item.p.is_dir() {
-                    best_effort_erase_dir(&item.p);
+                if root_p.is_dir() {
+                    best_effort_erase_dir(&root_p);
                 } else {
-                    let _ = best_effort_erase_file(&item.p);
+                    let _ = best_effort_erase_file(&root_p);
                 }
             } else {
-                let _ = vfs::move_to_trash(&item.p);
+                let _ = vfs::move_to_trash(&root_p);
             }
         }
 
@@ -1727,7 +1864,7 @@ impl VaultManager {
         let mk = self.require_unlocked()?;
         let blob_path = self.data_dir.join(&entry.cipher_path);
 
-        if entry.kind == "folder" {
+        if entry.kind == "folder" || entry.kind == "vdir" {
             return Ok(crate::models::EntryPreviewData {
                 id: entry.id,
                 name: entry.name,
@@ -1914,6 +2051,9 @@ impl VaultManager {
             .find(|e| e.id == id)
             .cloned()
             .ok_or_else(|| "条目不存在".to_string())?;
+        if entry.kind == "vdir" {
+            return Err("虚拟文件夹请直接双击进入浏览，如需使用外部程序打开请先导出".into());
+        }
         let mk = self.require_unlocked()?;
         let blob_path = self.data_dir.join(&entry.cipher_path);
         ensure_temp_dir_hidden(&self.temp_dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
@@ -1944,6 +2084,44 @@ impl VaultManager {
         Ok(())
     }
 
+    /// 递归将库内虚拟目录（vdir）解密导出为本地真实目录层级
+    fn export_vdir_to_dir(
+        &self,
+        vdir_entry: &VaultEntry,
+        target_parent_dir: &Path,
+        mk: &[u8; 32],
+    ) -> Result<(), String> {
+        let dir_path = Self::unique_path(target_parent_dir, &vdir_entry.name);
+        fs::create_dir_all(&dir_path).map_err(|e| format!("创建导出目录失败: {e}"))?;
+
+        let children: Vec<VaultEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_deleted && e.parent_id.as_deref() == Some(&vdir_entry.id))
+            .cloned()
+            .collect();
+
+        for child in children {
+            if child.kind == "vdir" {
+                self.export_vdir_to_dir(&child, &dir_path, mk)?;
+            } else if child.kind == "folder" {
+                let blob = self.data_dir.join(&child.cipher_path);
+                let data = crypto::decrypt_file_to_bytes(&blob, mk)?;
+                Self::extract_folder_to(&data, &child.name, &dir_path)?;
+            } else {
+                let blob = self.data_dir.join(&child.cipher_path);
+                let out_name = if child.kind == "note" {
+                    format!("{}.md", child.name.trim_end_matches(".note"))
+                } else {
+                    child.name.clone()
+                };
+                let p = Self::unique_path(&dir_path, &out_name);
+                crypto::decrypt_file_stream(&blob, &p, mk)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn export_entry(&self, id: &str, target_path: &str) -> Result<(), String> {
         let entry = self
             .entries
@@ -1958,7 +2136,18 @@ impl VaultManager {
             fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
         }
 
-        if entry.kind == "folder" {
+        if entry.kind == "vdir" {
+            let parent = target
+                .parent()
+                .ok_or_else(|| "目标路径无父目录".to_string())?;
+            let custom_name = target
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| entry.name.clone());
+            let mut renamed = entry.clone();
+            renamed.name = custom_name;
+            self.export_vdir_to_dir(&renamed, parent, &mk)?;
+        } else if entry.kind == "folder" {
             let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
             let parent = target
                 .parent()
@@ -2000,7 +2189,19 @@ impl VaultManager {
             };
             let blob_path = self.data_dir.join(&entry.cipher_path);
             let entry_name = entry.name.clone();
-            if entry.kind == "folder" {
+            if entry.kind == "vdir" {
+                self.export_vdir_to_dir(&entry, &target_dir, &mk)?;
+                on_progress(crate::models::OperationProgress {
+                    stage: "export".to_string(),
+                    current_file: idx + 1,
+                    total_files,
+                    file_name: entry_name,
+                    processed_bytes: 1,
+                    total_bytes: 1,
+                    percent: 100.0,
+                    is_finished: false,
+                });
+            } else if entry.kind == "folder" {
                 let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
                 Self::extract_folder_to(&data, &entry.name, &target_dir)?;
                 on_progress(crate::models::OperationProgress {
@@ -2063,6 +2264,16 @@ impl VaultManager {
             default_documents_dir()?
         };
 
+        if entry.kind == "vdir" {
+            self.export_vdir_to_dir(&entry, &target_dir, &mk)?;
+            let ids_to_del = self.collect_descendant_ids(&[id.to_string()]);
+            for did in &ids_to_del {
+                self.delete_stored_entry(did);
+            }
+            let _ = self.save_index();
+            return Ok(());
+        }
+
         if entry.kind == "folder" {
             let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
             Self::extract_folder_to(&data, &entry.name, &target_dir)?;
@@ -2072,6 +2283,138 @@ impl VaultManager {
         }
         self.delete_stored_entry(id);
         let _ = self.save_index();
+        Ok(())
+    }
+
+    /// 收集指定条目 ID 及其在所有子虚拟文件夹内的全部后代 ID。
+    fn collect_descendant_ids(&self, root_ids: &[String]) -> Vec<String> {
+        let mut result: Vec<String> = Vec::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for id in root_ids {
+            if !result.contains(id) {
+                result.push(id.clone());
+                queue.push_back(id.clone());
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            for e in &self.entries {
+                if e.parent_id.as_deref() == Some(curr.as_str()) && !result.contains(&e.id) {
+                    result.push(e.id.clone());
+                    queue.push_back(e.id.clone());
+                }
+            }
+        }
+        result
+    }
+
+    /// 创建库内虚拟文件夹（层级结构全部加密保存于索引中，不泄漏明文目录名）。
+    pub fn create_virtual_folder(
+        &mut self,
+        name: &str,
+        parent_id: Option<String>,
+    ) -> Result<VaultEntry, String> {
+        self.require_unlocked()?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("文件夹名称不能为空".into());
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
+            return Err("文件夹名称不能包含路径分隔符".into());
+        }
+        if let Some(ref pid) = parent_id {
+            if !self
+                .entries
+                .iter()
+                .any(|e| e.id == *pid && e.kind == "vdir" && !e.is_deleted)
+            {
+                return Err("父级虚拟文件夹不存在".into());
+            }
+        }
+        if self
+            .entries
+            .iter()
+            .any(|e| !e.is_deleted && e.parent_id == parent_id && e.name == trimmed)
+        {
+            return Err("同级目录下已存在相同名称的条目".into());
+        }
+
+        let entry = VaultEntry {
+            id: Uuid::new_v4().to_string(),
+            name: trimmed.to_string(),
+            size: 0,
+            added_at: Utc::now().timestamp_millis(),
+            kind: "vdir".to_string(),
+            original_path: None,
+            cipher_path: String::new(),
+            is_deleted: false,
+            deleted_at: None,
+            tags: Vec::new(),
+            expires_at: None,
+            parent_id,
+        };
+        self.entries.push(entry.clone());
+        self.save_index()?;
+        Ok(entry)
+    }
+
+    /// 将选中的条目/文件夹移动到目标虚拟文件夹（传 None 表示移动到根目录），内置防环检测与重名检查。
+    pub fn move_entries_to_folder(
+        &mut self,
+        ids: &[String],
+        target_parent_id: Option<String>,
+    ) -> Result<(), String> {
+        self.require_unlocked()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref tid) = target_parent_id {
+            if !self
+                .entries
+                .iter()
+                .any(|e| e.id == *tid && e.kind == "vdir" && !e.is_deleted)
+            {
+                return Err("目标虚拟文件夹不存在".into());
+            }
+            // 防环检查：target_parent_id 的所有祖先中不能出现待移动的目录本身
+            let mut cursor = Some(tid.clone());
+            while let Some(curr) = cursor {
+                if ids.contains(&curr) {
+                    return Err("不能将文件夹移动到其自身或子文件夹内部".into());
+                }
+                cursor = self
+                    .entries
+                    .iter()
+                    .find(|e| e.id == curr)
+                    .and_then(|e| e.parent_id.clone());
+            }
+        }
+
+        for id in ids {
+            let moving_name = match self.entries.iter().find(|e| &e.id == id) {
+                Some(e) => e.name.clone(),
+                None => continue,
+            };
+            let conflict = self.entries.iter().any(|e| {
+                !e.is_deleted
+                    && !ids.contains(&e.id)
+                    && e.parent_id == target_parent_id
+                    && e.name == moving_name
+            });
+            if conflict {
+                return Err(format!("目标位置已存在同名条目：{moving_name}"));
+            }
+        }
+
+        let mut changed = false;
+        for entry in self.entries.iter_mut() {
+            if ids.contains(&entry.id) && entry.parent_id != target_parent_id {
+                entry.parent_id = target_parent_id.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_index()?;
+        }
         Ok(())
     }
 
@@ -2119,13 +2462,14 @@ impl VaultManager {
         Ok(())
     }
 
-    /// 移入回收站（软删除，数据继续加密保留）
+    /// 移入回收站（软删除；若包含虚拟文件夹则自动级联移入所有子条目）
     pub fn move_to_trash(&mut self, ids: &[String]) -> Result<(), String> {
         self.require_unlocked()?;
+        let all_ids = self.collect_descendant_ids(ids);
         let now = Utc::now().timestamp_millis();
         let mut changed = false;
         for entry in self.entries.iter_mut() {
-            if ids.contains(&entry.id) && !entry.is_deleted {
+            if all_ids.contains(&entry.id) && !entry.is_deleted {
                 entry.is_deleted = true;
                 entry.deleted_at = Some(now);
                 changed = true;
@@ -2137,14 +2481,27 @@ impl VaultManager {
         Ok(())
     }
 
-    /// 从回收站还原条目
+    /// 从回收站还原条目（若还原目录则级联还原其子条目；若原父目录仍在回收站或已丢失则自动提升至根目录）
     pub fn restore_from_trash(&mut self, ids: &[String]) -> Result<(), String> {
         self.require_unlocked()?;
+        let all_ids = self.collect_descendant_ids(ids);
+        let active_dir_ids: std::collections::HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == "vdir" && (!e.is_deleted || all_ids.contains(&e.id)))
+            .map(|e| e.id.clone())
+            .collect();
+
         let mut changed = false;
         for entry in self.entries.iter_mut() {
-            if ids.contains(&entry.id) && entry.is_deleted {
+            if all_ids.contains(&entry.id) && entry.is_deleted {
                 entry.is_deleted = false;
                 entry.deleted_at = None;
+                if let Some(ref pid) = entry.parent_id {
+                    if !active_dir_ids.contains(pid) {
+                        entry.parent_id = None;
+                    }
+                }
                 changed = true;
             }
         }
@@ -2154,10 +2511,11 @@ impl VaultManager {
         Ok(())
     }
 
-    /// 彻底物理粉碎指定条目（从磁盘擦除）
+    /// 彻底物理粉碎指定条目（从磁盘擦除；包含虚拟文件夹时自动级联清理其全部后代条目）
     pub fn permanently_delete_entries(&mut self, ids: &[String]) -> Result<(), String> {
         self.require_unlocked()?;
-        for id in ids {
+        let all_ids = self.collect_descendant_ids(ids);
+        for id in &all_ids {
             self.delete_stored_entry(id);
         }
         self.save_index()?;
@@ -2346,6 +2704,7 @@ impl VaultManager {
             deleted_at: None,
             tags: vec!["日常".into()],
             expires_at: None,
+            parent_id: None,
         }];
 
         let decoy_anchor = format!("{}__decoy", self.current_vault_id);
@@ -2357,8 +2716,8 @@ impl VaultManager {
             entries: decoy_entries,
             padding: Some(crypto::random_bytes(64)),
         };
-        let decoy_json = serde_json::to_vec(&decoy_index)
-            .map_err(|e| format!("序列化伪装索引失败: {e}"))?;
+        let decoy_json =
+            serde_json::to_vec(&decoy_index).map_err(|e| format!("序列化伪装索引失败: {e}"))?;
         let decoy_enc = crypto::encrypt(&decoy_json, &decoy_mk)?;
         atomic_write(&decoy_vault.join("index.enc.bak"), &decoy_enc)?;
         atomic_write(&decoy_vault.join("index.enc"), &decoy_enc)?;
@@ -2369,13 +2728,13 @@ impl VaultManager {
         let mem = crypto::ARGON2_DEFAULT_MEMORY_KIB;
         let iters = crypto::ARGON2_DEFAULT_ITERATIONS;
         let para = crypto::ARGON2_DEFAULT_PARALLELISM;
-        let mut duress_kek = crypto::derive_key_argon2id(duress_password, &duress_salt, mem, iters, para)?;
+        let mut duress_kek =
+            crypto::derive_key_argon2id(duress_password, &duress_salt, mem, iters, para)?;
         let duress_wrap = crypto::encrypt(&decoy_mk, &duress_kek)?;
         crypto::zeroize_slice(&mut duress_kek);
         crypto::zeroize_slice(&mut decoy_mk);
 
-        let bytes =
-            fs::read(self.keyring_path()).map_err(|e| format!("读取 keyring 失败: {e}"))?;
+        let bytes = fs::read(self.keyring_path()).map_err(|e| format!("读取 keyring 失败: {e}"))?;
         let mut keyring: Keyring =
             serde_json::from_slice(&bytes).map_err(|e| format!("解析 keyring 失败: {e}"))?;
         keyring.duress_wrap = Some(duress_wrap);
@@ -2417,6 +2776,74 @@ impl VaultManager {
         Ok(())
     }
 
+    /// 递归把虚拟目录树写入 .flock 分享包的 zip 归档
+    fn append_vdir_to_zip(
+        &self,
+        vdir: &VaultEntry,
+        prefix: &str,
+        zip: &mut ZipWriter<std::io::Cursor<&mut Vec<u8>>>,
+        opts: FileOptions<'_, ()>,
+        mk: &[u8; 32],
+    ) -> Result<(), String> {
+        let dir_prefix = if prefix.is_empty() {
+            vdir.name.clone()
+        } else {
+            format!("{prefix}/{}", vdir.name)
+        };
+        let _ = zip.add_directory(&dir_prefix, opts);
+
+        let children: Vec<&VaultEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_deleted && e.parent_id.as_deref() == Some(&vdir.id))
+            .collect();
+
+        for child in children {
+            if child.kind == "vdir" {
+                self.append_vdir_to_zip(child, &dir_prefix, zip, opts, mk)?;
+            } else {
+                let blob_path = self.data_dir.join(&child.cipher_path);
+                let mut plain = crypto::decrypt_file_to_bytes(&blob_path, mk)?;
+                if child.kind == "folder" {
+                    let mut folder_zip = zip::ZipArchive::new(std::io::Cursor::new(&plain))
+                        .map_err(|e| format!("读取文件夹归档失败: {e}"))?;
+                    for i in 0..folder_zip.len() {
+                        let mut inner = folder_zip
+                            .by_index(i)
+                            .map_err(|e| format!("读取压缩条目失败: {e}"))?;
+                        let inner_name = inner.name().to_string();
+                        if inner_name.contains("..") {
+                            continue;
+                        }
+                        let arc_name = format!("{dir_prefix}/{}/{}", child.name, inner_name);
+                        if inner.is_dir() {
+                            zip.add_directory(&arc_name, opts)
+                                .map_err(|e| format!("写入目录项失败: {e}"))?;
+                        } else {
+                            zip.start_file(&arc_name, opts)
+                                .map_err(|e| format!("写入文件项失败: {e}"))?;
+                            std::io::copy(&mut inner, zip)
+                                .map_err(|e| format!("复制文件流失败: {e}"))?;
+                        }
+                    }
+                } else {
+                    let fname = if child.kind == "note" {
+                        format!("{}.md", child.name.trim_end_matches(".note"))
+                    } else {
+                        child.name.clone()
+                    };
+                    let arc_name = format!("{dir_prefix}/{fname}");
+                    zip.start_file(&arc_name, opts)
+                        .map_err(|e| format!("写入加密包条目失败: {e}"))?;
+                    zip.write_all(&plain)
+                        .map_err(|e| format!("写入加密包内容失败: {e}"))?;
+                }
+                plain.zeroize();
+            }
+        }
+        Ok(())
+    }
+
     /// 将选中的一个或多个条目打包为独立便携加密包（.flock），使用传输口令保护。
     pub fn export_flock_pack(
         &self,
@@ -2442,43 +2869,48 @@ impl VaultManager {
                     .iter()
                     .find(|e| &e.id == id)
                     .ok_or_else(|| format!("条目不存在: {id}"))?;
-                let blob_path = self.data_dir.join(&entry.cipher_path);
-                let mut plain = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
 
-                if entry.kind == "folder" {
-                    let mut folder_zip = zip::ZipArchive::new(std::io::Cursor::new(&plain))
-                        .map_err(|e| format!("读取文件夹归档失败: {e}"))?;
-                    for i in 0..folder_zip.len() {
-                        let mut inner = folder_zip
-                            .by_index(i)
-                            .map_err(|e| format!("读取压缩条目失败: {e}"))?;
-                        let inner_name = inner.name().to_string();
-                        if inner_name.contains("..") {
-                            continue;
-                        }
-                        let arc_name = format!("{}/{}", entry.name, inner_name);
-                        if inner.is_dir() {
-                            zip.add_directory(&arc_name, opts)
-                                .map_err(|e| format!("写入目录项失败: {e}"))?;
-                        } else {
-                            zip.start_file(&arc_name, opts)
-                                .map_err(|e| format!("写入文件项失败: {e}"))?;
-                            std::io::copy(&mut inner, &mut zip)
-                                .map_err(|e| format!("复制文件流失败: {e}"))?;
-                        }
-                    }
+                if entry.kind == "vdir" {
+                    self.append_vdir_to_zip(entry, "", &mut zip, opts, &mk)?;
                 } else {
-                    let file_name = if entry.kind == "note" {
-                        format!("{}.md", entry.name.trim_end_matches(".note"))
+                    let blob_path = self.data_dir.join(&entry.cipher_path);
+                    let mut plain = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+
+                    if entry.kind == "folder" {
+                        let mut folder_zip = zip::ZipArchive::new(std::io::Cursor::new(&plain))
+                            .map_err(|e| format!("读取文件夹归档失败: {e}"))?;
+                        for i in 0..folder_zip.len() {
+                            let mut inner = folder_zip
+                                .by_index(i)
+                                .map_err(|e| format!("读取压缩条目失败: {e}"))?;
+                            let inner_name = inner.name().to_string();
+                            if inner_name.contains("..") {
+                                continue;
+                            }
+                            let arc_name = format!("{}/{}", entry.name, inner_name);
+                            if inner.is_dir() {
+                                zip.add_directory(&arc_name, opts)
+                                    .map_err(|e| format!("写入目录项失败: {e}"))?;
+                            } else {
+                                zip.start_file(&arc_name, opts)
+                                    .map_err(|e| format!("写入文件项失败: {e}"))?;
+                                std::io::copy(&mut inner, &mut zip)
+                                    .map_err(|e| format!("复制文件流失败: {e}"))?;
+                            }
+                        }
                     } else {
-                        entry.name.clone()
-                    };
-                    zip.start_file(&file_name, opts)
-                        .map_err(|e| format!("写入加密包条目失败: {e}"))?;
-                    zip.write_all(&plain)
-                        .map_err(|e| format!("写入加密包内容失败: {e}"))?;
+                        let file_name = if entry.kind == "note" {
+                            format!("{}.md", entry.name.trim_end_matches(".note"))
+                        } else {
+                            entry.name.clone()
+                        };
+                        zip.start_file(&file_name, opts)
+                            .map_err(|e| format!("写入加密包条目失败: {e}"))?;
+                        zip.write_all(&plain)
+                            .map_err(|e| format!("写入加密包内容失败: {e}"))?;
+                    }
+                    plain.zeroize();
                 }
-                plain.zeroize();
 
                 manifest_items.push(crate::pack::FlockPackItem {
                     name: entry.name.clone(),
@@ -2494,8 +2926,12 @@ impl VaultManager {
             created_at: Utc::now().timestamp_millis(),
             items: manifest_items,
         };
-        let res =
-            crate::pack::write_flock_pack_from_zip(&zip_buf, &manifest, password, Path::new(out_path));
+        let res = crate::pack::write_flock_pack_from_zip(
+            &zip_buf,
+            &manifest,
+            password,
+            Path::new(out_path),
+        );
         zip_buf.zeroize();
         res
     }
@@ -2514,11 +2950,8 @@ impl VaultManager {
         let prev_shred = self.shred_source;
         self.shred_source = true;
         let res = (|| -> Result<Vec<VaultEntry>, String> {
-            let paths = crate::pack::extract_flock_pack_to_dir(
-                Path::new(pack_path),
-                password,
-                &work_dir,
-            )?;
+            let paths =
+                crate::pack::extract_flock_pack_to_dir(Path::new(pack_path), password, &work_dir)?;
             let path_strs: Vec<String> = paths
                 .into_iter()
                 .map(|p| p.to_string_lossy().to_string())
@@ -2572,7 +3005,7 @@ impl VaultManager {
         self.require_unlocked()?;
         let mut out = Vec::new();
         for e in &self.entries {
-            if e.is_deleted || e.kind == "folder" {
+            if e.is_deleted || e.kind == "folder" || e.kind == "vdir" {
                 continue;
             }
             let vname = if e.kind == "note" {
@@ -2642,18 +3075,29 @@ impl VaultManager {
             deleted_at: None,
             tags: Vec::new(),
             expires_at: None,
+            parent_id: None,
         };
         self.entries.push(entry);
         self.save_index()?;
         Ok(())
     }
 
-    /// 新建或更新机密便签（Secure Note）
+    /// 新建或更新机密便签（Secure Note），支持指定所属虚拟文件夹
     pub fn save_note(
         &mut self,
         id: Option<String>,
         title: &str,
         content: &str,
+    ) -> Result<VaultEntry, String> {
+        self.save_note_in_folder(id, title, content, None)
+    }
+
+    pub fn save_note_in_folder(
+        &mut self,
+        id: Option<String>,
+        title: &str,
+        content: &str,
+        parent_id: Option<String>,
     ) -> Result<VaultEntry, String> {
         let mk = self.require_unlocked()?;
         let trimmed_title = title.trim();
@@ -2683,6 +3127,15 @@ impl VaultManager {
             self.save_index()?;
             Ok(updated)
         } else {
+            if let Some(ref pid) = parent_id {
+                if !self
+                    .entries
+                    .iter()
+                    .any(|e| e.id == *pid && e.kind == "vdir" && !e.is_deleted)
+                {
+                    return Err("目标虚拟文件夹不存在".into());
+                }
+            }
             let new_id = Uuid::new_v4().to_string();
             let blob_name = format!("{new_id}.bin");
             let blob_path = self.data_dir.join(&blob_name);
@@ -2701,6 +3154,7 @@ impl VaultManager {
                 deleted_at: None,
                 tags: Vec::new(),
                 expires_at: None,
+                parent_id,
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -2725,8 +3179,10 @@ impl VaultManager {
     fn delete_stored_entry(&mut self, id: &str) {
         if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
             let entry = self.entries.remove(pos);
-            let blob = self.data_dir.join(&entry.cipher_path);
-            let _ = best_effort_erase_file(&blob);
+            if !entry.cipher_path.is_empty() {
+                let blob = self.data_dir.join(&entry.cipher_path);
+                let _ = best_effort_erase_file(&blob);
+            }
             let _ = self.finish_entry_edit(id);
         }
     }
@@ -3124,7 +3580,6 @@ impl VaultManager {
         self.unlock_with_keychain()
     }
 
-
     /// 为原地编辑打开文件：解密到专用的受隔离编辑目录，使用系统默认应用程序打开，并开始自动同步追踪。
     pub fn open_entry_for_edit(&mut self, id: &str) -> Result<String, String> {
         self.touch();
@@ -3135,7 +3590,7 @@ impl VaultManager {
             .cloned()
             .ok_or_else(|| "条目不存在".to_string())?;
 
-        if entry.kind == "folder" {
+        if entry.kind == "folder" || entry.kind == "vdir" {
             return Err("目录不支持直接原地编辑，请使用导出功能".to_string());
         }
 
@@ -3593,6 +4048,7 @@ mod tests {
             deleted_at: None,
             tags: Vec::new(),
             expires_at: None,
+            parent_id: None,
         });
         vm.save_index().unwrap();
 
@@ -3656,6 +4112,7 @@ mod tests {
             deleted_at: None,
             tags: Vec::new(),
             expires_at: None,
+            parent_id: None,
         });
         vm.save_index().unwrap();
 
@@ -3673,6 +4130,7 @@ mod tests {
             deleted_at: None,
             tags: Vec::new(),
             expires_at: None,
+            parent_id: None,
         });
         vm.save_index().unwrap();
 
@@ -4002,7 +4460,9 @@ mod tests {
         vm.recovery_lockout_until = None;
         vm.recovery_failed_attempts = 0;
         vm.persist_guard();
-        let new_code = vm.recover_password(&recovery_code, "ResetMaster!2026").unwrap();
+        let new_code = vm
+            .recover_password(&recovery_code, "ResetMaster!2026")
+            .unwrap();
         assert!(!new_code.is_empty());
         vm.lock();
         assert!(vm.unlock("OldPassword123!", false).is_err());
@@ -4346,17 +4806,31 @@ mod tests {
         // 移入回收站
         vm.move_to_trash(&[id1.clone()]).unwrap();
         assert!(vm.entries.iter().find(|e| e.id == id1).unwrap().is_deleted);
-        assert!(vm.entries.iter().find(|e| e.id == id1).unwrap().deleted_at.is_some());
+        assert!(vm
+            .entries
+            .iter()
+            .find(|e| e.id == id1)
+            .unwrap()
+            .deleted_at
+            .is_some());
         assert!(!vm.entries.iter().find(|e| e.id == id2).unwrap().is_deleted);
 
         // 密文仍然完整存在
-        let blob1 = vm.data_dir.join(&vm.entries.iter().find(|e| e.id == id1).unwrap().cipher_path);
+        let blob1 = vm
+            .data_dir
+            .join(&vm.entries.iter().find(|e| e.id == id1).unwrap().cipher_path);
         assert!(blob1.exists());
 
         // 从回收站还原
         vm.restore_from_trash(&[id1.clone()]).unwrap();
         assert!(!vm.entries.iter().find(|e| e.id == id1).unwrap().is_deleted);
-        assert!(vm.entries.iter().find(|e| e.id == id1).unwrap().deleted_at.is_none());
+        assert!(vm
+            .entries
+            .iter()
+            .find(|e| e.id == id1)
+            .unwrap()
+            .deleted_at
+            .is_none());
 
         // 再次移入回收站后一键清空回收站
         vm.move_to_trash(&[id1.clone()]).unwrap();
@@ -4437,12 +4911,7 @@ mod tests {
         let tagged = vm
             .set_entry_tags(
                 &id1,
-                vec![
-                    " 证件 ".into(),
-                    "重要".into(),
-                    "证件".into(),
-                    "   ".into(),
-                ],
+                vec![" 证件 ".into(), "重要".into(), "证件".into(), "   ".into()],
             )
             .unwrap();
         assert_eq!(tagged.tags, vec!["证件", "重要"]);
@@ -4593,11 +5062,13 @@ mod tests {
         // 验证通过 WebDAV 内存接口写入、读取和更新
         {
             let mut v = shared_vm.lock().unwrap();
-            v.upsert_webdav_bytes("hello.txt", b"first version").unwrap();
+            v.upsert_webdav_bytes("hello.txt", b"first version")
+                .unwrap();
             let (_, bytes) = v.read_webdav_bytes("hello.txt").unwrap();
             assert_eq!(bytes, b"first version");
 
-            v.upsert_webdav_bytes("hello.txt", b"updated via dav").unwrap();
+            v.upsert_webdav_bytes("hello.txt", b"updated via dav")
+                .unwrap();
             let (_, bytes2) = v.read_webdav_bytes("hello.txt").unwrap();
             assert_eq!(bytes2, b"updated via dav");
         }
@@ -4638,9 +5109,13 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        let blob_temp = vm
-            .data_dir
-            .join(&vm.entries.iter().find(|e| e.id == id_temp).unwrap().cipher_path);
+        let blob_temp = vm.data_dir.join(
+            &vm.entries
+                .iter()
+                .find(|e| e.id == id_temp)
+                .unwrap()
+                .cipher_path,
+        );
         assert!(blob_temp.exists());
 
         // 为 forever.txt 设未来时间，不会被清除
@@ -4713,6 +5188,191 @@ mod tests {
         assert!(!vm.has_duress_password());
         vm.lock();
         assert!(vm.unlock("DuressDecoy!2026", false).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_virtual_folders_tree_move_trash_and_export() {
+        let base = tmp_base("vdir_tree_test");
+        let mut vm = make_test_vm(&base, "vault-vdir");
+        vm.set_password("StrongPass!2026", false).unwrap();
+
+        // 0. 验证旧版不含 parent_id 字段的 VaultEntry JSON 反序列化兼容性
+        let legacy_json = r#"{"id":"legacy-1","name":"old.txt","kind":"file","size":12,"cipher_path":"legacy.enc","added_at":1700000000000}"#;
+        let legacy_entry: VaultEntry = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_entry.parent_id.is_none());
+
+        // 1. 创建根级与嵌套虚拟文件夹 + 同目录重名拦截 + 跨目录同名放行
+        let photos = vm.create_virtual_folder("照片", None).unwrap();
+        assert_eq!(photos.kind, "vdir");
+        assert!(photos.parent_id.is_none());
+        assert!(photos.cipher_path.is_empty());
+        assert!(vm.create_virtual_folder("照片", None).is_err());
+
+        let child_trip = vm
+            .create_virtual_folder("旅行", Some(photos.id.clone()))
+            .unwrap();
+        assert_eq!(child_trip.parent_id.as_deref(), Some(photos.id.as_str()));
+
+        let root_trip = vm.create_virtual_folder("旅行", None).unwrap();
+        assert!(root_trip.parent_id.is_none());
+
+        // 2. 验证同父目录下 rename_entry 冲突检测与跨目录允许同名
+        assert!(vm.rename_entry(&root_trip.id, "照片").is_err());
+        let renamed_child = vm.rename_entry(&child_trip.id, "照片").unwrap();
+        assert_eq!(renamed_child.name, "照片");
+
+        // 3. 真实目录树展开导入 (expand_dirs = true) -> 多级 vdir + 文件
+        let import_src = base.join("album_src");
+        let sub_src = import_src.join("nested");
+        fs::create_dir_all(&sub_src).unwrap();
+        fs::write(import_src.join("cover.txt"), b"cover text").unwrap();
+        fs::write(sub_src.join("pic.txt"), b"nested photo text").unwrap();
+
+        let added = vm
+            .add_files_in_folder_with_progress(
+                vec![import_src.to_string_lossy().to_string()],
+                None,
+                true,
+                |_| {},
+            )
+            .unwrap();
+        assert!(added
+            .iter()
+            .any(|e| e.kind == "vdir" && e.name == "album_src"));
+        let album_vdir = vm
+            .entries
+            .iter()
+            .find(|e| e.kind == "vdir" && e.name == "album_src")
+            .cloned()
+            .unwrap();
+        let nested_vdir = vm
+            .entries
+            .iter()
+            .find(|e| {
+                e.kind == "vdir"
+                    && e.parent_id.as_deref() == Some(album_vdir.id.as_str())
+                    && e.name == "nested"
+            })
+            .cloned()
+            .unwrap();
+        let cover_entry = vm
+            .entries
+            .iter()
+            .find(|e| {
+                e.parent_id.as_deref() == Some(album_vdir.id.as_str()) && e.name == "cover.txt"
+            })
+            .cloned()
+            .unwrap();
+        let pic_entry = vm
+            .entries
+            .iter()
+            .find(|e| {
+                e.parent_id.as_deref() == Some(nested_vdir.id.as_str()) && e.name == "pic.txt"
+            })
+            .cloned()
+            .unwrap();
+        let pic_blob = vm.data_dir.join(&pic_entry.cipher_path);
+        assert!(pic_blob.exists());
+
+        // 4. 在子文件夹中创建机密便签
+        let sub_note = vm
+            .save_note_in_folder(None, "行程备忘", "Day 1", Some(nested_vdir.id.clone()))
+            .unwrap();
+        assert_eq!(sub_note.parent_id.as_deref(), Some(nested_vdir.id.as_str()));
+
+        // 5. 移动校验：禁止将文件夹移动到自身或后代（循环检测），支持跨目录移动
+        assert!(vm
+            .move_entries_to_folder(&[album_vdir.id.clone()], Some(album_vdir.id.clone()))
+            .is_err());
+        assert!(vm
+            .move_entries_to_folder(&[album_vdir.id.clone()], Some(nested_vdir.id.clone()))
+            .is_err());
+
+        vm.move_entries_to_folder(&[cover_entry.id.clone()], Some(renamed_child.id.clone()))
+            .unwrap();
+        let cover_after_move = vm.entries.iter().find(|e| e.id == cover_entry.id).unwrap();
+        assert_eq!(
+            cover_after_move.parent_id.as_deref(),
+            Some(renamed_child.id.as_str())
+        );
+
+        // 6. 级联回收站、还原与彻底删除（含 vdir 不误删 data_dir 且子文件密文擦除）
+        vm.move_to_trash(&[photos.id.clone()]).unwrap();
+        assert!(
+            vm.entries
+                .iter()
+                .find(|e| e.id == photos.id)
+                .unwrap()
+                .is_deleted
+        );
+        assert!(
+            vm.entries
+                .iter()
+                .find(|e| e.id == renamed_child.id)
+                .unwrap()
+                .is_deleted
+        );
+        assert!(
+            vm.entries
+                .iter()
+                .find(|e| e.id == cover_entry.id)
+                .unwrap()
+                .is_deleted
+        );
+
+        vm.restore_from_trash(&[photos.id.clone()]).unwrap();
+        assert!(
+            !vm.entries
+                .iter()
+                .find(|e| e.id == photos.id)
+                .unwrap()
+                .is_deleted
+        );
+        assert!(
+            !vm.entries
+                .iter()
+                .find(|e| e.id == cover_entry.id)
+                .unwrap()
+                .is_deleted
+        );
+
+        vm.move_to_trash(&[album_vdir.id.clone()]).unwrap();
+        vm.permanently_delete_entries(&[album_vdir.id.clone()])
+            .unwrap();
+        assert!(
+            vm.data_dir.exists(),
+            "删除空 cipher_path 的虚拟目录不能误删 data_dir"
+        );
+        assert!(!pic_blob.exists(), "永久删除目录必须同时擦除后代文件密文");
+        assert!(!vm
+            .entries
+            .iter()
+            .any(|e| e.id == album_vdir.id || e.id == nested_vdir.id || e.id == pic_entry.id));
+
+        // 7. 导出整个虚拟文件夹树 + 打包 .flock 并验证可导入
+        let out_dir = base.join("exported_photos");
+        vm.export_entry(&photos.id, &out_dir.to_string_lossy())
+            .unwrap();
+        let exported_cover = out_dir.join("照片").join("cover.txt");
+        assert_eq!(fs::read(&exported_cover).unwrap(), b"cover text");
+
+        let flock_path = base.join("photos_share.flock");
+        vm.export_flock_pack(
+            &[photos.id.clone()],
+            "SharePass!2026",
+            &flock_path.to_string_lossy(),
+        )
+        .unwrap();
+        assert!(flock_path.exists());
+
+        let mut vm2 = make_test_vm(&base, "vault-vdir-import");
+        vm2.set_password("ReceiverPass!2026", false).unwrap();
+        let imported = vm2
+            .import_flock_pack(&flock_path.to_string_lossy(), "SharePass!2026")
+            .unwrap();
+        assert!(!imported.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

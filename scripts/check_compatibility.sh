@@ -11,11 +11,15 @@ echo "1. 检查前端 JavaScript 语法..."
 node -c src/app.js
 echo "   ✅ 前端语法无异常"
 
-echo "2. 检查 Rust 后端编译..."
+echo "2. 执行前端 UI 渲染与交互回归测试..."
+node scripts/test_frontend_ui.js
+echo "   ✅ 前端 UI 测试全部通过"
+
+echo "3. 检查 Rust 后端编译..."
 cargo check --manifest-path src-tauri/Cargo.toml
 echo "   ✅ Rust 编译检查通过"
 
-echo "3. 执行向后兼容与安全回归单元测试..."
+echo "4. 执行向后兼容与安全回归单元测试..."
 cargo test --manifest-path src-tauri/Cargo.toml
 echo "   ✅ 所有兼容性与安全回归测试全部通过！"
 

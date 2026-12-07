@@ -248,15 +248,22 @@ fn rename_entry(
 #[tauri::command]
 fn add_files(
     paths: Vec<String>,
+    parent_id: Option<String>,
+    expand_dirs: Option<bool>,
     app: tauri::AppHandle,
     state: State<VaultState>,
 ) -> Result<Vec<VaultEntry>, String> {
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     let total_files = paths.len();
     let app_handle = app.clone();
-    let res = v.add_files_with_progress(paths, move |prog| {
-        let _ = app_handle.emit("vault-operation-progress", prog);
-    });
+    let res = v.add_files_in_folder_with_progress(
+        paths,
+        parent_id,
+        expand_dirs.unwrap_or(true),
+        move |prog| {
+            let _ = app_handle.emit("vault-operation-progress", prog);
+        },
+    );
     let _ = app.emit(
         "vault-operation-progress",
         crate::models::OperationProgress {
@@ -271,6 +278,26 @@ fn add_files(
         },
     );
     res
+}
+
+#[tauri::command]
+fn create_virtual_folder(
+    name: String,
+    parent_id: Option<String>,
+    state: State<VaultState>,
+) -> Result<VaultEntry, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.create_virtual_folder(&name, parent_id)
+}
+
+#[tauri::command]
+fn move_entries_to_folder(
+    ids: Vec<String>,
+    target_parent_id: Option<String>,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.move_entries_to_folder(&ids, target_parent_id)
 }
 
 #[tauri::command]
@@ -370,10 +397,11 @@ fn save_note(
     id: Option<String>,
     title: String,
     content: String,
+    parent_id: Option<String>,
     state: State<VaultState>,
 ) -> Result<models::VaultEntry, String> {
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.save_note(id, &title, &content)
+    v.save_note_in_folder(id, &title, &content, parent_id)
 }
 
 #[tauri::command]
@@ -1167,6 +1195,8 @@ pub fn run() {
             list_entries,
             rename_entry,
             add_files,
+            create_virtual_folder,
+            move_entries_to_folder,
             read_entry_preview,
             open_entry,
             export_entry,
