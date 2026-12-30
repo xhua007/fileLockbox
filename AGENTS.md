@@ -25,6 +25,16 @@
 
 ---
 
+## UI 与视觉铁律：严格遵守 Apple / macOS 原生风格规范
+
+在对前端界面（`src/index.html`、`src/app.js`）、窗口配置（`src-tauri/tauri.conf.json`）或新增弹窗/视图进行任何修改时，**必须严格遵守根目录下的 [UI_STYLE_RULES.md](UI_STYLE_RULES.md)**：
+
+1. **窗口与 Finder 分栏架构**：保持 `titleBarStyle: "Overlay"` + `hiddenTitle: true` 与 `html.is-mac` 红绿灯避让；主界面维持 `.main-shell`（左侧半透明 `.sidebar` 边栏 + 右侧 `.main-workspace` 单层 `52px` `.topbar`），**严禁堆叠多层顶部工具栏**，新增筛选/标签/视图归类优先放入左侧边栏。
+2. **全量矢量图标（禁止 UI Emoji）**：界面按钮、边栏导航、菜单、面包屑与状态图标必须使用 `sfIcon()` 线性 SVG；文件/文件夹图标使用 `fileTypeArtwork()` 拟物矢量图；认证与空状态徽章使用 `authBadgeSvg()`。**严禁在前端按钮或菜单文案中混用系统 Emoji**。
+3. **Apple 毛玻璃材质与设计令牌**：所有颜色、阴影、圆角与毛玻璃效果必须使用 `:root` CSS 变量（适配明暗模式、`tabular-nums` 等宽数字与 `0.5px` 细边框）；时间展示使用 `formatCompactDate()` + `formatDate()` 悬停提示，保持 `NSMenu` 蓝底高亮菜单与弹窗 Sheet 动效一致。
+
+---
+
 ## 提交与修改前后必须执行的验证清单
 
 在修改任何 Rust 或前端代码后，必须在终端执行以下检查并确保 100% 通过：

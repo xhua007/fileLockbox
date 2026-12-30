@@ -189,12 +189,13 @@ pub fn generate_recovery_code() -> String {
     out
 }
 
-/// 归一化恢复码：去分隔符/空白，大写，替换易混字符（O→0, I/L→1, U→V）。
+/// 归一化恢复码：去分隔符（含全角横杠与零宽字符）/空白，大写，替换易混字符（O→0, I/L→1, U→V）。
 pub fn normalize_recovery_code(input: &str) -> String {
     let mut out = String::with_capacity(24);
     for c in input.chars() {
         match c {
-            '-' | ' ' | '\t' | '\n' | '\r' => continue,
+            '-' | '－' | '–' | '—' | '―' | ' ' | '\t' | '\n' | '\r' | '\u{00A0}' | '\u{200B}'
+            | '\u{FEFF}' => continue,
             'O' | 'o' => out.push('0'),
             'I' | 'i' | 'L' | 'l' => out.push('1'),
             'U' | 'u' => out.push('V'),

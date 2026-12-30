@@ -415,6 +415,29 @@ fn vault_dir_for(data_base: &Path, id: &str) -> PathBuf {
     }
 }
 
+/// 若备份恢复后的目标目录不存在伪装空间（decoy/index.enc），清理 keyring 中遗留的胁迫包装，
+/// 避免触发「胁迫密码校验通过但伪装索引不存在/不匹配」的错配状态。
+fn strip_orphaned_duress_in_keyring(vault_dir: &Path) {
+    if vault_dir.join("decoy").join("index.enc").exists() {
+        return;
+    }
+    let kr_path = vault_dir.join("keyring.json");
+    if let Ok(bytes) = fs::read(&kr_path) {
+        if let Ok(mut kr) = serde_json::from_slice::<Keyring>(&bytes) {
+            if kr.duress_wrap.is_some() || kr.duress_salt.is_some() {
+                kr.duress_wrap = None;
+                kr.duress_salt = None;
+                kr.duress_memory_kib = None;
+                kr.duress_iterations = None;
+                kr.duress_parallelism = None;
+                if let Ok(updated) = serde_json::to_vec(&kr) {
+                    let _ = atomic_write(&kr_path, &updated);
+                }
+            }
+        }
+    }
+}
+
 impl VaultManager {
     pub fn new() -> Self {
         let data_base = app_data_dir();
@@ -975,11 +998,6 @@ impl VaultManager {
                 self.failed_attempts = 0;
                 self.lockout_until = None;
                 self.persist_guard();
-                self.record_pending_audit(
-                    "unlock_failed",
-                    "alert",
-                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
-                );
                 mk
             }
             Err(_) => {
@@ -988,11 +1006,6 @@ impl VaultManager {
                     self.failed_attempts = 0;
                     self.lockout_until = None;
                     self.persist_guard();
-                self.record_pending_audit(
-                    "unlock_failed",
-                    "alert",
-                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
-                );
                     duress_mk = Some(d_mk);
                     d_mk
                 } else {
@@ -1003,11 +1016,6 @@ impl VaultManager {
                         self.lockout_until = Some(Utc::now().timestamp() + cooldown);
                     }
                     self.persist_guard();
-                self.record_pending_audit(
-                    "unlock_failed",
-                    "alert",
-                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
-                );
                     self.record_pending_audit(
                         "unlock_failed",
                         if self.failed_attempts >= 3 { "alert" } else { "warn" },
@@ -1039,30 +1047,48 @@ impl VaultManager {
             let _ = create_private_dir(&decoy_data);
             let _ = ensure_temp_dir_hidden(&decoy_temp);
 
-            self.real_paths = Some((real_vault, real_data, real_temp));
+            self.real_paths = Some((real_vault.clone(), real_data.clone(), real_temp.clone()));
             self.vault_dir = decoy_vault;
             self.data_dir = decoy_data;
             self.temp_dir = decoy_temp;
             self.is_duress_mode = true;
-            // 在切换 vault_dir 前向真实库静默记录胁迫密码触发告警（待主人真实解锁时审计呈现）
-            {
-                let real_guard_vault_id = self.current_vault_id.clone();
-                let _ = real_guard_vault_id;
-                self.record_pending_audit("duress", "alert", "检测到有人使用胁迫密码解锁进入伪装空间");
-            }
 
-            self.entries = self.load_index_with_key(&d_mk)?;
-            self.master_key = Some(crypto::ProtectedMasterKey::new(d_mk));
-            self.is_unlocked = true;
-            self.touch();
-            let _ = self.purge_expired_trash();
-            let _ = self.purge_expired_entries();
-            // 伪装解锁绝不改写系统钥匙串中保存的真实凭据
-            return Ok(self.entries.clone());
+            match self.load_index_with_key(&d_mk) {
+                Ok(entries) => {
+                    self.record_pending_audit(
+                        "duress",
+                        "alert",
+                        "检测到有人使用胁迫密码解锁进入伪装空间",
+                    );
+                    self.entries = entries;
+                    self.master_key = Some(crypto::ProtectedMasterKey::new(d_mk));
+                    self.is_unlocked = true;
+                    self.touch();
+                    let _ = self.purge_expired_trash();
+                    let _ = self.purge_expired_entries();
+                    // 伪装解锁绝不改写系统钥匙串中保存的真实凭据
+                    return Ok(self.entries.clone());
+                }
+                Err(_) => {
+                    // 加载伪装索引失败时必须完整回滚路径与模式标记，防止后续真实密码或恢复码操作误指向 decoy 目录
+                    self.vault_dir = real_vault;
+                    self.data_dir = real_data;
+                    self.temp_dir = real_temp;
+                    self.real_paths = None;
+                    self.is_duress_mode = false;
+                    return Err(
+                        "检测到输入的是胁迫/伪装密码，但伪装空间索引未能解密（可能因迁移或备份恢复导致密钥不同步）；请使用真实主密码解锁后重新设置胁迫密码".into(),
+                    );
+                }
+            }
         }
 
+        if let Some((real_vault, real_data, real_temp)) = self.real_paths.take() {
+            self.vault_dir = real_vault;
+            self.data_dir = real_data;
+            self.temp_dir = real_temp;
+        }
         self.is_duress_mode = false;
-        self.real_paths = None;
         self.entries = self.load_index_with_key(&master_key)?;
         self.master_key = Some(crypto::ProtectedMasterKey::new(master_key));
         self.is_unlocked = true;
@@ -1233,8 +1259,44 @@ impl VaultManager {
             crypto::derive_key_recovery_with_iter(code, &keyring.recovery_salt, iters)
         };
 
-        let mk_bytes = crypto::decrypt(&keyring.recovery_wrap, &kek)?;
+        let mut decrypted = crypto::decrypt(&keyring.recovery_wrap, &kek);
         crypto::zeroize_slice(&mut kek);
+
+        // 向后兼容兜底：旧版 keyring 若缺失 recovery_kdf_type（主密码升级为 argon2id 时恢复码仍可能是 PBKDF2）
+        // 或历史 PBKDF2 迭代基线为 100k / 120k / 600k，依次兼容验证而不降低新库安全参数。
+        if decrypted.is_err()
+            && (keyring.recovery_kdf_type.is_none()
+                || rec_kdf == crypto::KDF_TYPE_PBKDF2
+                || keyring.version < KEYRING_VERSION)
+        {
+            let mut pbkdf2_candidates = Vec::new();
+            for cand in [
+                keyring.recovery_iterations,
+                keyring.iterations,
+                Some(crypto::LEGACY_PBKDF2_ITERATIONS),
+                Some(120_000),
+                Some(100_000),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !pbkdf2_candidates.contains(&cand) {
+                    pbkdf2_candidates.push(cand);
+                }
+            }
+            for iters in pbkdf2_candidates {
+                let mut legacy_kek =
+                    crypto::derive_key_recovery_with_iter(code, &keyring.recovery_salt, iters);
+                let attempt = crypto::decrypt(&keyring.recovery_wrap, &legacy_kek);
+                crypto::zeroize_slice(&mut legacy_kek);
+                if attempt.is_ok() {
+                    decrypted = attempt;
+                    break;
+                }
+            }
+        }
+
+        let mk_bytes = decrypted?;
         if mk_bytes.len() != 32 {
             return Err("主密钥长度无效".into());
         }
@@ -1382,7 +1444,14 @@ impl VaultManager {
                 let keyring: Keyring = serde_json::from_slice(&bytes)
                     .map_err(|e| format!("解析 keyring 失败: {e}"))?;
                 if let Some(ref wrap) = keyring.device_wrap {
-                    let mk_bytes = crypto::decrypt(wrap, &dev_key)?;
+                    let mk_bytes = match crypto::decrypt(wrap, &dev_key) {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            // 设备密钥与本地 device_wrap 不匹配时清理失效凭据，引导用户使用主密码解锁
+                            self.forget_device_credentials();
+                            return Err("设备免密凭据已失效，请手动输入主密码解锁".into());
+                        }
+                    };
                     if mk_bytes.len() != 32 {
                         return Err("设备包装密钥长度无效".into());
                     }
@@ -1397,11 +1466,6 @@ impl VaultManager {
                     self.recovery_failed_attempts = 0;
                     self.recovery_lockout_until = None;
                     self.persist_guard();
-                self.record_pending_audit(
-                    "unlock_failed",
-                    "alert",
-                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
-                );
                     self.touch();
                     let _ = self.purge_expired_trash();
                     let _ = self.purge_expired_entries();
@@ -3450,6 +3514,7 @@ impl VaultManager {
         let new_id = Uuid::new_v4().to_string();
         let target_dir = vault_dir_for(&self.data_base, &new_id);
         let manifest = crate::pack::import_vault_backup(Path::new(backup_path), &target_dir)?;
+        strip_orphaned_duress_in_keyring(&target_dir);
 
         let mut profiles = load_vault_profiles(&self.data_base);
         let mut final_name = manifest.vault_name.trim().to_string();
@@ -3753,11 +3818,6 @@ impl VaultManager {
                 self.recovery_failed_attempts = 0;
                 self.recovery_lockout_until = None;
                 self.persist_guard();
-                self.record_pending_audit(
-                    "unlock_failed",
-                    "alert",
-                    &format!("恢复码重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
-                );
                 mk
             }
             Err(_) => {
@@ -3967,7 +4027,14 @@ impl VaultManager {
     }
 
     fn load_index_with_key(&self, key: &[u8; 32]) -> Result<Vec<VaultEntry>, String> {
-        let read_res = fs::read(self.index_path());
+        use sha2::Digest;
+        let short_fp = |data: &[u8]| -> String {
+            let h = sha2::Sha256::digest(data);
+            format!("{:02x}{:02x}{:02x}", h[0], h[1], h[2])
+        };
+
+        let index_path = self.index_path();
+        let read_res = fs::read(&index_path);
         let enc = match read_res {
             Ok(bytes) => bytes,
             Err(e) => {
@@ -3987,20 +4054,44 @@ impl VaultManager {
                 self.accept_index(index)
             }
             Err(primary_err) => {
+                // 防御性重读一次主索引，排除文件句柄/磁盘同步瞬间竞态
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if let Ok(retry_enc) = fs::read(&index_path) {
+                    if let Ok(json) = crypto::decrypt(&retry_enc, key) {
+                        if let Ok(index) = serde_json::from_slice::<IndexData>(&json) {
+                            return self.accept_index(index);
+                        }
+                    }
+                }
+
                 let bak_path = self.vault_dir.join("index.enc.bak");
+                let mut bak_note = String::from("none");
                 if bak_path.exists() {
                     if let Ok(bak_enc) = fs::read(&bak_path) {
+                        bak_note = format!("{}B:{}", bak_enc.len(), short_fp(&bak_enc));
                         if let Ok(json) = crypto::decrypt(&bak_enc, key) {
                             if let Ok(index) = serde_json::from_slice::<IndexData>(&json) {
                                 // 备份同样要通过代次校验，防止攻击者回滚整个目录。
                                 let entries = self.accept_index(index)?;
-                                let _ = fs::copy(&bak_path, self.index_path());
+                                let _ = fs::copy(&bak_path, &index_path);
                                 return Ok(entries);
                             }
                         }
                     }
                 }
-                Err(primary_err)
+                let diag = format!(
+                    "vault={}, duress={}, key_fp={}, idx={}B:{}, bak={}",
+                    self.current_vault_id,
+                    self.is_duress_mode,
+                    short_fp(key),
+                    enc.len(),
+                    short_fp(&enc),
+                    bak_note
+                );
+                eprintln!("[FileLocker] load_index_with_key failed: {primary_err} ({diag})");
+                Err(format!(
+                    "主密码已验证，但索引文件解密失败（{primary_err}；{diag}）；请重新尝试或从备份恢复"
+                ))
             }
         }
     }
@@ -5193,6 +5284,7 @@ impl VaultManager {
             let _ = fs::remove_dir_all(&target_dir);
             return Err(err);
         }
+        strip_orphaned_duress_in_keyring(&target_dir);
 
         let mut profiles = load_vault_profiles(&self.data_base);
         let folder_label = backup_root
@@ -5544,6 +5636,12 @@ mod tests {
         let loaded_again = vm.load_index_with_key(&[7u8; 32]).unwrap();
         assert_eq!(loaded_again.len(), 2);
 
+        let wrong_key_err = vm.load_index_with_key(&[9u8; 32]).unwrap_err();
+        assert!(
+            wrong_key_err.contains("主密码已验证，但索引文件解密失败"),
+            "索引解密失败应明确区分密码校验与索引解密阶段: {wrong_key_err}"
+        );
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 
@@ -5798,6 +5896,30 @@ mod tests {
                 .len()
                 > 0
         );
+
+        // 测试缺失 recovery_kdf_type 且主密钥已升级为 Argon2id 的旧版恢复码兜底识别（含全角横杠）
+        let legacy_code = crypto::generate_recovery_code();
+        let legacy_salt = crypto::random_bytes(crypto::SALT_LEN);
+        let mut legacy_rec_kek =
+            crypto::derive_key_recovery_with_iter(&legacy_code, &legacy_salt, 120_000);
+        let legacy_rec_wrap = crypto::encrypt(&mk, &legacy_rec_kek).unwrap();
+        crypto::zeroize_slice(&mut legacy_rec_kek);
+        let mut broken_meta: Keyring =
+            serde_json::from_slice(&fs::read(vm.keyring_path()).unwrap()).unwrap();
+        broken_meta.recovery_kdf_type = None;
+        broken_meta.recovery_iterations = None;
+        broken_meta.recovery_salt = legacy_salt;
+        broken_meta.recovery_wrap = legacy_rec_wrap;
+        atomic_write(
+            &vm.keyring_path(),
+            &serde_json::to_vec(&broken_meta).unwrap(),
+        )
+        .unwrap();
+        vm.lock();
+        let fullwidth_code = legacy_code.replace('-', "－");
+        assert!(vm
+            .recover_password(&fullwidth_code, "AfterLegacyRec!2026")
+            .is_ok());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -6559,6 +6681,29 @@ mod tests {
         let decoy_entries = vm.unlock("DuressDecoy!2026", false).unwrap();
         assert!(vm.is_duress_mode);
         assert!(!vm.has_duress_password(), "伪装态绝不能暴露已配置胁迫密码");
+
+        // 模拟伪装目录损坏时触发胁迫密码解锁失败：必须完整回滚 vault_dir，绝不影响后续真实密码解锁
+        vm.lock();
+        let decoy_idx = vm.vault_dir.join("decoy").join("index.enc");
+        let decoy_bak = vm.vault_dir.join("decoy").join("index.enc.bak");
+        let saved_decoy = fs::read(&decoy_idx).unwrap();
+        fs::write(&decoy_idx, b"corrupted-decoy-index-bytes-for-test").unwrap();
+        fs::write(&decoy_bak, b"corrupted-decoy-index-bytes-for-test").unwrap();
+        let duress_err = vm.unlock("DuressDecoy!2026", false).unwrap_err();
+        assert!(
+            duress_err.contains("胁迫/伪装密码"),
+            "应明确提示是伪装空间解密失败而非主密码: {duress_err}"
+        );
+        assert!(!vm.is_duress_mode, "失败后绝不能残留 is_duress_mode");
+        assert!(vm.real_paths.is_none(), "失败后必须清理 real_paths");
+        assert!(
+            vm.unlock("RealMaster!2026", false).is_ok(),
+            "胁迫解锁失败回滚后，紧接着使用真实主密码必须能一次解锁成功"
+        );
+        vm.lock();
+        fs::write(&decoy_idx, &saved_decoy).unwrap();
+        fs::write(&decoy_bak, &saved_decoy).unwrap();
+        let _ = vm.unlock("DuressDecoy!2026", false).unwrap();
         assert!(
             !decoy_entries.iter().any(|e| e.name == "top_secret.txt"),
             "伪装空间绝不能看到真实机密文件"
@@ -6950,6 +7095,11 @@ mod tests {
         assert!(logs.iter().any(|l| l.event == "unlock_failed"));
         assert!(logs.iter().any(|l| l.event == "duress"));
         assert!(logs.iter().any(|l| l.event == "unlock"));
+        assert!(
+            !logs.iter().any(|l| l.detail.contains("恢复码重置失败")),
+            "正常解锁与密码试错不应误记为恢复码重置失败: {:?}",
+            logs
+        );
 
         // 测试从零知识备份镜像目录恢复成独立新保险箱并验证原文可解密
         let keep_note = vm.save_note(None, "备份前便签", "ZK_RESTORE_OK").unwrap();

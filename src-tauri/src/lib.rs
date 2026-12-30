@@ -32,23 +32,33 @@ fn vault_exists(state: State<VaultState>) -> bool {
 }
 
 #[tauri::command]
-fn setup_password(
+async fn setup_password(
     password: String,
     remember: bool,
-    state: State<VaultState>,
+    state: State<'_, VaultState>,
 ) -> Result<String, String> {
-    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.set_password(&password, remember)
+    let vault = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vault.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.set_password(&password, remember)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败: {e}"))?
 }
 
 #[tauri::command]
-fn unlock(
+async fn unlock(
     password: String,
     remember: bool,
-    state: State<VaultState>,
+    state: State<'_, VaultState>,
 ) -> Result<Vec<VaultEntry>, String> {
-    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.unlock(&password, remember)
+    let vault = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vault.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.unlock(&password, remember)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -206,9 +216,14 @@ fn set_biometrics_enabled(enabled: bool, state: State<VaultState>) -> Result<(),
 }
 
 #[tauri::command]
-fn unlock_with_biometrics(state: State<VaultState>) -> Result<Vec<VaultEntry>, String> {
-    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.unlock_with_biometrics()
+async fn unlock_with_biometrics(state: State<'_, VaultState>) -> Result<Vec<VaultEntry>, String> {
+    let vault = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vault.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.unlock_with_biometrics()
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败: {e}"))?
 }
 
 /// 老板键 / 防窥急救锁：立即清空内存主密钥回归锁定态，并隐藏主窗口
@@ -246,10 +261,15 @@ fn has_saved_password(state: State<VaultState>) -> bool {
 
 /// 使用系统钥匙串中已记住的密码解锁（非生物识别）。
 #[tauri::command]
-fn unlock_with_keychain(state: State<VaultState>) -> Result<Vec<VaultEntry>, String> {
+async fn unlock_with_keychain(state: State<'_, VaultState>) -> Result<Vec<VaultEntry>, String> {
     keychain::reset_keychain_denied();
-    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.unlock_with_keychain()
+    let vault = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vault.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.unlock_with_keychain()
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -736,19 +756,33 @@ fn clear_duress_password(state: State<VaultState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn change_password(old: String, new: String, state: State<VaultState>) -> Result<String, String> {
-    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.change_password(&old, &new)
+async fn change_password(
+    old: String,
+    new: String,
+    state: State<'_, VaultState>,
+) -> Result<String, String> {
+    let vault = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vault.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.change_password(&old, &new)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败: {e}"))?
 }
 
 #[tauri::command]
-fn recover_password(
+async fn recover_password(
     recovery_code: String,
     new_password: String,
-    state: State<VaultState>,
+    state: State<'_, VaultState>,
 ) -> Result<String, String> {
-    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.recover_password(&recovery_code, &new_password)
+    let vault = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vault.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.recover_password(&recovery_code, &new_password)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败: {e}"))?
 }
 
 #[tauri::command]

@@ -523,15 +523,40 @@ async function runTests() {
     s.biometricsAvailable = true;
     s.biometricsEnabled = true;
     s.screen = 'unlock';
+    let rejectUnlock = null;
+    h.setInvokeHandler(async (cmd) => {
+      if (cmd === 'unlock') {
+        return await new Promise((_, rej) => { rejectUnlock = rej; });
+      }
+      return null;
+    });
     h.sandbox.render();
     h.flushTimers();
     assert(h.doc.querySelector('#app').textContent.includes('解锁'), 'Unlock 页应正常渲染');
+
+    // 验证点击解锁立即进入 loading 态并在失败后恢复可交互
+    const pwdInput = h.doc.querySelector('#app input.form-input');
+    const unlockBtn = h.doc.querySelector('#app button.btn-primary');
+    pwdInput.value = 'wrong-pass';
+    unlockBtn.click();
+    assert(unlockBtn.classList.contains('is-loading') && unlockBtn.disabled, '点击解锁应立即激活按钮 loading 态');
+    assert(unlockBtn.querySelector('.apple-spinner'), 'loading 态应渲染 .apple-spinner 指示器');
+    assert(pwdInput.disabled, '解锁期间密码输入框应临时禁用');
+    await new Promise(r => setTimeout(r, 10));
+    h.flushTimers();
+    await new Promise(r => setTimeout(r, 10));
+    assert(typeof rejectUnlock === 'function', '等待重绘帧后应发起 unlock 调用');
+    rejectUnlock('密码错误');
+    await new Promise(r => setTimeout(r, 10));
+    h.flushTimers();
+    assert(!unlockBtn.classList.contains('is-loading') && !unlockBtn.disabled, '密码错误后按钮应恢复可点击');
+    assert.strictEqual(pwdInput.disabled, false, '密码错误后输入框应恢复可输入');
 
     s.screen = 'recovery-flow';
     h.sandbox.render();
     h.flushTimers();
     assert(h.doc.querySelector('#app').textContent.includes('使用恢复码重置'), 'Recovery 找回密码页应正常渲染');
-    console.log('✅ Test 1: Setup / Unlock / Recover 页面渲染正常');
+    console.log('✅ Test 1: Setup / Unlock (含异步 Loading 态) / Recover 页面渲染正常');
   }
 
   // ---- Test 2: 主界面列表视图（根目录隔离 + 大数据量虚拟列表分支） ----
@@ -657,18 +682,40 @@ async function runTests() {
     h.flushTimers();
     assert(h.doc.querySelector('#listContainer .no-results'), '无匹配应展示 .no-results');
 
-    // 切到回收站（含内容与空回收站分支 —— 曾因漏定义 isTrash 导致列表空白）
+    // 验证 Apple Finder 边栏筛选与标签联动
+    assert(h.doc.querySelector('.main-shell'), '应存在 .main-shell 分栏外壳');
+    assert(h.doc.querySelector('#sidebar'), '应存在 Finder 左侧边栏 #sidebar');
     s.searchQuery = '';
-    s.currentTab = 'trash';
+    s.currentFolderId = null;
     h.sandbox.render();
     h.flushTimers();
+    const docFilterBtn = h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="document"]');
+    assert(docFilterBtn, '边栏应渲染文档分类过滤项');
+    docFilterBtn.click();
+    h.flushTimers();
+    assert.strictEqual(s.filterType, 'document', '点击边栏文档分类应更新 filterType');
+    assert.strictEqual(h.doc.querySelectorAll('#listContainer .file-item').length, 1, '筛选文档后应命中 nested.txt');
+
+    const tagBtn = h.doc.querySelector('#sidebar .sidebar-item[data-filter-tag="关键"]');
+    assert(tagBtn, '边栏应渲染自定义标签 #关键');
+    tagBtn.click();
+    h.flushTimers();
+    assert.strictEqual(s.filterTag, '关键', '点击标签应激活 filterTag');
+    assert.strictEqual(h.doc.querySelectorAll('#listContainer .file-item').length, 1, '按标签筛选应命中 nested.txt');
+
+    // 通过边栏切到回收站（含内容与空回收站分支 —— 曾因漏定义 isTrash 导致列表空白）
+    const sidebarTrashBtn = h.doc.querySelector('#sidebar .sidebar-item[data-tab="trash"]');
+    assert(sidebarTrashBtn, '边栏底部应存在回收站入口');
+    sidebarTrashBtn.click();
+    h.flushTimers();
+    assert.strictEqual(s.currentTab, 'trash', '点击边栏回收站应切换到 trash');
     assert.strictEqual(h.doc.querySelectorAll('#listContainer .file-item').length, 1, '非空回收站应渲染 d1');
 
     h.setEntries([]);
     h.sandbox.render();
     h.flushTimers();
     assert(h.doc.querySelector('#listContainer .empty-state').textContent.includes('回收站为空'), '空回收站应展示空状态');
-    console.log('✅ Test 4: 多级虚拟目录、面包屑、空态、搜索及回收站切换回归正常');
+    console.log('✅ Test 4: Finder 边栏筛选、多级虚拟目录、面包屑、空态、搜索及回收站切换回归正常');
   }
 
   // ---- Test 5: 虚拟文件夹创建/移动弹窗与上下文菜单权限控制 ----
