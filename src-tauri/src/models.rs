@@ -128,6 +128,18 @@ pub struct AppConfig {
     /// 最近一次零知识备份完成时间（unix ms）
     #[serde(default)]
     pub last_backup_at: Option<i64>,
+    /// 安全投递箱（热文件夹）监控路径
+    #[serde(default)]
+    pub watch_folder_path: Option<String>,
+    /// 是否启用安全投递箱后台自动加密导入
+    #[serde(default)]
+    pub watch_folder_enabled: Option<bool>,
+    /// 安全投递箱导入后的目标虚拟文件夹 ID（None 表示根目录）
+    #[serde(default)]
+    pub watch_folder_target_folder_id: Option<String>,
+    /// 安全投递箱最近一次完成扫描导入的时间（unix ms）
+    #[serde(default)]
+    pub watch_folder_last_scan_at: Option<i64>,
 }
 
 /// 保险箱概况
@@ -236,10 +248,49 @@ pub struct DuplicateGroup {
 pub struct VaultStorageAnalysis {
     pub total_entries: usize,
     pub total_bytes: u64,
+    #[serde(default)]
+    pub total_disk_bytes: u64,
     pub categories: Vec<StorageCategoryStat>,
     pub top_largest: Vec<VaultEntry>,
     pub duplicate_groups: Vec<DuplicateGroup>,
     pub total_duplicate_wasted_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct BackupVerifyResult {
+    pub valid: bool,
+    pub target_dir: String,
+    pub checked_blobs: usize,
+    pub ok_blobs: usize,
+    pub missing_blobs: usize,
+    pub corrupted_blobs: usize,
+    pub missing_thumbs: usize,
+    pub corrupted_thumbs: usize,
+    pub orphan_blobs: usize,
+    pub pending_sync_count: usize,
+    pub errors: Vec<String>,
+    pub verified_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct WatchFolderConfigInfo {
+    pub enabled: bool,
+    pub folder_path: Option<String>,
+    pub target_folder_id: Option<String>,
+    pub last_scan_at: Option<i64>,
+    pub is_duress_mode: bool,
+    pub folder_exists: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct WatchFolderScanResult {
+    pub scanned_files: usize,
+    pub imported_count: usize,
+    pub skipped_unstable: usize,
+    pub skipped_ignored: usize,
+    pub errors: Vec<String>,
+    pub imported_names: Vec<String>,
+    pub scanned_at: i64,
 }
 
 /// 零知识增量备份结果

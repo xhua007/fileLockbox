@@ -4,9 +4,10 @@ use crate::fs as vfs;
 use crate::keychain;
 use crate::media;
 use crate::models::{
-    ActiveEditSession, AppConfig, AuditLogEntry, BackupSyncResult, CreateVaultResult,
-    DuplicateGroup, Keyring, StorageCategoryStat, VaultCleanupResult, VaultEntry, VaultHealthIssue,
-    VaultHealthReport, VaultInfo, VaultProfile, VaultStorageAnalysis,
+    ActiveEditSession, AppConfig, AuditLogEntry, BackupSyncResult, BackupVerifyResult,
+    CreateVaultResult, DuplicateGroup, Keyring, StorageCategoryStat, VaultCleanupResult,
+    VaultEntry, VaultHealthIssue, VaultHealthReport, VaultInfo, VaultProfile,
+    VaultStorageAnalysis, WatchFolderConfigInfo, WatchFolderScanResult,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
@@ -67,6 +68,8 @@ pub struct VaultManager {
     pub real_paths: Option<(PathBuf, PathBuf, PathBuf)>,
     /// 当前正在原地编辑的文件跟踪会话（entry_id -> ActiveEditTracking）
     pub active_edits: std::collections::HashMap<String, ActiveEditTracking>,
+    /// 安全投递箱防半写入抖动状态表（路径 -> (字节大小, 修改时间毫秒)）
+    pub watch_pending_sizes: std::collections::HashMap<PathBuf, (u64, u128)>,
 }
 
 /// 防爆破状态：落盘保存，重启应用后仍然生效，避免「关掉再开」重置失败计数。
@@ -514,6 +517,7 @@ impl VaultManager {
             is_duress_mode: false,
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
+            watch_pending_sizes: std::collections::HashMap::new(),
         };
 
         // 启动时主动清理上次异常断电或退出遗留的临时解密明文文件
@@ -1373,6 +1377,7 @@ impl VaultManager {
         self.entries.clear();
         self.is_unlocked = false;
         self.active_edits.clear();
+        self.watch_pending_sizes.clear();
         let _ = self.clear_temp();
         if let Some((real_vault, real_data, real_temp)) = self.real_paths.take() {
             self.vault_dir = real_vault;
@@ -1945,10 +1950,11 @@ impl VaultManager {
                             let _ = fs::remove_file(&zip_path);
                             Err(e)
                         } else {
-                            let enc_res = crypto::encrypt_file_stream_with_progress(
+                            let enc_res = crypto::encrypt_file_stream_smart_with_progress(
                                 &zip_path,
                                 &blob_path,
                                 &mk_bytes,
+                                false,
                                 |done, total| {
                                     if let Ok(mut cb) = on_progress_mutex.lock() {
                                         let percent = if total > 0 {
@@ -1986,6 +1992,7 @@ impl VaultManager {
                         let can_load_img = (is_thumb_img || (strip_exif && media::is_exif_strippable_ext(&ext)))
                             && src_len <= 40 * 1024 * 1024;
 
+                        let compress = crypto::should_compress_path(&p);
                         if can_load_img {
                             if let Ok(raw_bytes) = fs::read(&p) {
                                 let cleaned = if strip_exif && media::is_exif_strippable_ext(&ext) {
@@ -2008,12 +2015,18 @@ impl VaultManager {
                                 }
 
                                 let enc_res = if cleaned.is_some() {
-                                    crypto::encrypt_bytes_to_file(final_bytes, &blob_path, &mk_bytes)
+                                    crypto::encrypt_bytes_to_file_smart(
+                                        final_bytes,
+                                        &blob_path,
+                                        &mk_bytes,
+                                        compress,
+                                    )
                                 } else {
-                                    crypto::encrypt_file_stream_with_progress(
+                                    crypto::encrypt_file_stream_smart_with_progress(
                                         &p,
                                         &blob_path,
                                         &mk_bytes,
+                                        compress,
                                         |done, total| {
                                             if let Ok(mut cb) = on_progress_mutex.lock() {
                                                 let percent = if total > 0 {
@@ -2038,20 +2051,22 @@ impl VaultManager {
                                 enc_res.map(|s| ("file".to_string(), s))
                             } else {
                                 hash_out = crypto::sha256_file(&p).ok();
-                                crypto::encrypt_file_stream_with_progress(
+                                crypto::encrypt_file_stream_smart_with_progress(
                                     &p,
                                     &blob_path,
                                     &mk_bytes,
+                                    compress,
                                     |_, _| {},
                                 )
                                 .map(|s| ("file".to_string(), s))
                             }
                         } else {
                             hash_out = crypto::sha256_file(&p).ok();
-                            crypto::encrypt_file_stream_with_progress(
+                            crypto::encrypt_file_stream_smart_with_progress(
                                 &p,
                                 &blob_path,
                                 &mk_bytes,
+                                compress,
                                 |done, total| {
                                     if let Ok(mut cb) = on_progress_mutex.lock() {
                                         let percent = if total > 0 {
@@ -3120,9 +3135,7 @@ impl VaultManager {
         Ok(0)
     }
 
-    /// 为指定条目设置自定义标签（自动去重、裁剪空白与长度限制）。
-    pub fn set_entry_tags(&mut self, id: &str, tags: Vec<String>) -> Result<VaultEntry, String> {
-        self.require_unlocked()?;
+    fn normalize_tags(tags: Vec<String>) -> Vec<String> {
         let mut cleaned: Vec<String> = Vec::new();
         for raw in tags {
             let trimmed: String = raw.trim().chars().take(24).collect();
@@ -3136,6 +3149,13 @@ impl VaultManager {
                 }
             }
         }
+        cleaned
+    }
+
+    /// 为指定条目设置自定义标签（自动去重、裁剪空白与长度限制）。
+    pub fn set_entry_tags(&mut self, id: &str, tags: Vec<String>) -> Result<VaultEntry, String> {
+        self.require_unlocked()?;
+        let cleaned = Self::normalize_tags(tags);
         let pos = self
             .entries
             .iter()
@@ -3144,6 +3164,38 @@ impl VaultManager {
         self.entries[pos].tags = cleaned;
         let updated = self.entries[pos].clone();
         self.save_index()?;
+        Ok(updated)
+    }
+
+    /// 批量为多个条目设置自定义标签（`merge == true` 为追加合并且自动去重，否则为覆盖替换）。
+    pub fn set_entries_tags(
+        &mut self,
+        ids: &[String],
+        tags: Vec<String>,
+        merge: bool,
+    ) -> Result<Vec<VaultEntry>, String> {
+        self.require_unlocked()?;
+        let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        if id_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cleaned = Self::normalize_tags(tags);
+        let mut updated = Vec::new();
+        for entry in &mut self.entries {
+            if !entry.is_deleted && id_set.contains(entry.id.as_str()) {
+                if merge {
+                    let mut combined = entry.tags.clone();
+                    combined.extend(cleaned.iter().cloned());
+                    entry.tags = Self::normalize_tags(combined);
+                } else {
+                    entry.tags = cleaned.clone();
+                }
+                updated.push(entry.clone());
+            }
+        }
+        if !updated.is_empty() {
+            self.save_index()?;
+        }
         Ok(updated)
     }
 
@@ -3162,6 +3214,30 @@ impl VaultManager {
         self.entries[pos].expires_at = expires_at;
         let updated = self.entries[pos].clone();
         self.save_index()?;
+        Ok(updated)
+    }
+
+    /// 批量为多个条目设置或清除定时自毁时间戳（unix ms）。
+    pub fn set_entries_expiration(
+        &mut self,
+        ids: &[String],
+        expires_at: Option<i64>,
+    ) -> Result<Vec<VaultEntry>, String> {
+        self.require_unlocked()?;
+        let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        if id_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut updated = Vec::new();
+        for entry in &mut self.entries {
+            if !entry.is_deleted && id_set.contains(entry.id.as_str()) {
+                entry.expires_at = expires_at;
+                updated.push(entry.clone());
+            }
+        }
+        if !updated.is_empty() {
+            self.save_index()?;
+        }
         Ok(updated)
     }
 
@@ -3592,7 +3668,8 @@ impl VaultManager {
         if let Some(id) = existing_id {
             if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
                 let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
-                crypto::encrypt_bytes_to_file(data, &blob_path, &mk)?;
+                let compress = crypto::should_compress_path(Path::new(trimmed));
+                crypto::encrypt_bytes_to_file_smart(data, &blob_path, &mk, compress)?;
                 self.entries[pos].size = data.len() as u64;
                 self.save_index()?;
                 return Ok(());
@@ -3604,7 +3681,8 @@ impl VaultManager {
         let new_id = Uuid::new_v4().to_string();
         let blob_name = format!("{new_id}.bin");
         let blob_path = self.data_dir.join(&blob_name);
-        crypto::encrypt_bytes_to_file(data, &blob_path, &mk)?;
+        let compress = crypto::should_compress_path(Path::new(trimmed));
+        crypto::encrypt_bytes_to_file_smart(data, &blob_path, &mk, compress)?;
 
         let entry = VaultEntry {
             id: new_id,
@@ -3663,7 +3741,7 @@ impl VaultManager {
                 .ok_or_else(|| "便签不存在".to_string())?;
 
             let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
-            crypto::encrypt_bytes_to_file(note_bytes, &blob_path, &mk)?;
+            crypto::encrypt_bytes_to_file_smart(note_bytes, &blob_path, &mk, true)?;
 
             let entry = &mut self.entries[pos];
             entry.name = format!("{display_title}.note");
@@ -3685,7 +3763,7 @@ impl VaultManager {
             let blob_name = format!("{new_id}.bin");
             let blob_path = self.data_dir.join(&blob_name);
 
-            crypto::encrypt_bytes_to_file(note_bytes, &blob_path, &mk)?;
+            crypto::encrypt_bytes_to_file_smart(note_bytes, &blob_path, &mk, true)?;
 
             let entry = VaultEntry {
                 id: new_id,
@@ -4275,8 +4353,15 @@ impl VaultManager {
                         let blob_path = self.data_dir.join(&cipher_path);
                         let temp_blob = self.temp_dir.join(format!("{}.blob.tmp", Uuid::new_v4()));
 
-                        // 尝试重新分块加密
-                        match crypto::encrypt_file_stream(&temp_path, &temp_blob, &mk) {
+                        // 尝试重新分块加密（自动应用智能透明压缩）
+                        let compress = crypto::should_compress_path(&temp_path);
+                        match crypto::encrypt_file_stream_smart_with_progress(
+                            &temp_path,
+                            &temp_blob,
+                            &mk,
+                            compress,
+                            |_, _| {},
+                        ) {
                             Ok(_) => {
                                 if let Err(e) = atomic_replace(&temp_blob, &blob_path) {
                                     eprintln!("原地编辑原子替换密文失败: {e}");
@@ -4337,8 +4422,15 @@ impl VaultManager {
                             let blob_path = self.data_dir.join(&cipher_path);
                             let temp_blob =
                                 self.temp_dir.join(format!("{}.blob.tmp", Uuid::new_v4()));
-                            if crypto::encrypt_file_stream(&tracking.temp_path, &temp_blob, mk)
-                                .is_ok()
+                            let compress = crypto::should_compress_path(&tracking.temp_path);
+                            if crypto::encrypt_file_stream_smart_with_progress(
+                                &tracking.temp_path,
+                                &temp_blob,
+                                mk,
+                                compress,
+                                |_, _| {},
+                            )
+                            .is_ok()
                             {
                                 if atomic_replace(&temp_blob, &blob_path).is_ok() {
                                     self.entries[pos].size = cur_size;
@@ -4402,6 +4494,7 @@ impl VaultManager {
         self.entries.clear();
         self.is_unlocked = false;
         self.active_edits.clear();
+        self.watch_pending_sizes.clear();
         let _ = create_private_dir(&self.data_dir);
         let _ = ensure_temp_dir_hidden(&self.temp_dir);
         Ok(())
@@ -4772,10 +4865,17 @@ impl VaultManager {
             .collect();
 
         let total_bytes: u64 = active.iter().map(|e| e.size).sum();
+        let mut total_disk_bytes: u64 = 0;
         let mut cat_map: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
         let mut by_hash: HashMap<(u64, String), Vec<VaultEntry>> = HashMap::new();
 
         for e in &active {
+            if !e.cipher_path.is_empty() {
+                let disk_len = fs::metadata(self.data_dir.join(&e.cipher_path))
+                    .map(|m| m.len())
+                    .unwrap_or(e.size);
+                total_disk_bytes = total_disk_bytes.saturating_add(disk_len);
+            }
             let cat = Self::category_for_entry(e);
             let slot = cat_map.entry(cat).or_insert((0, 0));
             slot.0 += 1;
@@ -4825,6 +4925,7 @@ impl VaultManager {
         Ok(VaultStorageAnalysis {
             total_entries: active.len(),
             total_bytes,
+            total_disk_bytes,
             categories,
             top_largest,
             duplicate_groups,
@@ -4884,6 +4985,7 @@ impl VaultManager {
             is_duress_mode: false,
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
+            watch_pending_sizes: std::collections::HashMap::new(),
         };
         if !target_vm.vault_exists() {
             return Err("目标保险箱尚未设置密码，请先切换到目标库完成初始化".into());
@@ -5081,13 +5183,18 @@ impl VaultManager {
         let cleaned_dir = target_dir
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let mut cfg = load_config(&self.config_path).unwrap_or_default();
         if let Some(ref dir) = cleaned_dir {
             let target_path = PathBuf::from(dir);
-            if target_path == self.vault_dir || target_path.starts_with(&self.vault_dir) {
+            if paths_overlap(&target_path, &self.vault_dir) {
                 return Err("备份目录不能设在保险箱内部数据目录之中".into());
             }
+            if let Some(ref wf) = cfg.watch_folder_path {
+                if paths_overlap(&target_path, Path::new(wf)) {
+                    return Err("备份目录不能与「安全投递箱」监控目录重叠".into());
+                }
+            }
         }
-        let mut cfg = load_config(&self.config_path).unwrap_or_default();
         cfg.backup_target_dir = cleaned_dir;
         cfg.auto_backup_enabled = Some(auto_enabled);
         save_meta_json(&self.config_path, &cfg)?;
@@ -5229,6 +5336,462 @@ impl VaultManager {
             pruned_files,
             synced_bytes,
             synced_at,
+        })
+    }
+
+    /// 零明文校验外部加密备份镜像（`FileLocker_Backup_<id>`）的加密结构与每一条数据块的 AES-256-GCM 认证标签完整性
+    pub fn verify_zero_knowledge_backup(
+        &mut self,
+        override_target_dir: Option<String>,
+    ) -> Result<BackupVerifyResult, String> {
+        let mk = self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Err("当前模式不支持执行外部备份校验".into());
+        }
+        let cfg = load_config(&self.config_path).unwrap_or_default();
+        let target_str = override_target_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(cfg.backup_target_dir.clone())
+            .ok_or_else(|| "请先设置密文增量备份的目标文件夹路径".to_string())?;
+
+        let raw_dir = PathBuf::from(&target_str);
+        let vault_backup_dir = if raw_dir.join("salt.bin").exists()
+            || raw_dir.join("index.enc").exists()
+            || raw_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.starts_with("FileLocker_Backup_"))
+                .unwrap_or(false)
+        {
+            raw_dir
+        } else {
+            raw_dir.join(format!("FileLocker_Backup_{}", self.current_vault_id))
+        };
+
+        if !vault_backup_dir.is_dir() {
+            return Err("备份目录下未找到当前保险箱的加密镜像（FileLocker_Backup_*），请先执行一次密文增量备份".into());
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+        let mut checked_blobs = 0usize;
+        let mut ok_blobs = 0usize;
+        let mut missing_blobs = 0usize;
+        let mut corrupted_blobs = 0usize;
+        let mut missing_thumbs = 0usize;
+        let mut corrupted_thumbs = 0usize;
+        let mut orphan_blobs = 0usize;
+        let mut pending_sync_count = 0usize;
+
+        let salt_path = vault_backup_dir.join("salt.bin");
+        match fs::read(&salt_path) {
+            Ok(b) if b.len() == 16 => {}
+            Ok(b) => errors.push(format!("salt.bin 长度异常 ({} B，应为 16 B)", b.len())),
+            Err(e) => errors.push(format!("缺少或无法读取 salt.bin: {e}")),
+        }
+
+        let kr_path = vault_backup_dir.join("keyring.json");
+        match fs::read(&kr_path) {
+            Ok(b) => {
+                if serde_json::from_slice::<Keyring>(&b).is_err() {
+                    errors.push("keyring.json 格式损坏或无法解析".into());
+                }
+            }
+            Err(e) => errors.push(format!("缺少或无法读取 keyring.json: {e}")),
+        }
+
+        let idx_path = vault_backup_dir.join("index.enc");
+        let parsed_index: Option<IndexData> = match fs::read(&idx_path) {
+            Ok(enc) => match crypto::decrypt(&enc, &mk) {
+                Ok(json) => match serde_json::from_slice::<IndexData>(&json) {
+                    Ok(idx) => Some(idx),
+                    Err(e) => {
+                        errors.push(format!("备份索引 index.enc 反序列化失败: {e}"));
+                        None
+                    }
+                },
+                Err(e) => {
+                    errors.push(format!("备份索引 index.enc 解密校验失败（密钥不匹配或已被篡改）: {e}"));
+                    None
+                }
+            },
+            Err(e) => {
+                errors.push(format!("缺少或无法读取备份索引 index.enc: {e}"));
+                None
+            }
+        };
+
+        let backup_data_dir = vault_backup_dir.join("data");
+        let mut expected_files: HashSet<String> = HashSet::new();
+        if let Some(ref idx) = parsed_index {
+            for entry in &idx.entries {
+                if entry.kind == "vdir" || entry.cipher_path.is_empty() {
+                    continue;
+                }
+                expected_files.insert(entry.cipher_path.clone());
+                checked_blobs += 1;
+                let blob_path = backup_data_dir.join(&entry.cipher_path);
+                if !blob_path.is_file() {
+                    missing_blobs += 1;
+                    errors.push(format!("缺少密文数据块「{}」({})", entry.name, entry.cipher_path));
+                } else {
+                    match crypto::verify_encrypted_file_integrity(&blob_path, &mk) {
+                        Ok(_) => ok_blobs += 1,
+                        Err(e) => {
+                            corrupted_blobs += 1;
+                            errors.push(format!(
+                                "密文损坏或认证标签不匹配「{}」({}): {e}",
+                                entry.name, entry.cipher_path
+                            ));
+                        }
+                    }
+                }
+                if let Some(ref tp) = entry.thumb_path {
+                    expected_files.insert(tp.clone());
+                    let tpath = backup_data_dir.join(tp);
+                    if !tpath.is_file() {
+                        missing_thumbs += 1;
+                        errors.push(format!("缺少密文缩略图「{}」({tp})", entry.name));
+                    } else if let Err(e) = crypto::verify_encrypted_file_integrity(&tpath, &mk) {
+                        corrupted_thumbs += 1;
+                        errors.push(format!("密文缩略图损坏「{}」({tp}): {e}", entry.name));
+                    }
+                }
+            }
+        }
+
+        if let Ok(rd) = fs::read_dir(&backup_data_dir) {
+            for ent in rd.flatten() {
+                if !ent.path().is_file() {
+                    continue;
+                }
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if fname.starts_with('.') {
+                    continue;
+                }
+                if !expected_files.contains(&fname) {
+                    orphan_blobs += 1;
+                }
+            }
+        }
+
+        if let Ok(rd) = fs::read_dir(&self.data_dir) {
+            for ent in rd.flatten() {
+                let src = ent.path();
+                if !src.is_file() {
+                    continue;
+                }
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let dst = backup_data_dir.join(&fname);
+                let in_sync = match (fs::metadata(&src), fs::metadata(&dst)) {
+                    (Ok(sm), Ok(dm)) => {
+                        dm.len() == sm.len() && dm.modified().ok() >= sm.modified().ok()
+                    }
+                    _ => false,
+                };
+                if !in_sync {
+                    pending_sync_count += 1;
+                }
+            }
+        }
+        if let (Ok(live_idx), Ok(bak_idx)) = (fs::read(self.index_path()), fs::read(&idx_path)) {
+            if live_idx != bak_idx {
+                pending_sync_count += 1;
+            }
+        }
+
+        let valid = errors.is_empty()
+            && missing_blobs == 0
+            && corrupted_blobs == 0
+            && missing_thumbs == 0
+            && corrupted_thumbs == 0;
+        if errors.len() > 50 {
+            errors.truncate(50);
+        }
+        let verified_at = Utc::now().timestamp_millis();
+        self.append_audit_log(
+            "backup",
+            if valid { "info" } else { "warn" },
+            format!(
+                "完成零明文备份完整性校验：结果={}，通过 {} / {} 个数据块，损坏 {}，缺失 {}，待增量同步 {}",
+                if valid { "全部完好" } else { "发现异常" },
+                ok_blobs,
+                checked_blobs,
+                corrupted_blobs + corrupted_thumbs,
+                missing_blobs + missing_thumbs,
+                pending_sync_count
+            ),
+        );
+
+        Ok(BackupVerifyResult {
+            valid,
+            target_dir: vault_backup_dir.to_string_lossy().to_string(),
+            checked_blobs,
+            ok_blobs,
+            missing_blobs,
+            corrupted_blobs,
+            missing_thumbs,
+            corrupted_thumbs,
+            orphan_blobs,
+            pending_sync_count,
+            errors,
+            verified_at,
+        })
+    }
+
+    /// 读取「安全投递箱（热文件夹）」当前配置
+    pub fn get_watch_folder_config(&self) -> WatchFolderConfigInfo {
+        let cfg = load_config(&self.config_path).unwrap_or_default();
+        let folder_path = cfg.watch_folder_path.filter(|s| !s.trim().is_empty());
+        let folder_exists = folder_path
+            .as_ref()
+            .map(|p| Path::new(p).is_dir())
+            .unwrap_or(false);
+        WatchFolderConfigInfo {
+            enabled: cfg.watch_folder_enabled.unwrap_or(false),
+            folder_path,
+            target_folder_id: cfg.watch_folder_target_folder_id,
+            last_scan_at: cfg.watch_folder_last_scan_at,
+            is_duress_mode: self.is_duress_mode,
+            folder_exists,
+        }
+    }
+
+    /// 更新「安全投递箱（热文件夹）」配置
+    pub fn set_watch_folder_config(
+        &mut self,
+        enabled: bool,
+        folder_path: Option<String>,
+        target_folder_id: Option<String>,
+    ) -> Result<WatchFolderConfigInfo, String> {
+        let cleaned_path = folder_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if enabled && cleaned_path.is_none() {
+            return Err("开启安全投递箱前请先选择要监控的本地文件夹".into());
+        }
+        let mut cfg = load_config(&self.config_path).unwrap_or_default();
+        if let Some(ref p_str) = cleaned_path {
+            let p = Path::new(p_str);
+            if !p.is_dir() {
+                return Err("所选投递箱路径不是有效文件夹，请重新选择".into());
+            }
+            if paths_overlap(p, &self.data_base) || paths_overlap(p, &self.vault_dir) {
+                return Err("安全投递箱目录不能与保险箱内部加密目录重叠".into());
+            }
+            if let Some(ref bk) = cfg.backup_target_dir {
+                if paths_overlap(p, Path::new(bk)) {
+                    return Err("安全投递箱目录不能与密文增量备份目录重叠".into());
+                }
+            }
+        }
+        let cleaned_target = target_folder_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref tid) = cleaned_target {
+            if self.is_unlocked
+                && !self
+                    .entries
+                    .iter()
+                    .any(|e| e.id == *tid && e.kind == "vdir" && !e.is_deleted)
+            {
+                return Err("指定的目标库内文件夹不存在或已被移入回收站".into());
+            }
+        }
+        cfg.watch_folder_path = cleaned_path;
+        cfg.watch_folder_enabled = Some(enabled);
+        cfg.watch_folder_target_folder_id = cleaned_target;
+        save_meta_json(&self.config_path, &cfg)?;
+        self.watch_pending_sizes.clear();
+        Ok(self.get_watch_folder_config())
+    }
+
+    /// 扫描安全投递箱目录并自动加密导入已稳定写入的文件/文件夹（严格跳过临时下载后缀与半写入状态）
+    pub fn scan_watch_folder(&mut self, force_immediate: bool) -> Result<WatchFolderScanResult, String> {
+        self.require_unlocked()?;
+        let now = Utc::now().timestamp_millis();
+        if self.is_duress_mode {
+            return Ok(WatchFolderScanResult {
+                scanned_files: 0,
+                imported_count: 0,
+                skipped_unstable: 0,
+                skipped_ignored: 0,
+                errors: Vec::new(),
+                imported_names: Vec::new(),
+                scanned_at: now,
+            });
+        }
+
+        let mut cfg = load_config(&self.config_path).unwrap_or_default();
+        if !force_immediate && !cfg.watch_folder_enabled.unwrap_or(false) {
+            return Ok(WatchFolderScanResult {
+                scanned_files: 0,
+                imported_count: 0,
+                skipped_unstable: 0,
+                skipped_ignored: 0,
+                errors: Vec::new(),
+                imported_names: Vec::new(),
+                scanned_at: now,
+            });
+        }
+
+        let folder_str = match cfg
+            .watch_folder_path
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => s,
+            None => {
+                if force_immediate {
+                    return Err("尚未配置安全投递箱监控文件夹".into());
+                }
+                return Ok(WatchFolderScanResult {
+                    scanned_files: 0,
+                    imported_count: 0,
+                    skipped_unstable: 0,
+                    skipped_ignored: 0,
+                    errors: Vec::new(),
+                    imported_names: Vec::new(),
+                    scanned_at: now,
+                });
+            }
+        };
+
+        let watch_dir = PathBuf::from(&folder_str);
+        if !watch_dir.is_dir() {
+            if force_immediate {
+                return Err("所配置的安全投递箱文件夹已不存在或无法访问".into());
+            }
+            return Ok(WatchFolderScanResult {
+                scanned_files: 0,
+                imported_count: 0,
+                skipped_unstable: 0,
+                skipped_ignored: 0,
+                errors: Vec::new(),
+                imported_names: Vec::new(),
+                scanned_at: now,
+            });
+        }
+
+        if paths_overlap(&watch_dir, &self.data_base) || paths_overlap(&watch_dir, &self.vault_dir) {
+            return Err("安全投递箱路径与保险箱核心目录存在安全冲突".into());
+        }
+
+        let target_folder_id = cfg.watch_folder_target_folder_id.clone().filter(|tid| {
+            self.entries
+                .iter()
+                .any(|e| e.id == *tid && e.kind == "vdir" && !e.is_deleted)
+        });
+
+        let rd = fs::read_dir(&watch_dir).map_err(|e| format!("读取安全投递箱失败: {e}"))?;
+        let mut scanned_files = 0usize;
+        let mut skipped_unstable = 0usize;
+        let mut skipped_ignored = 0usize;
+        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut ready_paths: Vec<PathBuf> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for ent in rd.flatten() {
+            let ft = match ent.file_type() {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            // 安全防护：忽略符号链接，避免跟随外部或系统敏感目录
+            if ft.is_symlink() {
+                skipped_ignored += 1;
+                continue;
+            }
+            let p = ent.path();
+            let fname = ent.file_name().to_string_lossy().to_string();
+            if is_ignored_watch_entry_name(&fname) {
+                skipped_ignored += 1;
+                continue;
+            }
+
+            scanned_files += 1;
+            seen_paths.insert(p.clone());
+
+            match measure_watch_item(&p) {
+                Ok((sig_size, sig_mtime, has_temp_child)) => {
+                    if has_temp_child {
+                        self.watch_pending_sizes
+                            .insert(p, (sig_size, sig_mtime));
+                        skipped_unstable += 1;
+                        continue;
+                    }
+                    if force_immediate {
+                        ready_paths.push(p);
+                    } else {
+                        let is_stable = self
+                            .watch_pending_sizes
+                            .get(&p)
+                            .map(|&(prev_sz, prev_mt)| prev_sz == sig_size && prev_mt == sig_mtime)
+                            .unwrap_or(false);
+                        if is_stable {
+                            ready_paths.push(p);
+                        } else {
+                            self.watch_pending_sizes.insert(p, (sig_size, sig_mtime));
+                            skipped_unstable += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    skipped_unstable += 1;
+                    errors.push(format!("读取「{fname}」属性失败: {e}"));
+                }
+            }
+        }
+
+        self.watch_pending_sizes
+            .retain(|k, _| seen_paths.contains(k));
+
+        let mut imported_names: Vec<String> = Vec::new();
+        if !ready_paths.is_empty() {
+            for p in &ready_paths {
+                self.watch_pending_sizes.remove(p);
+            }
+            let str_paths: Vec<String> = ready_paths
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let added = self.add_files_in_folder_with_progress(
+                str_paths,
+                target_folder_id,
+                true,
+                |_| {},
+            )?;
+            for e in added {
+                if e.kind != "vdir" {
+                    imported_names.push(e.name);
+                }
+            }
+            cfg.watch_folder_last_scan_at = Some(now);
+            let _ = save_meta_json(&self.config_path, &cfg);
+            if !imported_names.is_empty() {
+                self.append_audit_log(
+                    "watch_import",
+                    "info",
+                    format!(
+                        "安全投递箱自动加密导入 {} 项文件（{}）",
+                        imported_names.len(),
+                        imported_names.join("、")
+                    ),
+                );
+            }
+        }
+
+        Ok(WatchFolderScanResult {
+            scanned_files,
+            imported_count: imported_names.len(),
+            skipped_unstable,
+            skipped_ignored,
+            errors,
+            imported_names,
+            scanned_at: now,
         })
     }
 
@@ -5407,6 +5970,112 @@ fn zip_directory_to_file(dir: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+    let cb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
+}
+
+fn is_ignored_watch_entry_name(name: &str) -> bool {
+    if name.starts_with('.')
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case("thumbs.db")
+        || name.eq_ignore_ascii_case("icon\r")
+    {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    [
+        ".crdownload",
+        ".part",
+        ".download",
+        ".tmp",
+        ".opdownload",
+        ".filepart",
+        ".!qb",
+        ".partial",
+        ".swp",
+        ".flock",
+        ".flockvault",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn is_temp_download_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".crdownload",
+        ".part",
+        ".download",
+        ".tmp",
+        ".opdownload",
+        ".filepart",
+        ".!qb",
+        ".partial",
+        ".swp",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn measure_watch_item(path: &Path) -> Result<(u64, u128, bool), String> {
+    fn walk(
+        cur: &Path,
+        visited: &mut HashSet<PathBuf>,
+        total_bytes: &mut u64,
+        max_mtime: &mut u128,
+        has_temp: &mut bool,
+    ) -> Result<(), String> {
+        let meta = fs::symlink_metadata(cur).map_err(|e| format!("读取元数据失败: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if mtime > *max_mtime {
+            *max_mtime = mtime;
+        }
+        if meta.is_file() {
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            if let Some(fname) = cur.file_name().and_then(|n| n.to_str()) {
+                if is_temp_download_name(fname) {
+                    *has_temp = true;
+                }
+            }
+            return Ok(());
+        }
+        if meta.is_dir() {
+            let canon = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+            if !visited.insert(canon) {
+                return Ok(());
+            }
+            let rd = fs::read_dir(cur).map_err(|e| format!("遍历目录失败: {e}"))?;
+            for ent in rd.flatten() {
+                walk(&ent.path(), visited, total_bytes, max_mtime, has_temp)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut visited = HashSet::new();
+    let mut total_bytes = 0u64;
+    let mut max_mtime = 0u128;
+    let mut has_temp = false;
+    walk(
+        path,
+        &mut visited,
+        &mut total_bytes,
+        &mut max_mtime,
+        &mut has_temp,
+    )?;
+    Ok((total_bytes, max_mtime, has_temp))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5442,6 +6111,7 @@ mod tests {
             is_duress_mode: false,
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
+            watch_pending_sizes: std::collections::HashMap::new(),
         }
     }
 
@@ -5527,6 +6197,7 @@ mod tests {
             is_duress_mode: false,
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
+            watch_pending_sizes: std::collections::HashMap::new(),
         };
 
         vm.entries.push(VaultEntry {
@@ -5593,6 +6264,7 @@ mod tests {
             is_duress_mode: false,
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
+            watch_pending_sizes: std::collections::HashMap::new(),
         };
 
         vm.entries.push(VaultEntry {
@@ -5690,6 +6362,7 @@ mod tests {
             is_duress_mode: false,
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
+            watch_pending_sizes: std::collections::HashMap::new(),
         };
 
         // 默认保险箱先初始化密码（后续删除保护需在解锁态验证）
@@ -5792,6 +6465,7 @@ mod tests {
             is_duress_mode: false,
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
+            watch_pending_sizes: std::collections::HashMap::new(),
         };
 
         vm.set_password("CorrectPassword123!", false).unwrap();
@@ -5847,6 +6521,7 @@ mod tests {
             is_duress_mode: false,
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
+            watch_pending_sizes: std::collections::HashMap::new(),
         };
 
         let recovery_code = vm.set_password("OldPassword123!", false).unwrap();
@@ -7126,6 +7801,225 @@ mod tests {
             .expect("恢复的镜像中应包含原有便签");
         assert_eq!(vm.read_note(&restored_note.id).unwrap(), "ZK_RESTORE_OK");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_v3_smart_compression_and_storage_disk_bytes() {
+        let base = std::env::temp_dir().join(format!("fl_v3_comp_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+        vm.set_shred_source(true).unwrap();
+
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let log_path = src_dir.join("server_audit.log");
+        let big_text = "2026-12-31 INFO Request completed in 12ms with status=200 ok.\n".repeat(2500);
+        fs::write(&log_path, big_text.as_bytes()).unwrap();
+
+        let jpg_path = src_dir.join("random.jpg");
+        let random_bytes = crypto::random_bytes(32 * 1024);
+        fs::write(&jpg_path, &random_bytes).unwrap();
+
+        let added = vm
+            .add_files(vec![
+                log_path.to_string_lossy().to_string(),
+                jpg_path.to_string_lossy().to_string(),
+            ])
+            .unwrap();
+        assert_eq!(added.len(), 2);
+
+        let log_entry = added.iter().find(|e| e.name == "server_audit.log").unwrap();
+        let jpg_entry = added.iter().find(|e| e.name == "random.jpg").unwrap();
+
+        let log_disk_len = fs::metadata(vm.data_dir.join(&log_entry.cipher_path))
+            .unwrap()
+            .len();
+        assert!(
+            log_disk_len < log_entry.size / 4,
+            "可压缩日志应触发 v3 压缩：明文 {} 字节 vs 密文 {} 字节",
+            log_entry.size,
+            log_disk_len
+        );
+
+        let mk = **vm.master_key.as_ref().unwrap();
+        let decoded_log =
+            crypto::decrypt_file_to_bytes(&vm.data_dir.join(&log_entry.cipher_path), &mk).unwrap();
+        assert_eq!(decoded_log, big_text.as_bytes());
+        let decoded_jpg =
+            crypto::decrypt_file_to_bytes(&vm.data_dir.join(&jpg_entry.cipher_path), &mk).unwrap();
+        assert_eq!(decoded_jpg, random_bytes);
+
+        let analysis = vm.analyze_vault_storage().unwrap();
+        assert_eq!(analysis.total_entries, 2);
+        assert!(analysis.total_disk_bytes > 0);
+        assert!(analysis.total_disk_bytes < analysis.total_bytes);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_bulk_tags_and_bulk_expiration() {
+        let base = std::env::temp_dir().join(format!("fl_bulk_ops_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+
+        let n1 = vm.save_note(None, "证件A", "content1").unwrap();
+        let n2 = vm.save_note(None, "证件B", "content2").unwrap();
+        let n3 = vm.save_note(None, "合同C", "content3").unwrap();
+
+        let updated1 = vm
+            .set_entries_tags(
+                &[n1.id.clone(), n2.id.clone()],
+                vec!["重要".into(), "报销".into(), "重要".into()],
+                false,
+            )
+            .unwrap();
+        assert_eq!(updated1.len(), 2);
+        assert_eq!(updated1[0].tags, vec!["重要", "报销"]);
+
+        let updated2 = vm
+            .set_entries_tags(
+                &[n1.id.clone(), n3.id.clone()],
+                vec!["归档".into(), "重要".into()],
+                true,
+            )
+            .unwrap();
+        assert_eq!(updated2.len(), 2);
+        let n1_now = vm.entries.iter().find(|e| e.id == n1.id).unwrap();
+        let n3_now = vm.entries.iter().find(|e| e.id == n3.id).unwrap();
+        assert_eq!(n1_now.tags, vec!["重要", "报销", "归档"]);
+        assert_eq!(n3_now.tags, vec!["归档", "重要"]);
+
+        let now = Utc::now().timestamp_millis();
+        vm.set_entries_expiration(&[n1.id.clone(), n2.id.clone()], Some(now - 5_000))
+            .unwrap();
+        vm.set_entries_expiration(&[n3.id.clone()], Some(now + 300_000))
+            .unwrap();
+
+        let purged = vm.purge_expired_entries().unwrap();
+        assert_eq!(purged.len(), 2);
+        assert_eq!(vm.entries.len(), 1);
+        assert_eq!(vm.entries[0].id, n3.id);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_verify_zero_knowledge_backup_integrity() {
+        let base = std::env::temp_dir().join(format!("fl_bk_verify_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+
+        let note = vm.save_note(None, "备份校验测试", "VERIFY_BODY_123").unwrap();
+        let backup_root = base.join("external_drive");
+        vm.set_backup_config(Some(backup_root.to_string_lossy().to_string()), false)
+            .unwrap();
+        vm.sync_zero_knowledge_backup(None).unwrap();
+
+        let ok_rep = vm.verify_zero_knowledge_backup(None).unwrap();
+        assert!(ok_rep.valid, "刚同步的备份应完全通过校验: {:?}", ok_rep.errors);
+        assert_eq!(ok_rep.checked_blobs, 1);
+        assert_eq!(ok_rep.ok_blobs, 1);
+        assert_eq!(ok_rep.corrupted_blobs, 0);
+        assert_eq!(ok_rep.missing_blobs, 0);
+        assert_eq!(ok_rep.pending_sync_count, 0);
+
+        // 本地新增文件但尚未重新同步 -> pending_sync_count 应反映未同步变动
+        let _note2 = vm.save_note(None, "增量新便签", "NEW_UNSYNCED").unwrap();
+        let stale_rep = vm.verify_zero_knowledge_backup(None).unwrap();
+        assert!(stale_rep.valid);
+        assert!(stale_rep.pending_sync_count >= 1);
+
+        // 篡改备份数据块最后一个字节 -> 认证校验应捕获损坏
+        let backed_blob = backup_root
+            .join("FileLocker_Backup_default")
+            .join("data")
+            .join(&note.cipher_path);
+        let mut tampered = fs::read(&backed_blob).unwrap();
+        let last_idx = tampered.len() - 1;
+        tampered[last_idx] ^= 0xFF;
+        fs::write(&backed_blob, tampered).unwrap();
+
+        let bad_rep = vm.verify_zero_knowledge_backup(None).unwrap();
+        assert!(!bad_rep.valid);
+        assert_eq!(bad_rep.corrupted_blobs, 1);
+
+        // 删除备份数据块 -> missing_blobs 应捕获缺失
+        fs::remove_file(&backed_blob).unwrap();
+        let missing_rep = vm.verify_zero_knowledge_backup(None).unwrap();
+        assert!(!missing_rep.valid);
+        assert_eq!(missing_rep.missing_blobs, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_watch_folder_stability_and_ingestion() {
+        let base = std::env::temp_dir().join(format!("fl_watch_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+        vm.set_shred_source(true).unwrap();
+
+        let target_vdir = vm.create_virtual_folder("自动归档", None).unwrap();
+        let watch_dir = std::env::temp_dir().join(format!("fl_watch_inbox_{}", Uuid::new_v4()));
+        fs::create_dir_all(&watch_dir).unwrap();
+
+        // 防循环安全护栏：禁止设为保险箱内部目录
+        assert!(vm
+            .set_watch_folder_config(true, Some(vm.vault_dir.to_string_lossy().to_string()), None)
+            .is_err());
+
+        let cfg = vm
+            .set_watch_folder_config(
+                true,
+                Some(watch_dir.to_string_lossy().to_string()),
+                Some(target_vdir.id.clone()),
+            )
+            .unwrap();
+        assert!(cfg.enabled);
+        assert!(cfg.folder_exists);
+
+        fs::write(watch_dir.join(".DS_Store"), b"junk").unwrap();
+        fs::write(watch_dir.join("downloading.crdownload"), b"partial").unwrap();
+        let report_file = watch_dir.join("confidential_report.txt");
+        fs::write(&report_file, b"WATCH_FOLDER_SECRET_TEXT").unwrap();
+
+        // 第一次后台扫描：暂缓（等待稳定确认），并跳过临时下载后缀与隐藏文件
+        let s1 = vm.scan_watch_folder(false).unwrap();
+        assert_eq!(s1.imported_count, 0);
+        assert_eq!(s1.skipped_unstable, 1);
+        assert_eq!(s1.skipped_ignored, 2);
+        assert!(report_file.exists());
+
+        // 若文件在两次扫描之间仍在持续写入（大小改变），继续延后
+        fs::write(&report_file, b"WATCH_FOLDER_SECRET_TEXT_GROWN").unwrap();
+        let s2 = vm.scan_watch_folder(false).unwrap();
+        assert_eq!(s2.imported_count, 0);
+        assert_eq!(s2.skipped_unstable, 1);
+
+        // 下一次扫描（大小与 mtime 未变化）：正式加密导入目标文件夹并清理投递箱原文件
+        let s3 = vm.scan_watch_folder(false).unwrap();
+        assert_eq!(s3.imported_count, 1);
+        assert_eq!(s3.imported_names, vec!["confidential_report.txt"]);
+        assert!(!report_file.exists());
+        assert!(watch_dir.join("downloading.crdownload").exists());
+
+        let imported = vm
+            .entries
+            .iter()
+            .find(|e| e.name == "confidential_report.txt")
+            .unwrap();
+        assert_eq!(
+            imported.parent_id.as_deref(),
+            Some(target_vdir.id.as_str())
+        );
+        let mk = **vm.master_key.as_ref().unwrap();
+        let plain =
+            crypto::decrypt_file_to_bytes(&vm.data_dir.join(&imported.cipher_path), &mk).unwrap();
+        assert_eq!(plain, b"WATCH_FOLDER_SECRET_TEXT_GROWN");
+
+        let _ = fs::remove_dir_all(&watch_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }

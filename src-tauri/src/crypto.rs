@@ -2,6 +2,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
+use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
@@ -283,11 +284,70 @@ pub fn zeroize_slice(buf: &mut [u8]) {
 
 /// 历史 v1 分块格式魔数：`is_last` 为明文且未参与认证，仅用于兼容读取旧文件。
 pub const CHUNK_MAGIC_V1: &[u8; 12] = b"FLCK_CHUNK\x01\x00";
-/// 当前 v2 分块格式魔数：每块通过 AAD 绑定块大小、分块序号与结束标记，防止重排与截断。
+/// 当前 v2 分块格式魔数：每块通过 AAD 绑定块大小、分块序号与结束标记，防止重排与截断，支持 O(1) Range Seek。
 pub const CHUNK_MAGIC: &[u8; 12] = b"FLCK_CHUNK\x02\x00";
+/// v3 智能压缩分块格式魔数：按块尝试 Deflate 压缩后再加密，并通过 17 字节 AAD 绑定压缩标记与原始长度防篡改/防炸弹。
+pub const CHUNK_MAGIC_V3: &[u8; 12] = b"FLCK_CHUNK\x03\x00";
+const CHUNK_V3_FLAG_LAST: u8 = 0x01;
+const CHUNK_V3_FLAG_COMPRESSED: u8 = 0x02;
+const CHUNK_V3_FLAGS_ALLOWED: u8 = CHUNK_V3_FLAG_LAST | CHUNK_V3_FLAG_COMPRESSED;
 pub const DEFAULT_CHUNK_SIZE: usize = 2 * 1024 * 1024; // 2MB chunk
 /// 允许的最大分块明文长度，用于拒绝恶意头部诱导的超大内存分配。
 pub const MAX_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkFormat {
+    V1,
+    V2,
+    V3,
+}
+
+/// 根据扩展名判断文件是否适合压缩（跳过图片、音视频与已压缩归档，保证视频 O(1) Range 定位与最高导入性能）。
+pub fn should_compress_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !matches!(
+        ext.as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "avi"
+            | "webm"
+            | "m4v"
+            | "mp3"
+            | "aac"
+            | "m4a"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "zip"
+            | "rar"
+            | "7z"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "br"
+            | "dmg"
+            | "pkg"
+            | "apk"
+            | "ipa"
+            | "woff2"
+            | "crx"
+            | "vsix"
+    )
+}
 
 /// 构造 v2 分块 AAD：块大小(4) || 分块序号(8) || 结束标记(1)。
 /// 任一字段被篡改（包括重排分块、改写 is_last）都会导致 GCM 认证失败。
@@ -299,7 +359,17 @@ fn chunk_aad(chunk_size: u32, chunk_index: u64, is_last: bool) -> [u8; 13] {
     aad
 }
 
-/// 从 16 字节头部解析并校验 v2 分块明文大小。
+/// 构造 v3 压缩分块 AAD：块大小(4) || 分块序号(8) || flags(1) || 原始明文长度(4)。
+fn chunk_aad_v3(chunk_size: u32, chunk_index: u64, flags: u8, raw_plain_len: u32) -> [u8; 17] {
+    let mut aad = [0u8; 17];
+    aad[..4].copy_from_slice(&chunk_size.to_be_bytes());
+    aad[4..12].copy_from_slice(&chunk_index.to_be_bytes());
+    aad[12] = flags;
+    aad[13..17].copy_from_slice(&raw_plain_len.to_be_bytes());
+    aad
+}
+
+/// 从 16 字节头部解析并校验 v2/v3 分块明文大小。
 fn parse_v2_chunk_size(header: &[u8; 16]) -> Result<u32, String> {
     let chunk_size = u32::from_be_bytes(header[12..16].try_into().expect("头部长度固定为 16"));
     if chunk_size == 0 || chunk_size as usize > MAX_CHUNK_SIZE {
@@ -313,12 +383,17 @@ struct RawChunk {
     nonce_bytes: [u8; NONCE_LEN],
     cipher_buf: Vec<u8>,
     is_last: bool,
+    flags: u8,
+    raw_plain_len: u32,
 }
 
-/// 读取一个分块的原始字段（不解密，因为 AAD 需要用到 `is_last`）。
-/// `max_chunk_len` 限制单块密文长度，防止恶意头部诱导的超大内存分配。
-/// 流在没有读到结束标记前提前结束会被判定为截断，而不是静默接受。
-fn read_chunk<R: Read>(reader: &mut R, max_chunk_len: usize) -> Result<RawChunk, String> {
+/// 读取一个分块的原始字段（不解密，因为 AAD 需要用到元信息）。
+fn read_chunk_frame<R: Read>(
+    reader: &mut R,
+    max_chunk_len: usize,
+    format: ChunkFormat,
+    max_plain_size: u32,
+) -> Result<RawChunk, String> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).map_err(|e| {
         if e.kind() == std::io::ErrorKind::UnexpectedEof {
@@ -346,6 +421,28 @@ fn read_chunk<R: Read>(reader: &mut R, max_chunk_len: usize) -> Result<RawChunk,
         .read_exact(&mut cipher_buf)
         .map_err(|e| format!("读取分块密文失败: {e}"))?;
 
+    if format == ChunkFormat::V3 {
+        let mut meta = [0u8; 5];
+        reader
+            .read_exact(&mut meta)
+            .map_err(|e| format!("读取 v3 分块标记失败: {e}"))?;
+        let flags = meta[0];
+        if (flags & !CHUNK_V3_FLAGS_ALLOWED) != 0 {
+            return Err("v3 分块标记包含未知位".into());
+        }
+        let raw_plain_len = u32::from_be_bytes(meta[1..5].try_into().unwrap());
+        if raw_plain_len > max_plain_size {
+            return Err("v3 分块明文长度超出头部限制".into());
+        }
+        return Ok(RawChunk {
+            nonce_bytes,
+            cipher_buf,
+            is_last: (flags & CHUNK_V3_FLAG_LAST) != 0,
+            flags,
+            raw_plain_len,
+        });
+    }
+
     let mut is_last_buf = [0u8; 1];
     reader
         .read_exact(&mut is_last_buf)
@@ -360,26 +457,75 @@ fn read_chunk<R: Read>(reader: &mut R, max_chunk_len: usize) -> Result<RawChunk,
         nonce_bytes,
         cipher_buf,
         is_last,
+        flags: u8::from(is_last),
+        raw_plain_len: 0,
     })
 }
 
-/// 认证并解密一个分块；`aad` 为空表示兼容 v1 未认证格式。
-fn decrypt_chunk(
+/// 认证并解密（必要时再安全解压）一个分块。
+fn decrypt_chunk_payload(
     cipher: &Aes256Gcm,
-    nonce_bytes: &[u8; NONCE_LEN],
-    cipher_buf: &[u8],
-    aad: &[u8],
+    format: ChunkFormat,
+    chunk_size: u32,
+    chunk_index: u64,
+    chunk: &RawChunk,
 ) -> Result<Vec<u8>, String> {
-    let nonce = Nonce::from_slice(nonce_bytes);
-    cipher
+    let v2_aad = if format == ChunkFormat::V2 {
+        Some(chunk_aad(chunk_size, chunk_index, chunk.is_last))
+    } else {
+        None
+    };
+    let v3_aad = if format == ChunkFormat::V3 {
+        Some(chunk_aad_v3(
+            chunk_size,
+            chunk_index,
+            chunk.flags,
+            chunk.raw_plain_len,
+        ))
+    } else {
+        None
+    };
+    let aad: &[u8] = if let Some(ref a) = v3_aad {
+        a
+    } else if let Some(ref a) = v2_aad {
+        a
+    } else {
+        &[]
+    };
+
+    let nonce = Nonce::from_slice(&chunk.nonce_bytes);
+    let decrypted = cipher
         .decrypt(
             nonce,
             Payload {
-                msg: cipher_buf,
+                msg: &chunk.cipher_buf,
                 aad,
             },
         )
-        .map_err(|_| "分块解密失败，密钥错误或数据损坏".to_string())
+        .map_err(|_| "分块解密失败，密钥错误或数据损坏".to_string())?;
+
+    if format != ChunkFormat::V3 {
+        return Ok(decrypted);
+    }
+
+    let expected_len = chunk.raw_plain_len as usize;
+    if (chunk.flags & CHUNK_V3_FLAG_COMPRESSED) != 0 {
+        // 先完成 GCM 认证再执行有界解压，彻底免疫解压炸弹
+        let mut out = Vec::with_capacity(expected_len);
+        let mut decoder = DeflateDecoder::new(&decrypted[..]).take(expected_len as u64 + 1);
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| format!("分块解压失败: {e}"))?;
+        if out.len() != expected_len {
+            return Err("分块解压后长度与已认证头部不一致".into());
+        }
+        Ok(out)
+    } else {
+        if decrypted.len() != expected_len {
+            return Err("分块明文长度与已认证头部不一致".into());
+        }
+        Ok(decrypted)
+    }
 }
 
 /// 读取结束后确认没有多余尾部数据（防止在合法结束块后追加内容）。
@@ -389,6 +535,58 @@ fn ensure_stream_end<R: Read>(reader: &mut R) -> Result<(), String> {
         Ok(0) => Ok(()),
         Ok(_) => Err("密文尾部存在多余数据".into()),
         Err(e) => Err(format!("读取密文尾部失败: {e}")),
+    }
+}
+
+/// 根据条件自动选择 v2 或 v3（智能 Deflate 压缩）流式加密写入目标文件。
+pub fn encrypt_file_stream_smart_with_progress<F>(
+    src: &Path,
+    dst: &Path,
+    key: &[u8; KEY_LEN],
+    compress: bool,
+    on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64),
+{
+    if !compress {
+        return encrypt_file_stream_with_progress(src, dst, key, on_progress);
+    }
+    let res = (|| {
+        let reader = File::open(src).map_err(|e| format!("打开源文件失败: {e}"))?;
+        let total_src_len = reader.metadata().map(|m| m.len()).unwrap_or(0);
+        let writer = File::create(dst).map_err(|e| format!("创建目标密文文件失败: {e}"))?;
+        encrypt_reader_to_writer_v3(reader, total_src_len, writer, key, on_progress)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(dst);
+    }
+    res
+}
+
+/// 内存字节智能加密落盘（可指定是否启用 v3 压缩）。
+pub fn encrypt_bytes_to_file_smart(
+    data: &[u8],
+    dst: &Path,
+    key: &[u8; KEY_LEN],
+    compress: bool,
+) -> Result<u64, String> {
+    if !compress {
+        return encrypt_bytes_to_file(data, dst, key);
+    }
+    let writer = File::create(dst).map_err(|e| format!("创建目标密文文件失败: {e}"))?;
+    match encrypt_reader_to_writer_v3(
+        std::io::Cursor::new(data),
+        data.len() as u64,
+        writer,
+        key,
+        |_, _| {},
+    ) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            let _ = std::fs::remove_file(dst);
+            Err(e)
+        }
     }
 }
 
@@ -452,10 +650,42 @@ where
 }
 
 pub fn encrypt_reader_to_writer<R, W, F>(
+    reader: R,
+    total_src_len: u64,
+    writer: W,
+    key: &[u8; KEY_LEN],
+    on_progress: F,
+) -> Result<u64, String>
+where
+    R: Read,
+    W: Write,
+    F: FnMut(u64, u64),
+{
+    encrypt_reader_to_writer_impl(reader, total_src_len, writer, key, false, on_progress)
+}
+
+/// 写出 v3 压缩加密流（每块尝试 Deflate 压缩，仅当压缩确有收益时才存放压缩荷载）。
+pub fn encrypt_reader_to_writer_v3<R, W, F>(
+    reader: R,
+    total_src_len: u64,
+    writer: W,
+    key: &[u8; KEY_LEN],
+    on_progress: F,
+) -> Result<u64, String>
+where
+    R: Read,
+    W: Write,
+    F: FnMut(u64, u64),
+{
+    encrypt_reader_to_writer_impl(reader, total_src_len, writer, key, true, on_progress)
+}
+
+fn encrypt_reader_to_writer_impl<R, W, F>(
     mut reader: R,
     total_src_len: u64,
     mut writer: W,
     key: &[u8; KEY_LEN],
+    use_v3_compression: bool,
     mut on_progress: F,
 ) -> Result<u64, String>
 where
@@ -464,18 +694,21 @@ where
     F: FnMut(u64, u64),
 {
     let chunk_size = DEFAULT_CHUNK_SIZE;
+    let magic = if use_v3_compression {
+        CHUNK_MAGIC_V3
+    } else {
+        CHUNK_MAGIC
+    };
     writer
-        .write_all(CHUNK_MAGIC)
+        .write_all(magic)
         .map_err(|e| format!("写入头部失败: {e}"))?;
     writer
         .write_all(&(chunk_size as u32).to_be_bytes())
         .map_err(|e| format!("写入分块大小失败: {e}"))?;
 
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
-    // 多读 1 字节用于判断当前块之后是否还有数据，从而在不依赖文件元数据的前提下判定 is_last。
     let mut buffer = vec![0u8; chunk_size + 1];
     let mut carry: Option<u8> = None;
-    // 为当前文件流生成 4 字节（32-bit）高熵随机前缀，结合递增序号杜绝分块间 Nonce 碰撞
     let mut file_nonce_salt = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut file_nonce_salt);
 
@@ -504,36 +737,80 @@ where
             carry = Some(buffer[chunk_size]);
         }
 
-        let aad = chunk_aad(chunk_size as u32, chunk_index, is_last);
-        // 96-bit Nonce：4 字节随机盐 + 8 字节大端分块序号。
-        // 依据 NIST SP 800-38D 标准，递增序号杜绝了同文件内的随机数生日碰撞（Birthday Collision）隐患。
+        let plain_slice = &buffer[..plain_len];
         let mut nonce_bytes = [0u8; NONCE_LEN];
         nonce_bytes[..4].copy_from_slice(&file_nonce_salt);
         nonce_bytes[4..].copy_from_slice(&chunk_index.to_be_bytes());
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: &buffer[..plain_len],
-                    aad: &aad,
-                },
-            )
-            .map_err(|e| format!("分块加密失败: {e}"))?;
 
-        let chunk_len = (NONCE_LEN + ciphertext.len()) as u32;
-        writer
-            .write_all(&chunk_len.to_be_bytes())
-            .map_err(|e| format!("写入块长度失败: {e}"))?;
-        writer
-            .write_all(&nonce_bytes)
-            .map_err(|e| format!("写入 nonce 失败: {e}"))?;
-        writer
-            .write_all(&ciphertext)
-            .map_err(|e| format!("写入密文块失败: {e}"))?;
-        writer
-            .write_all(&[u8::from(is_last)])
-            .map_err(|e| format!("写入结束标记失败: {e}"))?;
+        if use_v3_compression {
+            let mut flags: u8 = if is_last { CHUNK_V3_FLAG_LAST } else { 0 };
+            let mut compressed_buf: Option<Vec<u8>> = None;
+            if plain_len >= 64 {
+                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
+                if encoder.write_all(plain_slice).is_ok() {
+                    if let Ok(comp) = encoder.finish() {
+                        if comp.len() < plain_len {
+                            flags |= CHUNK_V3_FLAG_COMPRESSED;
+                            compressed_buf = Some(comp);
+                        }
+                    }
+                }
+            }
+            let payload_msg = compressed_buf.as_deref().unwrap_or(plain_slice);
+            let raw_plain_len = plain_len as u32;
+            let aad = chunk_aad_v3(chunk_size as u32, chunk_index, flags, raw_plain_len);
+            let ciphertext = cipher
+                .encrypt(
+                    nonce,
+                    Payload {
+                        msg: payload_msg,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|e| format!("分块加密失败: {e}"))?;
+            let chunk_len = (NONCE_LEN + ciphertext.len()) as u32;
+            writer
+                .write_all(&chunk_len.to_be_bytes())
+                .map_err(|e| format!("写入块长度失败: {e}"))?;
+            writer
+                .write_all(&nonce_bytes)
+                .map_err(|e| format!("写入 nonce 失败: {e}"))?;
+            writer
+                .write_all(&ciphertext)
+                .map_err(|e| format!("写入密文块失败: {e}"))?;
+            let mut meta = [0u8; 5];
+            meta[0] = flags;
+            meta[1..5].copy_from_slice(&raw_plain_len.to_be_bytes());
+            writer
+                .write_all(&meta)
+                .map_err(|e| format!("写入 v3 分块标记失败: {e}"))?;
+        } else {
+            let aad = chunk_aad(chunk_size as u32, chunk_index, is_last);
+            let ciphertext = cipher
+                .encrypt(
+                    nonce,
+                    Payload {
+                        msg: plain_slice,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|e| format!("分块加密失败: {e}"))?;
+
+            let chunk_len = (NONCE_LEN + ciphertext.len()) as u32;
+            writer
+                .write_all(&chunk_len.to_be_bytes())
+                .map_err(|e| format!("写入块长度失败: {e}"))?;
+            writer
+                .write_all(&nonce_bytes)
+                .map_err(|e| format!("写入 nonce 失败: {e}"))?;
+            writer
+                .write_all(&ciphertext)
+                .map_err(|e| format!("写入密文块失败: {e}"))?;
+            writer
+                .write_all(&[u8::from(is_last)])
+                .map_err(|e| format!("写入结束标记失败: {e}"))?;
+        }
 
         total_plain_bytes += plain_len as u64;
         chunk_index += 1;
@@ -550,23 +827,74 @@ where
     Ok(total_plain_bytes)
 }
 
-/// 解析分块流头部，返回 (是否 v2 格式, 块大小上限)。
-fn parse_chunk_header(header: &[u8; 16], file_len: u64) -> Result<(bool, usize), String> {
-    let is_v2 = &header[..12] == CHUNK_MAGIC;
-    if is_v2 {
-        let chunk_size = parse_v2_chunk_size(header)?;
-        // 剩余字节至少要能容纳一个分块（长度4 + nonce12 + tag16 + 标记1）。
-        if file_len < 16 + 4 + NONCE_LEN as u64 + 16 + 1 {
-            return Err("密文流被截断：缺少结束分块".into());
-        }
-        Ok((true, NONCE_LEN + chunk_size as usize + 16))
+/// 解析 16 字节分块流头部，返回 (格式版本, 块大小, 单块密文长度上限)。
+fn parse_chunk_header(header: &[u8; 16], file_len: u64) -> Result<(ChunkFormat, u32, usize), String> {
+    let format = if &header[..12] == CHUNK_MAGIC_V3 {
+        ChunkFormat::V3
+    } else if &header[..12] == CHUNK_MAGIC {
+        ChunkFormat::V2
+    } else if &header[..12] == CHUNK_MAGIC_V1 {
+        ChunkFormat::V1
     } else {
-        // v1 头部未参与认证，块大小不可信，只能按全局上限约束。
-        Ok((false, NONCE_LEN + MAX_CHUNK_SIZE + 16))
+        return Err("无效的分块流魔数".into());
+    };
+
+    match format {
+        ChunkFormat::V3 => {
+            let chunk_size = parse_v2_chunk_size(header)?;
+            if file_len < 16 + 4 + NONCE_LEN as u64 + 16 + 5 {
+                return Err("密文流被截断：缺少结束分块".into());
+            }
+            Ok((ChunkFormat::V3, chunk_size, NONCE_LEN + chunk_size as usize + 16))
+        }
+        ChunkFormat::V2 => {
+            let chunk_size = parse_v2_chunk_size(header)?;
+            if file_len < 16 + 4 + NONCE_LEN as u64 + 16 + 1 {
+                return Err("密文流被截断：缺少结束分块".into());
+            }
+            Ok((ChunkFormat::V2, chunk_size, NONCE_LEN + chunk_size as usize + 16))
+        }
+        ChunkFormat::V1 => {
+            // v1 头部未参与认证，块大小不可信，只能按全局上限约束。
+            Ok((ChunkFormat::V1, MAX_CHUNK_SIZE as u32, NONCE_LEN + MAX_CHUNK_SIZE + 16))
+        }
     }
 }
 
-/// 超大文件流式解密：将 cipher_path 解密流式写入 dst。自动兼容 v2/v1 分块流与历史老版单 blob 格式。
+fn is_chunk_magic_prefix(header: &[u8; 16]) -> bool {
+    let prefix = &header[..12];
+    prefix == CHUNK_MAGIC_V3 || prefix == CHUNK_MAGIC || prefix == CHUNK_MAGIC_V1
+}
+
+/// 公共流式解码器：统一处理 v1 / v2 / v3 头部识别、逐块解密与校验。
+fn decode_chunk_stream_with_header<R: Read, F: FnMut(&[u8]) -> Result<(), String>>(
+    reader: &mut R,
+    header: &[u8; 16],
+    stream_len: u64,
+    key: &[u8; KEY_LEN],
+    mut on_plain_chunk: F,
+) -> Result<(ChunkFormat, u64), String> {
+    let (format, chunk_size, max_chunk_len) = parse_chunk_header(header, stream_len)?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
+    let mut total_plain: u64 = 0;
+    let mut chunk_index: u64 = 0;
+
+    loop {
+        let chunk = read_chunk_frame(reader, max_chunk_len, format, chunk_size)?;
+        let plain = decrypt_chunk_payload(&cipher, format, chunk_size, chunk_index, &chunk)?;
+        total_plain += plain.len() as u64;
+        on_plain_chunk(&plain)?;
+        chunk_index += 1;
+        if chunk.is_last {
+            break;
+        }
+    }
+
+    ensure_stream_end(reader)?;
+    Ok((format, total_plain))
+}
+
+/// 超大文件流式解密：将 cipher_path 解密流式写入 dst。自动兼容 v3/v2/v1 分块流与历史老版单 blob 格式。
 /// 失败时删除已写出的半成品文件，避免残留不完整明文。
 pub fn decrypt_file_stream(
     cipher_path: &Path,
@@ -613,50 +941,21 @@ where
         reader
             .read_exact(&mut header)
             .map_err(|e| format!("读取头部失败: {e}"))?;
-        if &header[..12] == CHUNK_MAGIC || &header[..12] == CHUNK_MAGIC_V1 {
-            let (is_v2, max_chunk_len) = parse_chunk_header(&header, file_len)?;
-            let chunk_size = if is_v2 {
-                parse_v2_chunk_size(&header)?
-            } else {
-                0
-            };
-            let cipher =
-                Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
-            let mut total_plain_bytes: u64 = 0;
-            let mut chunk_index: u64 = 0;
-
-            loop {
-                let chunk = read_chunk(&mut reader, max_chunk_len)?;
-                let aad = if is_v2 {
-                    Some(chunk_aad(chunk_size, chunk_index, chunk.is_last))
-                } else {
-                    None
-                };
-                let plain = decrypt_chunk(
-                    &cipher,
-                    &chunk.nonce_bytes,
-                    &chunk.cipher_buf,
-                    aad.as_ref().map(|a| a.as_slice()).unwrap_or(&[]),
-                )?;
-
-                total_plain_bytes += plain.len() as u64;
-                writer
-                    .write_all(&plain)
-                    .map_err(|e| format!("写入解密文件失败: {e}"))?;
-
-                chunk_index += 1;
-                on_progress(total_plain_bytes, file_len);
-
-                if chunk.is_last {
-                    break;
-                }
-            }
-
-            ensure_stream_end(&mut reader)?;
+        if is_chunk_magic_prefix(&header) {
+            let mut written: u64 = 0;
+            let (_, total_plain) =
+                decode_chunk_stream_with_header(&mut reader, &header, file_len, key, |plain| {
+                    written += plain.len() as u64;
+                    writer
+                        .write_all(plain)
+                        .map_err(|e| format!("写入解密文件失败: {e}"))?;
+                    on_progress(written, file_len);
+                    Ok(())
+                })?;
             writer
                 .flush()
                 .map_err(|e| format!("刷新解密文件失败: {e}"))?;
-            return Ok(total_plain_bytes);
+            return Ok(total_plain);
         }
         reader
             .seek(SeekFrom::Start(0))
@@ -679,7 +978,7 @@ where
     Ok(plain.len() as u64)
 }
 
-/// 解密文件到内存字节（适合解密 zip 文件夹）。自动识别 v2/v1 分块流与单 blob 格式。
+/// 解密文件到内存字节（适合解密 zip 文件夹）。自动识别 v3/v2/v1 分块流与单 blob 格式。
 pub fn decrypt_file_to_bytes(cipher_path: &Path, key: &[u8; KEY_LEN]) -> Result<Vec<u8>, String> {
     let mut reader = File::open(cipher_path).map_err(|e| format!("打开密文文件失败: {e}"))?;
     let file_len = reader.metadata().map(|m| m.len()).unwrap_or(0);
@@ -688,41 +987,12 @@ pub fn decrypt_file_to_bytes(cipher_path: &Path, key: &[u8; KEY_LEN]) -> Result<
         reader
             .read_exact(&mut header)
             .map_err(|e| format!("读取头部失败: {e}"))?;
-        if &header[..12] == CHUNK_MAGIC || &header[..12] == CHUNK_MAGIC_V1 {
-            let (is_v2, max_chunk_len) = parse_chunk_header(&header, file_len)?;
-            let chunk_size = if is_v2 {
-                parse_v2_chunk_size(&header)?
-            } else {
-                0
-            };
-            let cipher =
-                Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
+        if is_chunk_magic_prefix(&header) {
             let mut out = Vec::new();
-            let mut chunk_index: u64 = 0;
-
-            loop {
-                let chunk = read_chunk(&mut reader, max_chunk_len)?;
-                let aad = if is_v2 {
-                    Some(chunk_aad(chunk_size, chunk_index, chunk.is_last))
-                } else {
-                    None
-                };
-                let plain = decrypt_chunk(
-                    &cipher,
-                    &chunk.nonce_bytes,
-                    &chunk.cipher_buf,
-                    aad.as_ref().map(|a| a.as_slice()).unwrap_or(&[]),
-                )?;
-
-                out.extend_from_slice(&plain);
-
-                chunk_index += 1;
-                if chunk.is_last {
-                    break;
-                }
-            }
-
-            ensure_stream_end(&mut reader)?;
+            decode_chunk_stream_with_header(&mut reader, &header, file_len, key, |plain| {
+                out.extend_from_slice(plain);
+                Ok(())
+            })?;
             return Ok(out);
         }
         reader
@@ -750,40 +1020,14 @@ pub fn decrypt_chunk_stream_from_reader<R: Read>(
     reader
         .read_exact(&mut header)
         .map_err(|e| format!("读取分块流头部失败: {e}"))?;
-    if &header[..12] != CHUNK_MAGIC && &header[..12] != CHUNK_MAGIC_V1 {
+    if !is_chunk_magic_prefix(&header) {
         return Err("无效的加密分块流格式".into());
     }
-    let (is_v2, max_chunk_len) = parse_chunk_header(&header, stream_len)?;
-    let chunk_size = if is_v2 {
-        parse_v2_chunk_size(&header)?
-    } else {
-        0
-    };
-    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
     let mut out = Vec::new();
-    let mut chunk_index: u64 = 0;
-
-    loop {
-        let chunk = read_chunk(&mut reader, max_chunk_len)?;
-        let aad = if is_v2 {
-            Some(chunk_aad(chunk_size, chunk_index, chunk.is_last))
-        } else {
-            None
-        };
-        let plain = decrypt_chunk(
-            &cipher,
-            &chunk.nonce_bytes,
-            &chunk.cipher_buf,
-            aad.as_ref().map(|a| a.as_slice()).unwrap_or(&[]),
-        )?;
-        out.extend_from_slice(&plain);
-        chunk_index += 1;
-        if chunk.is_last {
-            break;
-        }
-    }
-
-    ensure_stream_end(&mut reader)?;
+    decode_chunk_stream_with_header(&mut reader, &header, stream_len, key, |plain| {
+        out.extend_from_slice(plain);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -830,38 +1074,12 @@ pub fn sha256_encrypted_file(cipher_path: &Path, key: &[u8; KEY_LEN]) -> Result<
         reader
             .read_exact(&mut header)
             .map_err(|e| format!("读取头部失败: {e}"))?;
-        if &header[..12] == CHUNK_MAGIC || &header[..12] == CHUNK_MAGIC_V1 {
-            let (is_v2, max_chunk_len) = parse_chunk_header(&header, file_len)?;
-            let chunk_size = if is_v2 {
-                parse_v2_chunk_size(&header)?
-            } else {
-                0
-            };
-            let cipher =
-                Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
+        if is_chunk_magic_prefix(&header) {
             let mut hasher = Sha256::new();
-            let mut chunk_index: u64 = 0;
-
-            loop {
-                let chunk = read_chunk(&mut reader, max_chunk_len)?;
-                let aad = if is_v2 {
-                    Some(chunk_aad(chunk_size, chunk_index, chunk.is_last))
-                } else {
-                    None
-                };
-                let plain = decrypt_chunk(
-                    &cipher,
-                    &chunk.nonce_bytes,
-                    &chunk.cipher_buf,
-                    aad.as_ref().map(|a| a.as_slice()).unwrap_or(&[]),
-                )?;
-                hasher.update(&plain);
-                chunk_index += 1;
-                if chunk.is_last {
-                    break;
-                }
-            }
-            ensure_stream_end(&mut reader)?;
+            decode_chunk_stream_with_header(&mut reader, &header, file_len, key, |plain| {
+                hasher.update(plain);
+                Ok(())
+            })?;
             return Ok(hex_lower(&hasher.finalize()));
         }
         reader
@@ -890,38 +1108,9 @@ pub fn verify_encrypted_file_integrity(
         reader
             .read_exact(&mut header)
             .map_err(|e| format!("读取头部失败: {e}"))?;
-        if &header[..12] == CHUNK_MAGIC || &header[..12] == CHUNK_MAGIC_V1 {
-            let (is_v2, max_chunk_len) = parse_chunk_header(&header, file_len)?;
-            let chunk_size = if is_v2 {
-                parse_v2_chunk_size(&header)?
-            } else {
-                0
-            };
-            let cipher =
-                Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
-            let mut total_plain: u64 = 0;
-            let mut chunk_index: u64 = 0;
-
-            loop {
-                let chunk = read_chunk(&mut reader, max_chunk_len)?;
-                let aad = if is_v2 {
-                    Some(chunk_aad(chunk_size, chunk_index, chunk.is_last))
-                } else {
-                    None
-                };
-                let plain = decrypt_chunk(
-                    &cipher,
-                    &chunk.nonce_bytes,
-                    &chunk.cipher_buf,
-                    aad.as_ref().map(|a| a.as_slice()).unwrap_or(&[]),
-                )?;
-                total_plain += plain.len() as u64;
-                chunk_index += 1;
-                if chunk.is_last {
-                    break;
-                }
-            }
-            ensure_stream_end(&mut reader)?;
+        if is_chunk_magic_prefix(&header) {
+            let (_, total_plain) =
+                decode_chunk_stream_with_header(&mut reader, &header, file_len, key, |_| Ok(()))?;
             return Ok(total_plain);
         }
         reader
@@ -938,7 +1127,7 @@ pub fn verify_encrypted_file_integrity(
 }
 
 /// 按明文字节区间随机访问解密（用于本地 HTTP Range 无痕流式音视频/PDF 预览）。
-/// 对 `v2` 分块格式支持 O(1) 精确磁盘 Seek，仅解密命中的 1~2 个分块。
+/// 对 `v2` 分块格式支持 O(1) 精确磁盘 Seek；对 `v3` 按分块元信息快速跳读，仅解密命中的 1~2 个分块。
 /// 返回 `(总明文大小, 请求区间的明文切片)`。
 pub fn read_encrypted_file_range(
     cipher_path: &Path,
@@ -955,8 +1144,8 @@ pub fn read_encrypted_file_range(
             .read_exact(&mut header)
             .map_err(|e| format!("读取头部失败: {e}"))?;
         if &header[..12] == CHUNK_MAGIC {
-            let (_is_v2, max_chunk_len) = parse_chunk_header(&header, file_len)?;
-            let chunk_size = parse_v2_chunk_size(&header)? as u64;
+            let (_, chunk_size_u32, max_chunk_len) = parse_chunk_header(&header, file_len)?;
+            let chunk_size = chunk_size_u32 as u64;
             let frame_len = 4 + NONCE_LEN as u64 + chunk_size + 16 + 1;
             let body_len = file_len - 16;
             if body_len < 33 {
@@ -986,13 +1175,13 @@ pub fn read_encrypted_file_range(
 
             let mut out = Vec::with_capacity(actual_len);
             for idx in first_idx..=last_needed_idx {
-                let chunk = read_chunk(&mut reader, max_chunk_len)?;
+                let chunk = read_chunk_frame(&mut reader, max_chunk_len, ChunkFormat::V2, chunk_size_u32)?;
                 let expected_last = idx == last_chunk_idx;
                 if chunk.is_last != expected_last {
                     return Err("分块结束标记与位置不一致".into());
                 }
-                let aad = chunk_aad(chunk_size as u32, idx, chunk.is_last);
-                let plain = decrypt_chunk(&cipher, &chunk.nonce_bytes, &chunk.cipher_buf, &aad)?;
+                let plain =
+                    decrypt_chunk_payload(&cipher, ChunkFormat::V2, chunk_size_u32, idx, &chunk)?;
                 let chunk_start = idx * chunk_size;
                 let copy_start = start.saturating_sub(chunk_start) as usize;
                 let copy_end = ((end_exclusive - chunk_start) as usize).min(plain.len());
@@ -1001,8 +1190,93 @@ pub fn read_encrypted_file_range(
                 }
             }
             return Ok((total_plain, out));
+        } else if &header[..12] == CHUNK_MAGIC_V3 {
+            let (_, chunk_size_u32, max_chunk_len) = parse_chunk_header(&header, file_len)?;
+            struct V3IndexEntry {
+                file_offset: u64,
+                plain_offset: u64,
+                plain_len: u32,
+                chunk_idx: u64,
+            }
+            let mut entries = Vec::new();
+            let mut pos = 16u64;
+            let mut total_plain = 0u64;
+            let mut chunk_idx = 0u64;
+            loop {
+                let mut len_buf = [0u8; 4];
+                reader.read_exact(&mut len_buf).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        "密文流被截断：缺少结束分块".to_string()
+                    } else {
+                        format!("读取分块长度失败: {e}")
+                    }
+                })?;
+                let chunk_len = u32::from_be_bytes(len_buf) as usize;
+                if chunk_len < NONCE_LEN + 16 || chunk_len > max_chunk_len {
+                    return Err("v3 分块密文长度无效".into());
+                }
+                reader
+                    .seek(SeekFrom::Current(chunk_len as i64))
+                    .map_err(|e| format!("跳过 v3 分块失败: {e}"))?;
+                let mut meta = [0u8; 5];
+                reader
+                    .read_exact(&mut meta)
+                    .map_err(|e| format!("读取 v3 分块标记失败: {e}"))?;
+                let flags = meta[0];
+                if (flags & !CHUNK_V3_FLAGS_ALLOWED) != 0 {
+                    return Err("v3 分块标记包含未知位".into());
+                }
+                let raw_plain_len = u32::from_be_bytes(meta[1..5].try_into().unwrap());
+                if raw_plain_len > chunk_size_u32 {
+                    return Err("v3 分块明文长度超出限制".into());
+                }
+                entries.push(V3IndexEntry {
+                    file_offset: pos,
+                    plain_offset: total_plain,
+                    plain_len: raw_plain_len,
+                    chunk_idx,
+                });
+                pos += 4 + chunk_len as u64 + 5;
+                total_plain += raw_plain_len as u64;
+                chunk_idx += 1;
+                if (flags & CHUNK_V3_FLAG_LAST) != 0 {
+                    break;
+                }
+            }
+            ensure_stream_end(&mut reader)?;
+            if start >= total_plain || max_len == 0 {
+                return Ok((total_plain, Vec::new()));
+            }
+            let actual_len = (max_len as u64).min(total_plain - start) as usize;
+            let end_exclusive = start + actual_len as u64;
+            let cipher =
+                Aes256Gcm::new_from_slice(key).map_err(|e| format!("密钥初始化失败: {e}"))?;
+            let mut out = Vec::with_capacity(actual_len);
+            for ent in entries {
+                let ent_end = ent.plain_offset + ent.plain_len as u64;
+                if ent_end <= start || ent.plain_offset >= end_exclusive {
+                    continue;
+                }
+                reader
+                    .seek(SeekFrom::Start(ent.file_offset))
+                    .map_err(|e| format!("v3 分块定位失败: {e}"))?;
+                let chunk = read_chunk_frame(&mut reader, max_chunk_len, ChunkFormat::V3, chunk_size_u32)?;
+                let plain = decrypt_chunk_payload(
+                    &cipher,
+                    ChunkFormat::V3,
+                    chunk_size_u32,
+                    ent.chunk_idx,
+                    &chunk,
+                )?;
+                let copy_start = start.saturating_sub(ent.plain_offset) as usize;
+                let copy_end = ((end_exclusive - ent.plain_offset) as usize).min(plain.len());
+                if copy_start < copy_end {
+                    out.extend_from_slice(&plain[copy_start..copy_end]);
+                }
+            }
+            return Ok((total_plain, out));
         } else if &header[..12] == CHUNK_MAGIC_V1 {
-            // 兼容 v1：完整流式解密后切片（或仅解密，向下兼容老文件）
+            // 兼容 v1：完整流式解密后切片
             reader
                 .seek(SeekFrom::Start(0))
                 .map_err(|e| format!("回退文件流失败: {e}"))?;
@@ -1035,7 +1309,7 @@ pub fn read_encrypted_file_range(
     Ok((total, plain[s..e].to_vec()))
 }
 
-/// 纯内存流式跨库重加密（用 src_key 逐块解密 src_cipher，直接用 dst_key 以 v2 格式写入 dst_cipher）。
+/// 纯内存流式跨库重加密（用 src_key 逐块解密 src_cipher，直接用 dst_key 以原分块格式写入 dst_cipher）。
 /// 全程 0 字节明文落盘，峰值内存占用 ~4MB，失败时自动清理 dst_cipher。
 pub fn reencrypt_file_stream(
     src_cipher: &Path,
@@ -1064,26 +1338,23 @@ fn reencrypt_file_stream_inner(
         reader
             .read_exact(&mut header)
             .map_err(|e| format!("读取源头部失败: {e}"))?;
-        if &header[..12] == CHUNK_MAGIC || &header[..12] == CHUNK_MAGIC_V1 {
-            let (is_v2, max_chunk_len) = parse_chunk_header(&header, file_len)?;
-            let src_chunk_size = if is_v2 {
-                parse_v2_chunk_size(&header)?
-            } else {
-                0
-            };
-            let src_cipher_ctx =
-                Aes256Gcm::new_from_slice(src_key).map_err(|e| format!("源密钥初始化失败: {e}"))?;
-            let dst_cipher_ctx =
-                Aes256Gcm::new_from_slice(dst_key).map_err(|e| format!("目标密钥初始化失败: {e}"))?;
-
-            let mut writer =
-                File::create(dst_cipher).map_err(|e| format!("创建目标密文失败: {e}"))?;
-
-            // 若源文件本身是标准 2MB 分块的 v2，直接流式一对一转加密，保持 ~4MB 恒定内存
+        if is_chunk_magic_prefix(&header) {
+            let (format, src_chunk_size, max_chunk_len) = parse_chunk_header(&header, file_len)?;
             let out_chunk_size = DEFAULT_CHUNK_SIZE as u32;
-            if is_v2 && src_chunk_size == out_chunk_size {
+            if (format == ChunkFormat::V2 || format == ChunkFormat::V3) && src_chunk_size == out_chunk_size {
+                let src_cipher_ctx = Aes256Gcm::new_from_slice(src_key)
+                    .map_err(|e| format!("源密钥初始化失败: {e}"))?;
+                let dst_cipher_ctx = Aes256Gcm::new_from_slice(dst_key)
+                    .map_err(|e| format!("目标密钥初始化失败: {e}"))?;
+                let mut writer =
+                    File::create(dst_cipher).map_err(|e| format!("创建目标密文失败: {e}"))?;
+                let out_magic = if format == ChunkFormat::V3 {
+                    CHUNK_MAGIC_V3
+                } else {
+                    CHUNK_MAGIC
+                };
                 writer
-                    .write_all(CHUNK_MAGIC)
+                    .write_all(out_magic)
                     .map_err(|e| format!("写入目标头部失败: {e}"))?;
                 writer
                     .write_all(&out_chunk_size.to_be_bytes())
@@ -1095,43 +1366,95 @@ fn reencrypt_file_stream_inner(
                 let mut chunk_index: u64 = 0;
 
                 loop {
-                    let chunk = read_chunk(&mut reader, max_chunk_len)?;
-                    let src_aad = chunk_aad(src_chunk_size, chunk_index, chunk.is_last);
-                    let plain = decrypt_chunk(
-                        &src_cipher_ctx,
-                        &chunk.nonce_bytes,
-                        &chunk.cipher_buf,
-                        &src_aad,
-                    )?;
-                    let dst_aad = chunk_aad(out_chunk_size, chunk_index, chunk.is_last);
+                    let chunk = read_chunk_frame(&mut reader, max_chunk_len, format, src_chunk_size)?;
                     let mut nonce_bytes = [0u8; NONCE_LEN];
                     nonce_bytes[..4].copy_from_slice(&file_nonce_salt);
                     nonce_bytes[4..].copy_from_slice(&chunk_index.to_be_bytes());
-                    let nonce = Nonce::from_slice(&nonce_bytes);
-                    let ciphertext = dst_cipher_ctx
-                        .encrypt(
-                            nonce,
-                            Payload {
-                                msg: &plain,
-                                aad: &dst_aad,
-                            },
-                        )
-                        .map_err(|e| format!("目标块加密失败: {e}"))?;
-                    let chunk_len = (NONCE_LEN + ciphertext.len()) as u32;
-                    writer
-                        .write_all(&chunk_len.to_be_bytes())
-                        .map_err(|e| format!("写入目标块长失败: {e}"))?;
-                    writer
-                        .write_all(&nonce_bytes)
-                        .map_err(|e| format!("写入目标 nonce 失败: {e}"))?;
-                    writer
-                        .write_all(&ciphertext)
-                        .map_err(|e| format!("写入目标密文失败: {e}"))?;
-                    writer
-                        .write_all(&[u8::from(chunk.is_last)])
-                        .map_err(|e| format!("写入目标标记失败: {e}"))?;
+                    let dst_nonce = Nonce::from_slice(&nonce_bytes);
 
-                    total_plain += plain.len() as u64;
+                    if format == ChunkFormat::V3 {
+                        // 对于 v3，直接先解密认证（可保持压缩状态直接二次重加密，避免不必要解压再压缩！）
+                        let src_aad = chunk_aad_v3(
+                            src_chunk_size,
+                            chunk_index,
+                            chunk.flags,
+                            chunk.raw_plain_len,
+                        );
+                        let inner_payload = src_cipher_ctx
+                            .decrypt(
+                                Nonce::from_slice(&chunk.nonce_bytes),
+                                Payload {
+                                    msg: &chunk.cipher_buf,
+                                    aad: &src_aad,
+                                },
+                            )
+                            .map_err(|_| "源块解密失败，密钥错误或数据损坏".to_string())?;
+                        let dst_aad = chunk_aad_v3(
+                            out_chunk_size,
+                            chunk_index,
+                            chunk.flags,
+                            chunk.raw_plain_len,
+                        );
+                        let ciphertext = dst_cipher_ctx
+                            .encrypt(
+                                dst_nonce,
+                                Payload {
+                                    msg: &inner_payload,
+                                    aad: &dst_aad,
+                                },
+                            )
+                            .map_err(|e| format!("目标块加密失败: {e}"))?;
+                        let chunk_len = (NONCE_LEN + ciphertext.len()) as u32;
+                        writer
+                            .write_all(&chunk_len.to_be_bytes())
+                            .map_err(|e| format!("写入目标块长失败: {e}"))?;
+                        writer
+                            .write_all(&nonce_bytes)
+                            .map_err(|e| format!("写入目标 nonce 失败: {e}"))?;
+                        writer
+                            .write_all(&ciphertext)
+                            .map_err(|e| format!("写入目标密文失败: {e}"))?;
+                        let mut meta = [0u8; 5];
+                        meta[0] = chunk.flags;
+                        meta[1..5].copy_from_slice(&chunk.raw_plain_len.to_be_bytes());
+                        writer
+                            .write_all(&meta)
+                            .map_err(|e| format!("写入目标 v3 标记失败: {e}"))?;
+                        total_plain += chunk.raw_plain_len as u64;
+                    } else {
+                        let plain = decrypt_chunk_payload(
+                            &src_cipher_ctx,
+                            format,
+                            src_chunk_size,
+                            chunk_index,
+                            &chunk,
+                        )?;
+                        let dst_aad = chunk_aad(out_chunk_size, chunk_index, chunk.is_last);
+                        let ciphertext = dst_cipher_ctx
+                            .encrypt(
+                                dst_nonce,
+                                Payload {
+                                    msg: &plain,
+                                    aad: &dst_aad,
+                                },
+                            )
+                            .map_err(|e| format!("目标块加密失败: {e}"))?;
+                        let chunk_len = (NONCE_LEN + ciphertext.len()) as u32;
+                        writer
+                            .write_all(&chunk_len.to_be_bytes())
+                            .map_err(|e| format!("写入目标块长失败: {e}"))?;
+                        writer
+                            .write_all(&nonce_bytes)
+                            .map_err(|e| format!("写入目标 nonce 失败: {e}"))?;
+                        writer
+                            .write_all(&ciphertext)
+                            .map_err(|e| format!("写入目标密文失败: {e}"))?;
+                        writer
+                            .write_all(&[u8::from(chunk.is_last)])
+                            .map_err(|e| format!("写入目标标记失败: {e}"))?;
+                        total_plain += plain.len() as u64;
+                    }
+
                     chunk_index += 1;
                     if chunk.is_last {
                         break;
@@ -1560,6 +1883,81 @@ mod tests {
         tampered[mid] ^= 0xFF;
         std::fs::write(&enc1, &tampered).unwrap();
         assert!(verify_encrypted_file_integrity(&enc1, &key1).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_stream_v3_compression_roundtrip_and_tamper_guards() {
+        let dir = std::env::temp_dir().join(format!("flck_crypto_v3_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(should_compress_path(Path::new("contract.pdf")));
+        assert!(should_compress_path(Path::new("logs.json")));
+        assert!(!should_compress_path(Path::new("photo.JPG")));
+        assert!(!should_compress_path(Path::new("video.mp4")));
+        assert!(!should_compress_path(Path::new("archive.zip")));
+
+        // 1. 高冗余文档 + 不可压缩随机尾巴混合（跨越 2MB 分块边界，测试自动降级不膨胀）
+        let mut plain = vec![b'A'; DEFAULT_CHUNK_SIZE + 500_000];
+        plain.extend_from_slice(b"\"filelocker_v3_compression_marker\"");
+        let random_tail: Vec<u8> = (0..120_000)
+            .map(|i| ((i * 73 + 19) ^ (i >> 3)) as u8)
+            .collect();
+        plain.extend_from_slice(&random_tail);
+
+        let src = dir.join("doc.txt");
+        let enc_v3 = dir.join("doc.v3.enc");
+        let enc_v3_re = dir.join("doc.v3.re.enc");
+        let dec = dir.join("doc.dec.txt");
+        std::fs::write(&src, &plain).unwrap();
+
+        let key1 = [0x61u8; KEY_LEN];
+        let key2 = [0x72u8; KEY_LEN];
+        let written = encrypt_file_stream_smart_with_progress(&src, &enc_v3, &key1, true, |_, _| {})
+            .unwrap();
+        assert_eq!(written, plain.len() as u64);
+
+        let cipher_bytes = std::fs::read(&enc_v3).unwrap();
+        assert_eq!(&cipher_bytes[..12], CHUNK_MAGIC_V3);
+        assert!(
+            cipher_bytes.len() < plain.len() / 2,
+            "v3 压缩应显著缩小可压缩明文体积"
+        );
+
+        // 2. 流式解密、内存解密、SHA-256、完整性校验
+        assert_eq!(decrypt_file_stream(&enc_v3, &dec, &key1).unwrap(), plain.len() as u64);
+        assert_eq!(std::fs::read(&dec).unwrap(), plain);
+        assert_eq!(decrypt_file_to_bytes(&enc_v3, &key1).unwrap(), plain);
+        assert_eq!(sha256_encrypted_file(&enc_v3, &key1).unwrap(), sha256_bytes(&plain));
+        assert_eq!(verify_encrypted_file_integrity(&enc_v3, &key1).unwrap(), plain.len() as u64);
+
+        // 3. 跨块区间随机解密（Range Seek）
+        let start = (DEFAULT_CHUNK_SIZE - 100) as u64;
+        let (total, slice) = read_encrypted_file_range(&enc_v3, &key1, start, 600).unwrap();
+        assert_eq!(total, plain.len() as u64);
+        assert_eq!(slice.as_slice(), &plain[start as usize..start as usize + 600]);
+
+        // 4. 跨库无解压重加密保持 v3 格式
+        assert_eq!(reencrypt_file_stream(&enc_v3, &key1, &enc_v3_re, &key2).unwrap(), plain.len() as u64);
+        assert_eq!(&std::fs::read(&enc_v3_re).unwrap()[..12], CHUNK_MAGIC_V3);
+        assert_eq!(decrypt_file_to_bytes(&enc_v3_re, &key2).unwrap(), plain);
+
+        // 5. 篡改 v3 分块 flags（最后一个字节中的标志位）必须触发拒绝
+        let mut tampered_flags = cipher_bytes.clone();
+        let meta_pos = tampered_flags.len() - 5;
+        tampered_flags[meta_pos] ^= CHUNK_V3_FLAG_COMPRESSED;
+        let enc_bad = dir.join("bad_flags.enc");
+        std::fs::write(&enc_bad, &tampered_flags).unwrap();
+        assert!(verify_encrypted_file_integrity(&enc_bad, &key1).is_err());
+
+        // 篡改未知高比特位或 raw_plain_len 同样必须拒绝
+        let mut tampered_len = cipher_bytes.clone();
+        let len_pos = tampered_len.len() - 1;
+        tampered_len[len_pos] ^= 0x01;
+        let enc_bad_len = dir.join("bad_len.enc");
+        std::fs::write(&enc_bad_len, &tampered_len).unwrap();
+        assert!(decrypt_file_to_bytes(&enc_bad_len, &key1).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

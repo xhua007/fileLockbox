@@ -25,6 +25,7 @@ sha2 = "0.10"
 hmac = "0.12"
 pbkdf2 = "0.12"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1.1"
 directories = "5"
 anyhow = "1"
 thiserror = "1"

@@ -1004,7 +1004,171 @@ async function runTests() {
     console.log('✅ Test 7: 流式视频/CSV/Markdown预览、隐私卡片、体检/去重/跨库迁移/备份恢复/审计弹窗全部正常');
   }
 
-  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (7/7 组场景)！');
+  // ---- Test 8: Finder快捷键(Space快速预览/方向键/大小写Cmd+A)、批量标签与自毁、压缩统计、备份校验与安全投递箱 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.currentFolderId = null;
+    s.viewMode = 'grid';
+
+    h.setEntries([
+      { id: 'v_auto', name: '自动收集箱', kind: 'vdir', size: 0, cipher_path: '', added_at: 20, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'f1', name: 'alpha.txt', kind: 'file', size: 50000, cipher_path: 'a.enc', added_at: 19, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'f2', name: 'beta.txt', kind: 'file', size: 50000, cipher_path: 'b.enc', added_at: 18, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'f3', name: 'gamma.jpg', kind: 'file', size: 20000, cipher_path: 'c.enc', added_at: 17, parent_id: null, is_deleted: false, tags: [] },
+    ]);
+
+    h.setInvokeHandler(async (cmd, args) => {
+      if (cmd === 'read_entry_preview') {
+        return { kind: 'text', name: 'alpha.txt', text_content: 'QUICK_LOOK_CONTENT' };
+      }
+      if (cmd === 'set_entries_tags') return [];
+      if (cmd === 'set_entries_expiration') return [];
+      if (cmd === 'analyze_vault_storage') {
+        return {
+          total_entries: 3,
+          total_bytes: 120000,
+          total_disk_bytes: 24000,
+          categories: [{ category: '文档', count: 2, bytes: 100000 }],
+          top_largest: [s.entries[1]],
+          duplicate_groups: [],
+          total_duplicate_wasted_bytes: 0
+        };
+      }
+      if (cmd === 'get_backup_config') {
+        return { target_dir: '/tmp/zk_bak', auto_enabled: true, last_backup_at: 1700000000000 };
+      }
+      if (cmd === 'verify_zero_knowledge_backup') {
+        return {
+          valid: true,
+          target_dir: '/tmp/zk_bak/FileLocker_Backup_default',
+          checked_blobs: 3,
+          ok_blobs: 3,
+          missing_blobs: 0,
+          corrupted_blobs: 0,
+          missing_thumbs: 0,
+          corrupted_thumbs: 0,
+          orphan_blobs: 1,
+          pending_sync_count: 0,
+          errors: [],
+          verified_at: 1700000005000
+        };
+      }
+      if (cmd === 'get_watch_folder_config') {
+        return {
+          enabled: false,
+          folder_path: '/tmp/dropbox_hot',
+          target_folder_id: 'v_auto',
+          last_scan_at: null,
+          is_duress_mode: false,
+          folder_exists: true
+        };
+      }
+      if (cmd === 'set_watch_folder_config') {
+        return {
+          enabled: args.enabled,
+          folder_path: args.folderPath,
+          target_folder_id: args.targetFolderId,
+          last_scan_at: null,
+          is_duress_mode: false,
+          folder_exists: true
+        };
+      }
+      if (cmd === 'scan_watch_folder_now') {
+        return {
+          scanned_files: 2,
+          imported_count: 1,
+          skipped_unstable: 0,
+          skipped_ignored: 1,
+          errors: [],
+          imported_names: ['dropped.txt'],
+          scanned_at: 1700000009000
+        };
+      }
+      return undefined;
+    });
+
+    h.sandbox.render();
+
+    // 1. 方向键选择导航 + Space 内存快速预览 (不调用 open_entry) + 再次按 Space 关闭
+    h.doc.dispatchEvent({ type: 'keydown', key: 'ArrowRight', target: h.doc.body, preventDefault() {} });
+    assert.strictEqual(s.selectedIds.size, 1, '未选中时按方向键应选中第 1 项');
+    const firstId = Array.from(s.selectedIds)[0];
+    assert.strictEqual(firstId, 'v_auto');
+
+    h.doc.dispatchEvent({ type: 'keydown', key: 'ArrowRight', target: h.doc.body, preventDefault() {} });
+    assert.strictEqual(Array.from(s.selectedIds)[0], 'f1', '再次按 ArrowRight 应移动到下一个条目 f1');
+
+    h.doc.dispatchEvent({ type: 'keydown', key: ' ', target: h.doc.body, preventDefault() {} });
+    await new Promise(r => setTimeout(r, 20));
+    h.flushTimers();
+    assert(h.ipcCalls.some(c => c.cmd === 'read_entry_preview' && c.args.id === 'f1'), '按 Space 应触发 0 磁盘 Quick Look 预览而非 open_entry');
+    assert(!h.ipcCalls.some(c => c.cmd === 'open_entry'), '按 Space 不应落盘调用外部 open_entry');
+    assert.strictEqual(s.modalOpen, true, '按 Space 后应打开预览窗');
+
+    h.doc.dispatchEvent({ type: 'keydown', key: ' ', target: h.doc.body, preventDefault() {} });
+    assert.strictEqual(s.modalOpen, false, '预览打开后再次按 Space 应关闭 Quick Look');
+
+    // 2. 大写 Cmd+A (CapsLock) 全选 + 批量标签 & 批量自毁动作栏按钮
+    h.doc.dispatchEvent({ type: 'keydown', key: 'A', metaKey: true, target: h.doc.body, preventDefault() {} });
+    assert.strictEqual(s.selectedIds.size, 4, 'Cmd+A(含大写) 应全选当前视图条目');
+    const actionBtns = h.doc.querySelectorAll('.action-bar button');
+    const bulkTagBtn = actionBtns.find(b => b.textContent.includes('批量标签'));
+    const bulkExpBtn = actionBtns.find(b => b.textContent.includes('设自毁'));
+    assert(bulkTagBtn && bulkExpBtn, '多选操作栏应展示「批量标签…」与「设自毁…」按钮');
+
+    bulkTagBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+    const tagInput = h.doc.querySelector('#modalOverlay input');
+    assert(tagInput, '应打开批量标签弹窗');
+    tagInput.value = '高敏核心';
+    const saveTagBtn = h.doc.querySelectorAll('#modalOverlay button').find(b => b.textContent === '保存');
+    saveTagBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+    const bulkTagCall = h.ipcCalls.find(c => c.cmd === 'set_entries_tags');
+    assert(bulkTagCall && bulkTagCall.args.ids.length === 4 && bulkTagCall.args.tags.includes('高敏核心') && bulkTagCall.args.merge === true, '批量标签应调用 set_entries_tags 并保留合并标记');
+
+    bulkExpBtn.click();
+    const expPreset = h.doc.querySelectorAll('#modalOverlay button').find(b => b.textContent === '24 小时后');
+    assert(expPreset, '批量自毁弹窗应提供预设时长选项');
+    expPreset.click();
+    const expSaveBtn = h.doc.querySelectorAll('#modalOverlay button').find(b => b.textContent === '确认设置');
+    expSaveBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+    const bulkExpCall = h.ipcCalls.find(c => c.cmd === 'set_entries_expiration');
+    assert(bulkExpCall && bulkExpCall.args.ids.length === 4 && typeof bulkExpCall.args.expiresAt === 'number', '批量设自毁应调用 set_entries_expiration');
+
+    // 3. 空间分析应展示智能压缩节省比例
+    await h.sandbox.showStorageAnalysisModal();
+    assert(h.doc.querySelector('#modalOverlay').textContent.includes('压缩节省 80%'), '空间分析应显示实际磁盘占用与压缩节省比例');
+    h.sandbox.closeModal();
+
+    // 4. 密文备份弹窗中的「校验完整性」按钮与报告展示
+    await h.sandbox.showZeroKnowledgeBackupModal();
+    const verifyBtn = h.doc.querySelector('#verifyBackupBtn');
+    assert(verifyBtn, '密文备份弹窗应包含校验完整性按钮');
+    verifyBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.doc.querySelector('#backupVerifyReport').textContent.includes('校验通过：3 / 3'), '校验完成后应展示 AES-GCM 数据块验证摘要');
+    h.sandbox.closeModal();
+
+    // 5. 安全投递箱（热文件夹）设置与手动扫描
+    await h.sandbox.showWatchFolderModal();
+    const scanBtn = h.doc.querySelector('#watchScanNowBtn');
+    assert(scanBtn, '安全投递箱弹窗应包含立即扫描导入按钮');
+    scanBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'scan_watch_folder_now'), '点击立即扫描应触发 scan_watch_folder_now');
+    assert(h.doc.querySelector('#watchFolderScanStatus').textContent.includes('新加密导入 1 项'), '扫描后应展示导入结果明细');
+    h.sandbox.closeModal();
+
+    console.log('✅ Test 8: Finder快捷键、批量标签/自毁、压缩统计、备份完整性校验及安全投递箱 UI 全部正常');
+  }
+
+  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (8/8 组场景)！');
 }
 
 runTests().catch(err => {

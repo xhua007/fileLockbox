@@ -15,8 +15,9 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::models::{
-    ActiveEditSession, AuditLogEntry, BackupSyncResult, CreateVaultResult, VaultCleanupResult,
-    VaultEntry, VaultHealthReport, VaultInfo, VaultStorageAnalysis,
+    ActiveEditSession, AuditLogEntry, BackupSyncResult, BackupVerifyResult, CreateVaultResult,
+    VaultCleanupResult, VaultEntry, VaultHealthReport, VaultInfo, VaultStorageAnalysis,
+    WatchFolderConfigInfo, WatchFolderScanResult,
 };
 use crate::vault::VaultManager;
 
@@ -462,6 +463,64 @@ fn sync_zero_knowledge_backup(
 }
 
 #[tauri::command]
+async fn verify_zero_knowledge_backup(
+    target_dir: Option<String>,
+    state: State<'_, VaultState>,
+) -> Result<BackupVerifyResult, String> {
+    let vm_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vm_arc.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.verify_zero_knowledge_backup(target_dir)
+    })
+    .await
+    .map_err(|e| format!("后台校验任务失败: {e}"))?
+}
+
+#[tauri::command]
+fn get_watch_folder_config(state: State<VaultState>) -> WatchFolderConfigInfo {
+    match state.lock() {
+        Ok(v) => v.get_watch_folder_config(),
+        Err(_) => WatchFolderConfigInfo {
+            enabled: false,
+            folder_path: None,
+            target_folder_id: None,
+            last_scan_at: None,
+            is_duress_mode: false,
+            folder_exists: false,
+        },
+    }
+}
+
+#[tauri::command]
+fn set_watch_folder_config(
+    enabled: bool,
+    folder_path: Option<String>,
+    target_folder_id: Option<String>,
+    state: State<VaultState>,
+) -> Result<WatchFolderConfigInfo, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_watch_folder_config(enabled, folder_path, target_folder_id)
+}
+
+#[tauri::command]
+async fn scan_watch_folder_now(
+    app: tauri::AppHandle,
+    state: State<'_, VaultState>,
+) -> Result<WatchFolderScanResult, String> {
+    let vm_arc = Arc::clone(&state);
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vm_arc.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.scan_watch_folder(true)
+    })
+    .await
+    .map_err(|e| format!("后台扫描任务失败: {e}"))??;
+    if res.imported_count > 0 {
+        let _ = app.emit("watch-folder-imported", &res);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 fn restore_zero_knowledge_backup(
     source_dir: String,
     state: State<VaultState>,
@@ -602,6 +661,17 @@ fn set_entry_tags(
 }
 
 #[tauri::command]
+fn set_entries_tags(
+    ids: Vec<String>,
+    tags: Vec<String>,
+    merge: bool,
+    state: State<VaultState>,
+) -> Result<Vec<VaultEntry>, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_entries_tags(&ids, tags, merge)
+}
+
+#[tauri::command]
 fn get_trash_retention_days(state: State<VaultState>) -> u32 {
     state
         .lock()
@@ -733,6 +803,16 @@ fn set_entry_expiration(
 ) -> Result<VaultEntry, String> {
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     v.set_entry_expiration(&id, expires_at)
+}
+
+#[tauri::command]
+fn set_entries_expiration(
+    ids: Vec<String>,
+    expires_at: Option<i64>,
+    state: State<VaultState>,
+) -> Result<Vec<VaultEntry>, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_entries_expiration(&ids, expires_at)
 }
 
 #[tauri::command]
@@ -1429,6 +1509,31 @@ pub fn run() {
                 }
             });
 
+            // 安全投递箱（热文件夹）后台自动扫描协程（每 3 秒扫描一次，连续两次大小与修改时间稳定后再加密入库）
+            let handle_watch = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(3));
+                let scan_res = {
+                    let state = handle_watch.state::<VaultState>();
+                    let result = match state.lock() {
+                        Ok(mut v) => {
+                            if v.is_unlocked && !v.is_duress_mode {
+                                v.scan_watch_folder(false).ok()
+                            } else {
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    };
+                    result
+                };
+                if let Some(res) = scan_res {
+                    if res.imported_count > 0 {
+                        let _ = handle_watch.emit("watch-folder-imported", &res);
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1459,7 +1564,11 @@ pub fn run() {
             get_backup_config,
             set_backup_config,
             sync_zero_knowledge_backup,
+            verify_zero_knowledge_backup,
             restore_zero_knowledge_backup,
+            get_watch_folder_config,
+            set_watch_folder_config,
+            scan_watch_folder_now,
             list_audit_logs,
             clear_audit_logs,
             open_entry,
@@ -1475,6 +1584,7 @@ pub fn run() {
             save_note,
             read_note,
             set_entry_tags,
+            set_entries_tags,
             get_trash_retention_days,
             set_trash_retention_days,
             generate_secure_password,
@@ -1517,6 +1627,7 @@ pub fn run() {
             get_webdav_status,
             mount_webdav_drive,
             set_entry_expiration,
+            set_entries_expiration,
             has_duress_password,
             set_duress_password,
             clear_duress_password,

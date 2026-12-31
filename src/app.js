@@ -579,6 +579,21 @@ async function initAutoSaveListener() {
   } catch {}
 }
 
+async function initWatchFolderListener() {
+  try {
+    await listen('watch-folder-imported', async (e) => {
+      const res = e && e.payload ? e.payload : null;
+      try {
+        state.entries = await invoke('list_entries');
+        if (state.screen === 'main') render();
+        if (res && res.imported_count > 0) {
+          showToast(`安全投递箱已自动加密导入 ${res.imported_count} 项文件`, { duration: 3600 });
+        }
+      } catch {}
+    });
+  } catch {}
+}
+
 let progressDismissTimer = null;
 function handleOperationProgress(p) {
   const card = $('#operationProgressCard');
@@ -1454,6 +1469,14 @@ function renderMain() {
         class: 'btn btn-outline',
         onclick: () => showCrossVaultMoveModal(Array.from(state.selectedIds))
       }, '跨库迁移…'),
+      el('button', {
+        class: 'btn btn-outline',
+        onclick: () => showBulkTagsModal(Array.from(state.selectedIds))
+      }, '批量标签…'),
+      el('button', {
+        class: 'btn btn-outline',
+        onclick: () => showBulkExpirationModal(Array.from(state.selectedIds))
+      }, '设自毁…'),
       el('button', { class: 'btn btn-danger', onclick: moveSelectedToTrash }, '移入回收站'),
       el('button', {
         class: 'btn btn-outline',
@@ -2626,6 +2649,14 @@ function showPreviewModal(initialPreviewData, initialEntry) {
     if (!state.modalOpen) return;
     const tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (e.key === ' ') {
+      if (tag === 'VIDEO' || tag === 'AUDIO') return;
+      e.preventDefault();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      lastPreviewSpaceClosedAt = Date.now();
+      closeModal();
+      return;
+    }
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
       navigateTo(currentIdx - 1);
@@ -2770,9 +2801,9 @@ async function moveSelectedToTrash() {
   }
 }
 
-function showTagsModal(entry) {
-  let currentTags = Array.isArray(entry.tags) ? [...entry.tags] : [];
-  const overlay = el('div', { class: 'modal-overlay' });
+function openTagEditorModal({ titleText, descText, initialTags = [], showMergeMode = false, onSubmit }) {
+  let currentTags = Array.isArray(initialTags) ? [...initialTags] : [];
+  let mergeMode = true;
   const modal = el('div', { class: 'modal', style: 'max-width: 440px;' });
 
   const tagsContainer = el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;min-height:32px;margin-bottom:12px;' });
@@ -2832,36 +2863,76 @@ function showTagsModal(entry) {
     }, `+ ${p}`));
   }
 
+  let modeBox = null;
+  if (showMergeMode) {
+    const appendCb = el('input', { type: 'checkbox' });
+    appendCb.checked = true;
+    appendCb.addEventListener('change', () => { mergeMode = !!appendCb.checked; });
+    modeBox = el('label', { class: 'form-checkbox', style: 'margin:10px 0 2px 0;font-size:12.5px;' }, [
+      appendCb,
+      ' 追加到选中条目原有标签后（取消勾选则覆盖替换原标签）'
+    ]);
+  }
+
   const saveBtn = el('button', {
     class: 'btn btn-primary',
     style: 'width:auto;padding:8px 18px;',
     onclick: async () => {
       if (tagInput.value.trim()) addTag(tagInput.value);
       try {
-        await invoke('set_entry_tags', { id: entry.id, tags: currentTags });
-        state.entries = await invoke('list_entries');
-        overlay.remove();
-        showToast('标签已保存');
-        render();
+        await onSubmit(currentTags, mergeMode);
       } catch (e) { showError('保存标签失败: ' + e); }
     }
   }, '保存');
 
-  modal.append(
-    modalTitle('编辑条目标签', 'tag'),
-    el('div', { class: 'modal-desc', style: 'margin-bottom:12px;' }, `为「${entry.name.replace(/\.note$/, '')}」分类打标，支持顶部快捷筛选。`),
+  const children = [
+    modalTitle(titleText, 'tag'),
+    el('div', { class: 'modal-desc', style: 'margin-bottom:12px;' }, descText),
     tagsContainer,
     el('div', { style: 'display:flex;gap:8px;align-items:center;' }, [tagInput, addBtn]),
-    presetBox,
-    el('div', { class: 'modal-actions' }, [
-      el('button', { class: 'btn btn-ghost', onclick: () => overlay.remove() }, '取消'),
-      saveBtn
-    ])
-  );
-  overlay.appendChild(modal);
-  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
-  document.body.appendChild(overlay);
+    presetBox
+  ];
+  if (modeBox) children.push(modeBox);
+  children.push(el('div', { class: 'modal-actions' }, [
+    el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+    saveBtn
+  ]));
+  modal.append(...children);
+  showModal(modal);
   setTimeout(() => tagInput.focus(), 50);
+}
+
+function showTagsModal(entry) {
+  openTagEditorModal({
+    titleText: '编辑条目标签',
+    descText: `为「${entry.name.replace(/\.note$/, '')}」分类打标，支持侧边栏或搜索快速筛选。`,
+    initialTags: entry.tags,
+    showMergeMode: false,
+    onSubmit: async (tags) => {
+      await invoke('set_entry_tags', { id: entry.id, tags });
+      state.entries = await invoke('list_entries');
+      closeModal();
+      showToast('标签已保存');
+      render();
+    }
+  });
+}
+
+function showBulkTagsModal(ids) {
+  if (!ids || ids.length === 0) return;
+  openTagEditorModal({
+    titleText: '批量编辑条目标签',
+    descText: `为已选中的 ${ids.length} 项文件批量设置分类标签。`,
+    initialTags: [],
+    showMergeMode: true,
+    onSubmit: async (tags, merge) => {
+      await invoke('set_entries_tags', { ids, tags, merge });
+      state.entries = await invoke('list_entries');
+      closeModal();
+      showToast(`已为 ${ids.length} 项更新标签`);
+      render();
+    }
+  });
 }
 
 async function restoreFromTrash(id) {
@@ -3974,13 +4045,10 @@ async function showWebDavModal() {
   await renderBody();
 }
 
-// ---- ⏳ 限时自毁条目设置 ----
-function showExpirationModal(entry) {
-  const overlay = el('div', { class: 'modal-overlay' });
+// ---- 限时自毁条目设置 ----
+function openExpirationEditorModal({ titleText, descText, initialExpiresAt = null, onSubmit }) {
   const modal = el('div', { class: 'modal', style: 'max-width: 440px;' });
-
-  const now = Date.now();
-  let selectedTs = entry.expires_at || null;
+  let selectedTs = initialExpiresAt || null;
 
   const customInput = el('input', {
     type: 'datetime-local',
@@ -3991,12 +4059,6 @@ function showExpirationModal(entry) {
     const dt = new Date(selectedTs - new Date().getTimezoneOffset() * 60000);
     customInput.value = dt.toISOString().slice(0, 16);
   }
-  customInput.addEventListener('change', () => {
-    if (customInput.value) {
-      selectedTs = new Date(customInput.value).getTime();
-      refreshBtnHighlight();
-    }
-  });
 
   const presets = [
     ['永久保留', null],
@@ -4014,6 +4076,12 @@ function showExpirationModal(entry) {
       btn.className = 'filter-chip' + (isPerm ? ' active' : '');
     });
   };
+  customInput.addEventListener('change', () => {
+    if (customInput.value) {
+      selectedTs = new Date(customInput.value).getTime();
+      refreshBtnHighlight();
+    }
+  });
 
   for (const [label, delta] of presets) {
     const btn = el('button', {
@@ -4043,29 +4111,54 @@ function showExpirationModal(entry) {
         return;
       }
       try {
-        await invoke('set_entry_expiration', { id: entry.id, expiresAt: selectedTs });
-        state.entries = await invoke('list_entries');
-        overlay.remove();
-        showToast(selectedTs ? `⏳ 已设定定时自毁：${formatDate(selectedTs)}` : '已取消自毁，恢复永久保留');
-        render();
+        await onSubmit(selectedTs);
       } catch (e) { showError('设置失败: ' + e); }
     }
   }, '确认设置');
 
   modal.append(
-    modalTitle('设定限时物理自毁', 'clock', true),
-    el('div', { class: 'modal-desc', style: 'margin-bottom:12px;' }, `为「${entry.name.replace(/\.note$/, '')}」设置有效期。到期后将自动执行 DoD 物理级安全擦除，彻底不可恢复。`),
+    modalTitle(titleText, 'clock', true),
+    el('div', { class: 'modal-desc', style: 'margin-bottom:12px;' }, descText),
     presetBox,
     el('div', { style: 'font-size:12px;color:var(--text-secondary);margin-bottom:6px;' }, '或自定义精确自毁时间：'),
     customInput,
     el('div', { class: 'modal-actions' }, [
-      el('button', { class: 'btn btn-ghost', onclick: () => overlay.remove() }, '取消'),
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
       saveBtn
     ])
   );
-  overlay.appendChild(modal);
-  overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
-  document.body.appendChild(overlay);
+  showModal(modal);
+}
+
+function showExpirationModal(entry) {
+  openExpirationEditorModal({
+    titleText: '设定限时物理自毁',
+    descText: `为「${entry.name.replace(/\.note$/, '')}」设置有效期。到期后将自动执行 DoD 物理级安全擦除，彻底不可恢复。`,
+    initialExpiresAt: entry.expires_at || null,
+    onSubmit: async (selectedTs) => {
+      await invoke('set_entry_expiration', { id: entry.id, expiresAt: selectedTs });
+      state.entries = await invoke('list_entries');
+      closeModal();
+      showToast(selectedTs ? `已设定定时自毁：${formatDate(selectedTs)}` : '已取消自毁，恢复永久保留');
+      render();
+    }
+  });
+}
+
+function showBulkExpirationModal(ids) {
+  if (!ids || ids.length === 0) return;
+  openExpirationEditorModal({
+    titleText: '批量设定限时自毁',
+    descText: `为已选中的 ${ids.length} 项文件批量设置自毁有效期。到期后将统一执行物理级安全擦除。`,
+    initialExpiresAt: null,
+    onSubmit: async (selectedTs) => {
+      await invoke('set_entries_expiration', { ids, expiresAt: selectedTs });
+      state.entries = await invoke('list_entries');
+      closeModal();
+      showToast(selectedTs ? `已为 ${ids.length} 项设定自毁：${formatDate(selectedTs)}` : `已为 ${ids.length} 项取消自毁`);
+      render();
+    }
+  });
 }
 
 // ---- 🎭 胁迫密码与伪装空间设置 ----
@@ -4501,6 +4594,7 @@ document.addEventListener('click', e => {
     else if (action === 'health-check') { hideGearMenu(); showHealthCheckModal(); }
     else if (action === 'storage-analysis') { hideGearMenu(); showStorageAnalysisModal(); }
     else if (action === 'zk-backup') { hideGearMenu(); showZeroKnowledgeBackupModal(); }
+    else if (action === 'watch-folder') { hideGearMenu(); showWatchFolderModal(); }
     else if (action === 'audit-logs') { hideGearMenu(); showAuditLogsModal(); }
     else if (action === 'toggle-privacy-blur') {
       state.privacyBlurEnabled = !state.privacyBlurEnabled;
@@ -4831,6 +4925,8 @@ async function setTrashRetentionDays(days) {
   } catch (e) { showError('设置失败: ' + e); }
 }
 
+let lastPreviewSpaceClosedAt = 0;
+
 // ---- Modals ----
 function showModal(contentEl) {
   closeModal();
@@ -4987,7 +5083,16 @@ async function showStorageAnalysisModal() {
     modal.innerHTML = '';
     const scrollBox = el('div', { style: 'max-height:360px;overflow-y:auto;padding-right:4px;' });
 
-    scrollBox.appendChild(el('div', { style: 'font-weight:600;font-size:13px;margin-bottom:8px;' }, `分类占用（共 ${data.total_entries} 项 · ${formatSize(data.total_bytes)}）`));
+    const diskBytes = typeof data.total_disk_bytes === 'number' ? data.total_disk_bytes : 0;
+    const savedPct = (diskBytes > 0 && data.total_bytes > diskBytes)
+      ? Math.round((1 - diskBytes / data.total_bytes) * 100)
+      : 0;
+    const compSummary = diskBytes > 0
+      ? (savedPct >= 2
+          ? ` · 密文磁盘 ${formatSize(diskBytes)}（智能压缩节省 ${savedPct}%）`
+          : ` · 密文磁盘 ${formatSize(diskBytes)}`)
+      : '';
+    scrollBox.appendChild(el('div', { style: 'font-weight:600;font-size:13px;margin-bottom:8px;' }, `分类占用（共 ${data.total_entries} 项 · ${formatSize(data.total_bytes)}${compSummary}）`));
     const maxBytes = Math.max(1, data.total_bytes);
     data.categories.forEach(c => {
       const pct = Math.max(2, Math.round((c.bytes / maxBytes) * 100));
@@ -5151,7 +5256,39 @@ async function showZeroKnowledgeBackupModal() {
     const statusLine = el('div', { style: 'font-size:12px;color:var(--text-secondary);margin-top:8px;' },
       cfg.last_backup_at ? `上次同步时间：${formatDate(cfg.last_backup_at)}` : '尚未执行过增量备份同步'
     );
+    const verifyReportBox = el('div', { id: 'backupVerifyReport', style: 'margin-top:10px;' });
     const errDiv = el('div', { class: 'error-text' });
+
+    const renderBackupVerifyReport = (rep) => {
+      verifyReportBox.innerHTML = '';
+      const totalMissing = (rep.missing_blobs || 0) + (rep.missing_thumbs || 0);
+      const totalCorrupt = (rep.corrupted_blobs || 0) + (rep.corrupted_thumbs || 0);
+      const box = el('div', {
+        style: `padding:10px 12px;border-radius:10px;border:1px solid ${rep.valid ? 'rgba(52,199,89,0.35)' : 'rgba(255,59,48,0.4)'};background:${rep.valid ? 'rgba(52,199,89,0.08)' : 'rgba(255,59,48,0.08)'};font-size:12px;line-height:1.55;`
+      });
+      box.appendChild(el('div', {
+        style: `font-weight:600;display:flex;align-items:center;gap:6px;color:${rep.valid ? '#248A3D' : '#D70015'};margin-bottom:4px;`
+      }, [
+        el('span', { html: sfIcon(rep.valid ? 'check-circle' : 'shield', 14, 2), style: 'display:inline-flex;' }),
+        el('span', {}, rep.valid
+          ? `校验通过：${rep.ok_blobs} / ${rep.checked_blobs} 个密文块 AES-GCM 标签完好`
+          : `校验发现异常：损坏 ${totalCorrupt}，缺失 ${totalMissing}`)
+      ]));
+      const detailParts = [
+        `完好 ${rep.ok_blobs}/${rep.checked_blobs}`,
+        `孤立冗余 ${rep.orphan_blobs || 0}`,
+        `本地待同步 ${rep.pending_sync_count || 0}`
+      ];
+      box.appendChild(el('div', { style: 'color:var(--text-secondary);font-variant-numeric:tabular-nums;' },
+        `${detailParts.join(' · ')} · 校验于 ${formatDate(rep.verified_at)}`
+      ));
+      if (Array.isArray(rep.errors) && rep.errors.length > 0) {
+        const errList = el('ul', { style: 'margin:6px 0 0 16px;padding:0;color:#D70015;font-size:11.5px;max-height:110px;overflow-y:auto;' });
+        rep.errors.slice(0, 10).forEach(msg => errList.appendChild(el('li', {}, msg)));
+        box.appendChild(errList);
+      }
+      verifyReportBox.appendChild(box);
+    };
 
     const saveOnly = async () => {
       errDiv.textContent = '';
@@ -5179,20 +5316,43 @@ async function showZeroKnowledgeBackupModal() {
       }
     };
 
+    const verifyBtn = el('button', {
+      class: 'btn btn-outline',
+      id: 'verifyBackupBtn',
+      style: 'width:auto;padding:8px 12px;'
+    }, '校验完整性');
+    verifyBtn.addEventListener('click', async () => {
+      errDiv.textContent = '';
+      const dir = dirInput.value.trim() || cfg.target_dir || null;
+      if (!dir) { errDiv.textContent = '请先选择或输入要校验的备份目录'; return; }
+      setButtonLoading(verifyBtn, true, '校验中…', '校验完整性');
+      try {
+        const rep = await invoke('verify_zero_knowledge_backup', { targetDir: dir });
+        renderBackupVerifyReport(rep);
+        showToast(rep.valid ? `备份校验通过（${rep.ok_blobs}/${rep.checked_blobs} 完好）` : '备份校验发现异常，请查看详情');
+      } catch (e) {
+        errDiv.textContent = String(e);
+      } finally {
+        setButtonLoading(verifyBtn, false, '', '校验完整性');
+      }
+    });
+
     modal.append(
       modalTitle('密文增量自动备份', 'cloud'),
       el('div', { class: 'modal-desc' }, '目标目录内仅保留经 AES-256-GCM 加密的密文块与加密索引，可放心存放在 iCloud Drive / OneDrive / U 盘中，无需担心云盘泄密。'),
       el('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:10px;' }, [dirInput, pickBtn]),
       el('label', { class: 'form-checkbox' }, [autoCb, ' 正常锁定保险箱时自动静默增量同步']),
       statusLine,
+      verifyReportBox,
       errDiv,
-      el('div', { class: 'modal-actions', style: 'margin-top:16px;' }, [
+      el('div', { class: 'modal-actions', style: 'margin-top:16px;flex-wrap:wrap;' }, [
         el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭'),
         el('button', {
           class: 'btn btn-outline',
           style: 'width:auto;padding:8px 12px;',
           onclick: () => restoreZeroKnowledgeBackupAction(dirInput.value.trim() || null)
         }, '从目录恢复…'),
+        verifyBtn,
         el('button', { class: 'btn btn-outline', style: 'width:auto;padding:8px 14px;', onclick: saveOnly }, '仅保存配置'),
         el('button', { class: 'btn btn-primary', style: 'width:auto;padding:8px 16px;', onclick: runSyncNow }, '立即增量同步')
       ])
@@ -5201,6 +5361,139 @@ async function showZeroKnowledgeBackupModal() {
     modal.innerHTML = '';
     modal.append(
       modalTitle('密文增量自动备份', 'cloud'),
+      el('div', { class: 'error-text' }, '加载失败: ' + e),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+async function showWatchFolderModal() {
+  const modal = el('div', { class: 'modal', style: 'max-width: 540px; width: 92%;' }, [
+    modalTitle('安全投递箱（热文件夹）', 'folder'),
+    el('div', { style: 'padding:16px 0;color:var(--text-secondary);text-align:center;' }, '正在读取投递箱配置…')
+  ]);
+  showModal(modal);
+
+  try {
+    const cfg = await invoke('get_watch_folder_config');
+    modal.innerHTML = '';
+
+    if (cfg.is_duress_mode) {
+      modal.append(
+        modalTitle('安全投递箱（热文件夹）', 'folder'),
+        el('div', { class: 'modal-desc' }, '当前处于伪装空间模式，安全投递箱后台自动导入已暂停。'),
+        el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+      );
+      return;
+    }
+
+    const dirInput = el('input', {
+      class: 'form-input',
+      id: 'watchFolderPathInput',
+      style: 'flex:1;margin-bottom:0;',
+      value: cfg.folder_path || '',
+      placeholder: '选择任意本地文件夹作为自动加密投递入口'
+    });
+    const pickBtn = el('button', {
+      class: 'btn btn-outline',
+      style: 'width:auto;padding:8px 12px;',
+      onclick: async () => {
+        const picked = await invoke('pick_paths', { directory: true, multiple: false }).catch(() => null);
+        if (picked && picked.length > 0) dirInput.value = picked[0];
+      }
+    }, '选择目录…');
+
+    const enableCb = el('input', { type: 'checkbox', id: 'watchFolderEnableCb' });
+    enableCb.checked = !!cfg.enabled;
+
+    const targetSelect = el('select', { class: 'form-input', id: 'watchTargetFolderSelect', style: 'margin-bottom:8px;' });
+    targetSelect.appendChild(el('option', { value: '' }, '全部文件根目录'));
+    const vdirs = state.entries.filter(e => e.kind === 'vdir' && !e.is_deleted);
+    for (const v of vdirs) {
+      const pLabel = getEntryPathLabel(v);
+      const display = pLabel ? `${pLabel} / ${v.name}` : v.name;
+      targetSelect.appendChild(el('option', { value: v.id }, display));
+    }
+    targetSelect.value = cfg.target_folder_id || '';
+
+    const statusLine = el('div', { style: 'font-size:12px;color:var(--text-secondary);margin-top:4px;' },
+      cfg.last_scan_at ? `上次自动导入：${formatDate(cfg.last_scan_at)}` : '将任意文件拖入该目录后，保险箱将在解锁态自动完成加密入库并移入废纸篓或安全粉碎'
+    );
+    const scanReportLine = el('div', { id: 'watchFolderScanStatus', style: 'font-size:12px;color:var(--text-secondary);margin-top:6px;' });
+    const errDiv = el('div', { class: 'error-text' });
+
+    const saveConfig = async () => {
+      errDiv.textContent = '';
+      const updated = await invoke('set_watch_folder_config', {
+        enabled: !!enableCb.checked,
+        folderPath: dirInput.value.trim() || null,
+        targetFolderId: targetSelect.value || null
+      });
+      return updated;
+    };
+
+    const saveBtn = el('button', {
+      class: 'btn btn-primary',
+      style: 'width:auto;padding:8px 16px;',
+      onclick: async () => {
+        try {
+          const updated = await saveConfig();
+          showToast(updated.enabled ? '安全投递箱已开启监控' : '安全投递箱配置已保存');
+          closeModal();
+        } catch (e) {
+          errDiv.textContent = String(e);
+        }
+      }
+    }, '保存设置');
+
+    const scanNowBtn = el('button', {
+      class: 'btn btn-outline',
+      id: 'watchScanNowBtn',
+      style: 'width:auto;padding:8px 14px;'
+    }, '立即扫描导入');
+    scanNowBtn.addEventListener('click', async () => {
+      errDiv.textContent = '';
+      const dir = dirInput.value.trim();
+      if (!dir) { errDiv.textContent = '请先选择要扫描的投递箱文件夹'; return; }
+      setButtonLoading(scanNowBtn, true, '扫描中…', '立即扫描导入');
+      try {
+        await invoke('set_watch_folder_config', {
+          enabled: !!enableCb.checked,
+          folderPath: dir,
+          targetFolderId: targetSelect.value || null
+        });
+        const res = await invoke('scan_watch_folder_now');
+        state.entries = await invoke('list_entries');
+        if (state.screen === 'main') render();
+        scanReportLine.textContent = `扫描完毕：共发现 ${res.scanned_files} 项，新加密导入 ${res.imported_count} 项，忽略临时/隐藏文件 ${res.skipped_ignored} 项`;
+        showToast(res.imported_count > 0 ? `成功加密导入 ${res.imported_count} 项文件` : '投递箱内暂无待导入的新文件');
+      } catch (e) {
+        errDiv.textContent = String(e);
+      } finally {
+        setButtonLoading(scanNowBtn, false, '', '立即扫描导入');
+      }
+    });
+
+    modal.append(
+      modalTitle('安全投递箱（热文件夹）', 'folder'),
+      el('div', { class: 'modal-desc' }, '开启后将每隔 3 秒检测投递目录，连续两次确认写入完成（自动跳过 .crdownload/.part 等下载中文件）后立即加密入库，无需手动拖拽。'),
+      el('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:10px;' }, [dirInput, pickBtn]),
+      el('div', { style: 'font-size:12px;color:var(--text-secondary);margin-bottom:4px;' }, '导入后的目标库内文件夹：'),
+      targetSelect,
+      el('label', { class: 'form-checkbox', style: 'margin-bottom:6px;' }, [enableCb, ' 解锁保险箱期间自动监控并加密入库']),
+      statusLine,
+      scanReportLine,
+      errDiv,
+      el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+        el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭'),
+        scanNowBtn,
+        saveBtn
+      ])
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      modalTitle('安全投递箱（热文件夹）', 'folder'),
       el('div', { class: 'error-text' }, '加载失败: ' + e),
       el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
     );
@@ -5231,6 +5524,7 @@ async function showAuditLogsModal() {
         backup: '增量备份',
         cross_move: '跨库迁移',
         exif_strip: 'EXIF脱敏',
+        watch_import: '投递箱导入',
         audit_cleared: '日志清理'
       };
       logs.forEach(l => {
@@ -5376,63 +5670,153 @@ async function init() {
   initDragDropListener();
   initAutoLockListener();
   initAutoSaveListener();
+  initWatchFolderListener();
   initOperationProgressListener();
+}
+
+function computeGridColumnCount() {
+  const grid = $('.grid-container');
+  if (!grid || !grid.children || grid.children.length === 0) return 1;
+  const cards = Array.from(grid.children);
+  if (cards.length >= 2 && typeof cards[0].getBoundingClientRect === 'function') {
+    const top0 = Math.round(cards[0].getBoundingClientRect().top);
+    let cols = 0;
+    for (const c of cards) {
+      if (Math.round(c.getBoundingClientRect().top) <= top0 + 4) cols++;
+      else break;
+    }
+    if (cols >= 1) return cols;
+  }
+  const width = grid.clientWidth || (grid.parentNode && grid.parentNode.clientWidth) || 720;
+  return Math.max(1, Math.floor((width + 12) / 168));
+}
+
+function selectSingleEntryByIndex(idx) {
+  if (!Array.isArray(state.filteredEntries) || idx < 0 || idx >= state.filteredEntries.length) return;
+  const target = state.filteredEntries[idx];
+  if (!target) return;
+  state.selectedIds.clear();
+  state.selectedIds.add(target.id);
+  const lc = $('#listContainer');
+  if (lc && state.viewMode !== 'grid' && state.filteredEntries.length > 35) {
+    const clientH = lc.clientHeight || 500;
+    const itemTop = idx * VIRTUAL_ROW_HEIGHT;
+    const itemBottom = itemTop + VIRTUAL_ROW_HEIGHT;
+    if (itemTop < lc.scrollTop) {
+      lc.scrollTop = itemTop;
+      if (typeof lc.onscroll === 'function') lc.onscroll();
+    } else if (itemBottom > lc.scrollTop + clientH) {
+      lc.scrollTop = itemBottom - clientH;
+      if (typeof lc.onscroll === 'function') lc.onscroll();
+    }
+  }
+  let matchedEl = null;
+  $$('.file-item, .grid-card').forEach(node => {
+    const match = node.dataset.id === target.id;
+    node.classList.toggle('selected', match);
+    if (match) matchedEl = node;
+  });
+  if (matchedEl && typeof matchedEl.scrollIntoView === 'function') {
+    matchedEl.scrollIntoView({ block: 'nearest' });
+  }
+  updateCountLabel();
 }
 
 // Keyboard shortcuts
 document.addEventListener('keydown', e => {
+  const modalActive = state.modalOpen || !!$('.modal-overlay');
   if (e.key === 'Escape') {
     hideAllMenus();
-    if (state.modalOpen) closeModal();
+    if (modalActive) {
+      closeModal();
+      document.querySelectorAll('.modal-overlay').forEach(o => o.remove());
+    }
+    return;
   }
+  const keyLower = (e.key || '').toLowerCase();
+  const activeTag = (document.activeElement && document.activeElement.tagName) || '';
+  const inTextField = ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag);
+
   // Cmd/Ctrl+Shift+L for Boss Key (Panic Lock)
-  if ((e.metaKey || e.ctrlKey) && e.shiftKey && (e.key === 'L' || e.key === 'l')) {
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && keyLower === 'l') {
     e.preventDefault();
     doPanicLock();
     return;
   }
   // Cmd/Ctrl+L to lock
-  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && (e.key === 'l' || e.key === 'L') && state.screen === 'main') {
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && keyLower === 'l' && state.screen === 'main') {
     e.preventDefault();
     doLock();
+    return;
   }
   // Cmd/Ctrl+F to search
-  if ((e.metaKey || e.ctrlKey) && e.key === 'f' && state.screen === 'main') {
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && keyLower === 'f' && state.screen === 'main') {
     e.preventDefault();
     const s = $('.search-input');
     if (s) { s.focus(); s.select(); }
+    return;
   }
-  // Cmd/Ctrl+A to select all (only when not editing an input)
-  if ((e.metaKey || e.ctrlKey) && e.key === 'a' && state.screen === 'main') {
-    if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+  // Cmd/Ctrl+A to select all (only when not editing an input or modal)
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && keyLower === 'a' && state.screen === 'main') {
+    if (inTextField || modalActive) return;
     e.preventDefault();
     state.multiSelectMode = true;
     state.filteredEntries.forEach(item => state.selectedIds.add(item.id));
     render();
+    return;
   }
+  if (state.screen !== 'main' || modalActive || inTextField) return;
+
   // F2 to rename selected file
-  if (e.key === 'F2' && state.screen === 'main') {
-    if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
-    if (state.selectedIds.size === 1 && !state.modalOpen) {
+  if (e.key === 'F2') {
+    if (state.selectedIds.size === 1) {
       e.preventDefault();
       const id = Array.from(state.selectedIds)[0];
       const entry = state.entries.find(x => x.id === id);
       if (entry) showRenameModal(entry);
     }
+    return;
   }
-  // Space to preview/open selected file (macOS Quick Look shortcut)
-  if (e.key === ' ' && state.screen === 'main') {
-    if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+  // Space to toggle macOS Quick Look preview
+  if (e.key === ' ') {
+    if (Date.now() - lastPreviewSpaceClosedAt < 80) return;
     if (state.selectedIds.size === 1) {
       e.preventDefault();
       const id = Array.from(state.selectedIds)[0];
-      openEntry(id);
+      const entry = state.entries.find(x => x.id === id);
+      if (entry) previewOrOpenEntry(entry);
     }
+    return;
+  }
+  // Arrow keys for Finder-style selection navigation
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    const items = state.filteredEntries;
+    if (!items || items.length === 0) return;
+    const isGrid = state.currentTab !== 'trash' && state.viewMode === 'grid';
+    if (!isGrid && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
+    e.preventDefault();
+    const cols = isGrid ? computeGridColumnCount() : 1;
+    let delta = 0;
+    if (e.key === 'ArrowLeft') delta = -1;
+    else if (e.key === 'ArrowRight') delta = 1;
+    else if (e.key === 'ArrowUp') delta = -cols;
+    else if (e.key === 'ArrowDown') delta = cols;
+
+    let curIdx = -1;
+    if (state.selectedIds.size > 0) {
+      const selectedArr = Array.from(state.selectedIds);
+      const lastId = selectedArr[selectedArr.length - 1];
+      curIdx = items.findIndex(x => x.id === lastId);
+    }
+    const nextIdx = curIdx === -1
+      ? (delta < 0 ? items.length - 1 : 0)
+      : Math.max(0, Math.min(items.length - 1, curIdx + delta));
+    selectSingleEntryByIndex(nextIdx);
+    return;
   }
   // Delete / Backspace to delete selected
-  if ((e.key === 'Delete' || e.key === 'Backspace') && state.screen === 'main') {
-    if (['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
-    if (state.selectedIds.size > 0 && !state.modalOpen) {
+  if (e.key === 'Delete' || e.key === 'Backspace') {
+    if (state.selectedIds.size > 0) {
       e.preventDefault();
       if (state.selectedIds.size === 1) {
         const id = Array.from(state.selectedIds)[0];
