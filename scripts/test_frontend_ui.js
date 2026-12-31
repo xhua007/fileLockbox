@@ -609,6 +609,29 @@ async function runTests() {
     assert(listEl, '应存在 #listContainer');
     assert(h.doc.querySelector('.sidebar-top-drag[data-tauri-drag-region]'), '主界面边栏顶部应支持 Tauri 原生拖拽');
     assert(h.doc.querySelector('.topbar[data-tauri-drag-region]'), '主界面顶栏应支持 Tauri 原生拖拽');
+    assert(h.doc.querySelector('.topbar-spacer[data-tauri-drag-region]'), '主界面顶栏应包含弹性可拖拽留白');
+    assert(h.doc.querySelectorAll('.topbar .toolbar-sep').length >= 3, 'Finder 顶栏应通过竖分割线分隔功能组');
+    assert(h.doc.querySelector('#sortBtn') && h.doc.querySelector('#lockBtn') && h.doc.querySelector('#lockMoreBtn'), '顶栏应渲染排序菜单按钮与分组锁定按钮');
+    assert(h.doc.querySelector('#gearBtn') && h.doc.querySelector('#addBtn') && h.doc.querySelector('#webdavBtn') && h.doc.querySelector('#countLabel'), '顶栏核心锚点 ID 应完整保留');
+    assert(h.doc.querySelectorAll('.topbar button').every(b => !(b.style.cssText || '').includes('danger') && !(b.getAttribute('title') || '').includes('紧急防窥')), '顶栏常态下不应保留突兀的大红色紧急锁屏按钮');
+
+    // 验证排序下拉菜单切换 sortBy / sortAsc 与锁定菜单入口
+    h.doc.querySelector('#sortBtn').click();
+    const sortMenu = h.doc.querySelector('#sortMenu');
+    assert(sortMenu.classList.contains('visible'), '点击 #sortBtn 应展开排序菜单');
+    const sortItems = sortMenu.querySelectorAll('.dropdown-item');
+    assert.strictEqual(sortItems.length, 5, '排序菜单应包含 3 种字段与 2 种顺序选项');
+    sortItems[2].click(); // 按大小排序
+    h.flushTimers();
+    assert.strictEqual(s.sortBy, 'size', '点击按大小排序应更新 state.sortBy');
+    assert(!h.doc.querySelector('#sortMenu').classList.contains('visible'), '选中排序项后应关闭菜单');
+
+    h.doc.querySelector('#lockMoreBtn').click();
+    const lockMenu = h.doc.querySelector('#lockMenu');
+    assert(lockMenu.classList.contains('visible'), '点击锁定下拉箭头应展开更多锁定菜单');
+    assert(lockMenu.textContent.includes('紧急防窥锁屏'), '更多锁定菜单应收纳紧急防窥锁屏入口');
+    h.sandbox.hideAllMenus();
+
     const rows = listEl.querySelectorAll('.file-item');
     assert.strictEqual(rows.length, 2, '根目录列表只应渲染 2 个直接子项（v1 与 f1），过滤掉子目录文件与回收站条目');
     assert(rows.some(r => r.dataset.id === 'v1') && rows.some(r => r.dataset.id === 'f1'), '渲染的条目 ID 应准确');

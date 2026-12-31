@@ -114,6 +114,7 @@ const SF_ICON_PATHS = {
   list: '<path d="M8.5 6.8h11M8.5 12h11M8.5 17.2h11M4.5 6.8h.5M4.5 12h.5M4.5 17.2h.5"/>',
   grid: '<rect x="4" y="4" width="6.8" height="6.8" rx="1.6"/><rect x="13.2" y="4" width="6.8" height="6.8" rx="1.6"/><rect x="4" y="13.2" width="6.8" height="6.8" rx="1.6"/><rect x="13.2" y="13.2" width="6.8" height="6.8" rx="1.6"/>',
   'arrow-left': '<path d="M15 5.5L8.5 12l6.5 6.5"/>',
+  'arrow-up-down': '<path d="M7.5 17.5V6.5M4.5 9.5L7.5 6.5l3 3"/><path d="M16.5 6.5v11M13.5 14.5l3 3 3-3"/>',
   'sort-asc': '<path d="M12 18V6M7.5 10.5L12 6l4.5 4.5"/>',
   'sort-desc': '<path d="M12 6v12M7.5 13.5L12 18l4.5-1.5" style="display:none"/><path d="M12 6v12M7.5 13.5L12 18l4.5-4.5"/>',
   eye: '<path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.6"/>',
@@ -1303,35 +1304,17 @@ function renderMain() {
       }
     }, 120);
   });
-  const center = el('div', { class: 'topbar-center', 'data-tauri-drag-region': '' }, [
+  const spacer = el('div', { class: 'topbar-spacer', 'data-tauri-drag-region': '' });
+
+  const rightItems = [
     el('div', { class: 'search-box' }, [
       el('span', { class: 'search-icon', html: sfIcon('search', 14, 1.9) }),
       searchInput
-    ])
-  ]);
-
-  const rightItems = [];
+    ]),
+    el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' })
+  ];
+  const sortLabelMap = { category: '分类', time: '时间', size: '大小' };
   if (!isTrash && totalCount > 0) {
-    const sortSeg = el('div', { class: 'seg-group' });
-    for (const [key, label] of [['category', '分类'], ['time', '时间'], ['size', '大小']]) {
-      sortSeg.appendChild(el('button', {
-        class: 'seg-btn' + (state.sortBy === key ? ' active' : ''),
-        onclick: () => {
-          if (state.sortBy === key) state.sortAsc = !state.sortAsc;
-          else { state.sortBy = key; state.sortAsc = false; }
-          render();
-        }
-      }, label));
-    }
-    rightItems.push(sortSeg);
-    rightItems.push(el('button', {
-      class: 'icon-btn',
-      title: state.sortAsc ? '升序' : '降序',
-      style: 'width:26px;height:26px;',
-      html: sfIcon(state.sortAsc ? 'sort-asc' : 'sort-desc', 14, 2),
-      onclick: () => { state.sortAsc = !state.sortAsc; render(); }
-    }));
-
     const viewSeg = el('div', { class: 'seg-group' });
     for (const [vKey, vIcon, vTitle] of [
       ['list', 'list', '经典详情列表视图'],
@@ -1340,7 +1323,6 @@ function renderMain() {
       viewSeg.appendChild(el('button', {
         class: 'seg-btn' + (state.viewMode === vKey ? ' active' : ''),
         title: vTitle,
-        style: 'padding: 4px 8px; display: inline-flex; align-items: center;',
         html: sfIcon(vIcon, 14, 1.9),
         onclick: () => {
           state.viewMode = vKey;
@@ -1350,6 +1332,17 @@ function renderMain() {
       }));
     }
     rightItems.push(viewSeg);
+
+    const sortBtn = el('button', {
+      id: 'sortBtn',
+      class: 'toolbar-sort-btn',
+      title: `排序：按${sortLabelMap[state.sortBy] || '时间'}${state.sortAsc ? '升序' : '降序'}`,
+      onclick: e => toggleSortMenu(e)
+    }, [
+      el('span', { html: sfIcon('arrow-up-down', 14, 1.85), style: 'display:inline-flex;' }),
+      el('span', { class: 'arrow', html: CHEVRON_DOWN_SVG })
+    ]);
+    rightItems.push(sortBtn, el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }));
   }
 
   if (!isTrash) {
@@ -1365,16 +1358,17 @@ function renderMain() {
       title: '添加文件或文件夹',
       onclick: e => toggleAddMenu(e)
     }, [
-      el('span', { html: sfIcon('plus', 13, 2.3), style: 'display:inline-flex;' }),
+      el('span', { html: sfIcon('plus', 13, 2.2), style: 'display:inline-flex;' }),
       el('span', {}, '添加'),
       el('span', { class: 'arrow', html: CHEVRON_DOWN_SVG })
     ]));
+    rightItems.push(el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }));
   } else if (trashCount > 0) {
     rightItems.push(el('button', {
-      class: 'btn btn-outline',
-      style: 'color: var(--danger); font-size: 12px; padding: 4px 10px;',
+      class: 'btn btn-outline toolbar-danger-btn',
       onclick: emptyTrashAction
     }, '清空回收站'));
+    rightItems.push(el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }));
   }
 
   const multiBtn = el('button', {
@@ -1402,25 +1396,35 @@ function renderMain() {
     html: sfIcon('gear', 16, 1.8),
     onclick: e => toggleGearMenu(e)
   });
-  const panicBtnEl = el('button', {
-    class: 'icon-btn',
-    title: '紧急防窥锁屏 (Boss Key: Cmd/Ctrl+Shift+L)，隐藏窗口并立即清空内存主密钥',
-    style: 'color: var(--danger);',
-    html: sfIcon('bolt', 16, 1.9),
-    onclick: doPanicLock
-  });
-  const lockBtnEl = el('button', {
-    class: 'lock-btn',
-    style: 'display:inline-flex;align-items:center;gap:5px;',
-    onclick: doLock
-  }, [
-    el('span', { html: sfIcon('lock', 13, 2), style: 'display:inline-flex;' }),
-    el('span', {}, '锁定')
+  const lockSplit = el('div', { class: 'lock-split' }, [
+    el('button', {
+      id: 'lockBtn',
+      class: 'lock-btn',
+      title: '锁定保险箱',
+      onclick: doLock
+    }, [
+      el('span', { html: sfIcon('lock', 13, 2), style: 'display:inline-flex;' }),
+      el('span', {}, '锁定')
+    ]),
+    el('div', { class: 'lock-split-sep', 'aria-hidden': 'true' }),
+    el('button', {
+      id: 'lockMoreBtn',
+      class: 'lock-more-btn',
+      title: '更多锁定选项',
+      html: CHEVRON_DOWN_SVG,
+      onclick: e => toggleLockMenu(e)
+    })
   ]);
-  rightItems.push(multiBtn, webdavBtn, gearBtn, panicBtnEl, lockBtnEl);
+  rightItems.push(
+    multiBtn,
+    webdavBtn,
+    gearBtn,
+    el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }),
+    lockSplit
+  );
 
   const right = el('div', { class: 'topbar-right', 'data-tauri-drag-region': '' }, rightItems);
-  topbar.append(left, center, right);
+  topbar.append(left, spacer, right);
 
   // Action bar
   const actionBar = el('div', {
@@ -4228,12 +4232,143 @@ function showContextMenu(x, y) {
 }
 function hideContextMenu() { $('#contextMenu').classList.remove('visible'); }
 
+function hideSortMenu() {
+  const m = $('#sortMenu');
+  if (m) m.classList.remove('visible');
+  const sb = $('#sortBtn');
+  if (sb) sb.classList.remove('open');
+}
+
+function hideLockMenu() {
+  const m = $('#lockMenu');
+  if (m) m.classList.remove('visible');
+  const lb = $('#lockMoreBtn');
+  if (lb) lb.classList.remove('open');
+}
+
 function hideAllMenus() {
   hideContextMenu();
   const gm = $('#gearMenu');
   if (gm) gm.classList.remove('visible');
   hideAddMenu();
   hideVaultMenu();
+  hideSortMenu();
+  hideLockMenu();
+}
+
+function openAnchoredMenu(menuId, anchorBtn, { align = 'right', populate = null } = {}) {
+  const menu = $(menuId);
+  if (!menu) return;
+  if (menu.classList.contains('visible')) {
+    hideAllMenus();
+    return;
+  }
+  hideAllMenus();
+  if (typeof populate === 'function') populate(menu);
+  if (anchorBtn) anchorBtn.classList.add('open');
+  menu.classList.add('visible');
+  const fallbackRect = { left: 20, right: 220, top: 10, bottom: 40, width: 120, height: 28 };
+  const rect = anchorBtn && typeof anchorBtn.getBoundingClientRect === 'function' ? anchorBtn.getBoundingClientRect() : fallbackRect;
+  const menuRect = typeof menu.getBoundingClientRect === 'function' ? menu.getBoundingClientRect() : { width: 184, height: 180 };
+  let x = align === 'left' ? rect.left : (rect.right - menuRect.width);
+  if (x + menuRect.width > window.innerWidth - 8) x = window.innerWidth - menuRect.width - 8;
+  if (x < 8) x = 8;
+  let y = rect.bottom + 6;
+  if (y + menuRect.height > window.innerHeight - 8) y = Math.max(8, rect.top - menuRect.height - 6);
+  menu.style.left = x + 'px';
+  menu.style.top = y + 'px';
+}
+
+function buildMenuOptionItem(label, { active = false, showCheck = true, iconName = null, danger = false, onClick = null } = {}) {
+  const leftNodes = [];
+  if (showCheck) {
+    leftNodes.push(el('span', { class: 'menu-check' + (active ? ' visible' : '') }, '✓'));
+  }
+  if (iconName) {
+    leftNodes.push(el('span', { class: 'menu-item-icon', html: sfIcon(iconName, 14, 1.8) }));
+  }
+  leftNodes.push(el('span', {}, label));
+  return el('div', {
+    class: 'dropdown-item' + (active ? ' active' : '') + (danger ? ' danger' : ''),
+    onclick: onClick
+  }, [
+    el('span', { style: 'display:flex;align-items:center;gap:7px;' }, leftNodes)
+  ]);
+}
+
+function toggleSortMenu(e) {
+  if (e) {
+    e.stopPropagation();
+    e.preventDefault();
+  }
+  const btn = e ? (e.currentTarget || e.target.closest('#sortBtn')) : $('#sortBtn');
+  openAnchoredMenu('#sortMenu', btn, {
+    align: 'right',
+    populate: (menu) => {
+      menu.innerHTML = '';
+      for (const [key, label] of [['time', '按时间排序'], ['category', '按分类排序'], ['size', '按大小排序']]) {
+        menu.appendChild(buildMenuOptionItem(label, {
+          active: state.sortBy === key,
+          onClick: () => {
+            state.sortBy = key;
+            hideAllMenus();
+            render();
+          }
+        }));
+      }
+      menu.appendChild(el('div', { class: 'menu-sep' }));
+      menu.appendChild(buildMenuOptionItem('降序排列', {
+        active: !state.sortAsc,
+        iconName: 'sort-desc',
+        onClick: () => {
+          state.sortAsc = false;
+          hideAllMenus();
+          render();
+        }
+      }));
+      menu.appendChild(buildMenuOptionItem('升序排列', {
+        active: !!state.sortAsc,
+        iconName: 'sort-asc',
+        onClick: () => {
+          state.sortAsc = true;
+          hideAllMenus();
+          render();
+        }
+      }));
+    }
+  });
+}
+
+function toggleLockMenu(e) {
+  if (e) {
+    e.stopPropagation();
+    e.preventDefault();
+  }
+  const btn = e ? (e.currentTarget || e.target.closest('#lockMoreBtn')) : $('#lockMoreBtn');
+  openAnchoredMenu('#lockMenu', btn, {
+    align: 'right',
+    populate: (menu) => {
+      menu.innerHTML = '';
+      menu.appendChild(buildMenuOptionItem('锁定保险箱', {
+        showCheck: false,
+        iconName: 'lock',
+        onClick: () => {
+          hideAllMenus();
+          doLock();
+        }
+      }));
+      menu.appendChild(el('div', { class: 'menu-sep' }));
+      menu.appendChild(buildMenuOptionItem('紧急防窥锁屏 (⌘⇧L)', {
+        showCheck: false,
+        iconName: 'bolt',
+        danger: true,
+        onClick: () => {
+          hideAllMenus();
+          doPanicLock();
+        }
+      }));
+    }
+  });
 }
 
 document.addEventListener('click', e => {
@@ -4403,6 +4538,8 @@ document.addEventListener('click', e => {
     return;
   }
   if (!e.target.closest('#gearMenu') && !e.target.closest('#gearBtn')) hideGearMenu();
+  if (!e.target.closest('#sortMenu') && !e.target.closest('#sortBtn')) hideSortMenu();
+  if (!e.target.closest('#lockMenu') && !e.target.closest('#lockMoreBtn')) hideLockMenu();
 });
 
 // ---- Add menu ----
@@ -4627,6 +4764,7 @@ function toggleGearMenu(e) {
   }
   const menu = $('#gearMenu');
   if (menu.classList.contains('visible')) { hideGearMenu(); return; }
+  hideAllMenus();
   const btn = e ? (e.currentTarget || e.target) : $('#gearBtn');
   const rect = btn.getBoundingClientRect();
   menu.classList.add('visible');
