@@ -1146,7 +1146,6 @@ function renderMain() {
   const totalCount = state.entries.length;
   const selectedCount = state.selectedIds.size;
   const activeEntries = state.entries.filter(e => !e.is_deleted);
-  const activeCount = activeEntries.length;
   const trashCount = state.entries.filter(e => !!e.is_deleted).length;
   const isTrash = state.currentTab === 'trash';
 
@@ -1169,8 +1168,10 @@ function renderMain() {
   const sidebarScroll = el('div', { class: 'sidebar-scroll' });
   sidebarScroll.appendChild(el('div', { class: 'sidebar-section-label' }, '资料库'));
 
+  const activeFilesCount = activeEntries.filter(e => e.kind !== 'vdir' && e.kind !== 'folder').length;
+  const activeFoldersCount = activeEntries.filter(e => e.kind === 'vdir').length;
   const categoryDefs = [
-    ['all', 'files', '全部文件', activeCount],
+    ['all', 'files', '全部文件', activeFilesCount],
     ['note', 'note', '机密便签', activeEntries.filter(e => matchesFilterType(e, 'note')).length],
     ['image', 'photo', '图片', activeEntries.filter(e => matchesFilterType(e, 'image')).length],
     ['document', 'doc', '文档', activeEntries.filter(e => matchesFilterType(e, 'document')).length],
@@ -1186,6 +1187,7 @@ function renderMain() {
       onclick: () => {
         state.currentTab = 'files';
         state.filterType = key;
+        state.currentFolderId = null;
         if (key === 'all') state.filterTag = '';
         state.selectedIds.clear();
         render();
@@ -1221,6 +1223,7 @@ function renderMain() {
         onclick: () => {
           state.currentTab = 'files';
           state.filterTag = isTagActive ? '' : tag;
+          state.currentFolderId = null;
           state.selectedIds.clear();
           render();
         }
@@ -1292,6 +1295,12 @@ function renderMain() {
       const list = $('#listContainer');
       if (list) renderListInto(list);
       updateCountLabel();
+      const crumb = $('.breadcrumb-bar');
+      if (crumb) {
+        const hasVdir = state.entries.some(en => !en.is_deleted && en.kind === 'vdir');
+        const globalFiltered = (state.filterType && state.filterType !== 'all') || !!state.filterTag || !!state.searchQuery.trim();
+        crumb.style.display = (!isTrash && !globalFiltered && (state.currentFolderId || hasVdir)) ? '' : 'none';
+      }
     }, 120);
   });
   const center = el('div', { class: 'topbar-center', 'data-tauri-drag-region': '' }, [
@@ -1455,10 +1464,17 @@ function renderMain() {
   }
 
   const listContainer = el('div', { class: 'list-container', id: 'listContainer' });
-  let totalBytes = 0;
-  for (const e of state.entries) totalBytes += (e.size || 0);
+  let activeBytes = 0;
+  let trashBytes = 0;
+  for (const e of state.entries) {
+    if (e.is_deleted) trashBytes += (e.size || 0);
+    else activeBytes += (e.size || 0);
+  }
+  const statusLeftText = isTrash
+    ? `回收站共 ${trashCount} 项 · 占用 ${formatSize(trashBytes)}`
+    : `全库共 ${activeFilesCount} 个文件${activeFoldersCount > 0 ? ` · ${activeFoldersCount} 个文件夹` : ''} · 已用 ${formatSize(activeBytes)}`;
   const statusBar = el('div', { class: 'status-bar' }, [
-    el('span', {}, `${totalCount} 个项目 · 已用 ${formatSize(totalBytes)}`),
+    el('span', {}, statusLeftText),
     el('span', { style: 'opacity:0.75;' }, 'AES-256-GCM 本地离线加密')
   ]);
 
@@ -1480,12 +1496,14 @@ function renderMain() {
     ]));
   }
 
-  // 面包屑导航栏（处于库内子目录中时展示，或有文件夹结构时提供返回根目录/跨层拖放归类）
+  // 面包屑导航栏（仅在目录浏览态且存在文件夹上下文时展示；跨目录筛选/搜索时自动隐藏）
+  const hasVdirContext = !!(state.currentFolderId || state.entries.some(e => !e.is_deleted && e.kind === 'vdir'));
+  const hasGlobalFilter = !isTrash && ((state.filterType && state.filterType !== 'all') || !!state.filterTag || !!state.searchQuery.trim());
   const breadcrumbBar = el('div', {
     class: 'breadcrumb-bar',
-    style: (!isTrash && (state.currentFolderId || state.entries.some(e => !e.is_deleted && e.kind === 'vdir'))) ? '' : 'display:none;'
+    style: (!isTrash && !hasGlobalFilter && hasVdirContext) ? '' : 'display:none;'
   });
-  if (!isTrash && (state.currentFolderId || state.entries.some(e => !e.is_deleted && e.kind === 'vdir'))) {
+  if (!isTrash && hasVdirContext) {
     const chain = [];
     let curId = state.currentFolderId;
     while (curId) {
@@ -1580,14 +1598,25 @@ function updateCountLabel() {
   label.textContent = state.multiSelectMode && sel > 0 ? `已选 ${sel}/${total}` : `${isTrash ? '回收站 ' : '共 '}${total} 项`;
 }
 
+function openVirtualFolder(folderId) {
+  state.currentTab = 'files';
+  state.filterType = 'all';
+  state.filterTag = '';
+  state.searchQuery = '';
+  state.currentFolderId = folderId || null;
+  state.selectedIds.clear();
+  render();
+}
+
 function matchesFilterType(entry, filterType) {
   if (!filterType || filterType === 'all') return true;
-  if (filterType === 'note') return entry.kind === 'note';
+  if (entry.kind === 'vdir' || entry.kind === 'folder') return false;
   const cat = getCategory(entry);
+  if (filterType === 'note') return entry.kind === 'note' || cat === '便签';
   if (filterType === 'image') return cat === '图片';
   if (filterType === 'document') return cat === '文档';
   if (filterType === 'media') return cat === '视频' || cat === '音频';
-  if (filterType === 'other') return !['图片', '文档', '视频', '音频', '便签'].includes(cat);
+  if (filterType === 'other') return !['图片', '文档', '视频', '音频', '便签', '文件夹'].includes(cat);
   return true;
 }
 
@@ -1908,9 +1937,7 @@ function renderGridCard(entry, observer, thumbQueue) {
   });
   card.addEventListener('dblclick', () => {
     if (isVdir) {
-      state.currentFolderId = entry.id;
-      state.selectedIds.clear();
-      render();
+      openVirtualFolder(entry.id);
     } else if (isNote) {
       openNoteModal(entry);
     } else {
@@ -2011,11 +2038,7 @@ function renderFileItem(entry) {
     mkBtn(sfIcon('trash', 14), '彻底物理粉碎（不可恢复）', () => permanentlyDeleteEntry(entry), true);
   } else {
     if (isVdir) {
-      mkBtn(sfIcon('folder', 14), '打开虚拟文件夹', () => {
-        state.currentFolderId = entry.id;
-        state.selectedIds.clear();
-        render();
-      });
+      mkBtn(sfIcon('folder', 14), '打开虚拟文件夹', () => openVirtualFolder(entry.id));
       mkBtn(sfIcon('pencil', 14), '重命名', () => showRenameModal(entry));
     } else if (isNote) {
       mkBtn(sfIcon('pencil', 14), '查看与编辑便签', () => openNoteModal(entry));
@@ -2051,9 +2074,7 @@ function renderFileItem(entry) {
     if (e.target.closest('.file-actions') || e.target.closest('.file-checkbox')) return;
     if (isTrash) return;
     if (isVdir) {
-      state.currentFolderId = entry.id;
-      state.selectedIds.clear();
-      render();
+      openVirtualFolder(entry.id);
     } else if (isNote) {
       openNoteModal(entry);
     } else {

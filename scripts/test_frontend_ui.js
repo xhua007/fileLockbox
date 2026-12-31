@@ -709,13 +709,40 @@ async function runTests() {
     h.flushTimers();
     assert(h.doc.querySelector('#listContainer .no-results'), '无匹配应展示 .no-results');
 
-    // 验证 Apple Finder 边栏筛选与标签联动
+    // 验证 Apple Finder 边栏筛选与标签联动（含「其他」排除文件夹、计数一致性与子目录切换清空面包屑）
     assert(h.doc.querySelector('.main-shell'), '应存在 .main-shell 分栏外壳');
     assert(h.doc.querySelector('#sidebar'), '应存在 Finder 左侧边栏 #sidebar');
     s.searchQuery = '';
-    s.currentFolderId = null;
+    // 先模拟停留在子目录 v1 中，再点击左侧「其他」与「文档」验证不会残留子目录面包屑且绝不把 vdir 归入其他
+    s.currentFolderId = 'v1';
+    h.setEntries([
+      { id: 'v1', name: '未命名文件夹', kind: 'vdir', size: 0, cipher_path: '', added_at: 1700000001000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'v2', name: '空子目录', kind: 'vdir', size: 0, cipher_path: '', added_at: 1700000002000, parent_id: 'v1', is_deleted: false, tags: [] },
+      { id: 'f_nested', name: 'nested.txt', kind: 'file', size: 120, cipher_path: 'fn.enc', added_at: 1700000003000, parent_id: 'v1', is_deleted: false, tags: ['关键'] },
+      { id: 'f_zip', name: 'bundle.zip', kind: 'file', size: 200, cipher_path: 'fz.enc', added_at: 1700000003500, parent_id: 'v1', is_deleted: false, tags: [] },
+      { id: 'f_ext', name: 'ext.vsix', kind: 'file', size: 300, cipher_path: 'fe.enc', added_at: 1700000003800, parent_id: 'v1', is_deleted: false, tags: [] },
+      { id: 'd1', name: 'trash_item.txt', kind: 'file', size: 80, cipher_path: 'd1.enc', added_at: 1700000004000, deleted_at: 1700000005000, parent_id: null, is_deleted: true, tags: [] },
+    ]);
     h.sandbox.render();
     h.flushTimers();
+    const allBadge = h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="all"] .sidebar-item-badge');
+    const docBadge = h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="document"] .sidebar-item-badge');
+    const otherBadge = h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="other"] .sidebar-item-badge');
+    assert.strictEqual(allBadge.textContent, '3', '全部文件徽章应只统计 3 个真实文件，等于各子分类数量之和，不把虚拟文件夹算入');
+    assert.strictEqual(docBadge.textContent, '1', '文档徽章应为 1');
+    assert.strictEqual(otherBadge.textContent, '2', '其他徽章应为 2（绝不把 vdir 文件夹归入其他）');
+    assert(h.doc.querySelector('.status-bar').textContent.includes('全库共 3 个文件 · 2 个文件夹'), '底部状态栏应清晰展示全库文件与文件夹明细');
+
+    const otherFilterBtn = h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="other"]');
+    otherFilterBtn.click();
+    h.flushTimers();
+    assert.strictEqual(s.filterType, 'other', '点击其他分类应更新 filterType');
+    assert.strictEqual(s.currentFolderId, null, '点击左侧分类筛选应重置当前子目录指针，避免顶栏与面包屑显示残留文件夹');
+    assert.strictEqual(h.doc.querySelector('.breadcrumb-bar').style.display, 'none', '跨目录分类筛选态应隐藏子目录面包屑');
+    const otherRows = h.doc.querySelectorAll('#listContainer .file-item');
+    assert.strictEqual(otherRows.length, 2, '其他分类结果应只包含 bundle.zip 与 ext.vsix，不包含 vdir 文件夹');
+    assert(otherRows.every(r => r.dataset.id !== 'v1' && r.dataset.id !== 'v2'), '其他分类绝不能混入任何虚拟文件夹');
+
     const docFilterBtn = h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="document"]');
     assert(docFilterBtn, '边栏应渲染文档分类过滤项');
     docFilterBtn.click();
