@@ -617,9 +617,9 @@ function render() {
 }
 
 function renderLoading() {
-  return el('div', { class: 'auth-container' },
+  return el('div', { class: 'auth-container', 'data-tauri-drag-region': '' },
     el('div', { class: 'auth-card' }, [
-      el('div', { class: 'lock-icon', html: authBadgeSvg('lock') }),
+      el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('lock') }),
       el('div', { class: 'auth-title' }, '文件保险箱'),
       el('div', { class: 'auth-desc' }, '正在检查保险箱状态…')
     ])
@@ -627,8 +627,8 @@ function renderLoading() {
 }
 
 function renderSetup() {
-  const container = el('div', { class: 'auth-container' });
-  const card = el('div', { class: 'auth-card' });
+  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
+  const card = el('div', { class: 'auth-card', 'data-tauri-drag-region': '' });
   const errDiv = el('div', { class: 'error-text' });
   const pwMeter = createPasswordInputWithMeter('设置主密码（至少 8 位）');
   const pwd1 = pwMeter.input;
@@ -673,9 +673,9 @@ function renderSetup() {
   const btn = el('button', { class: 'btn btn-primary', onclick: submit }, '创建并解锁');
 
   card.append(
-    el('div', { class: 'lock-icon', html: authBadgeSvg('lock') }),
+    el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('lock') }),
     vaultPill,
-    el('div', { class: 'auth-title' }, `初始化「${vaultName}」`),
+    el('div', { class: 'auth-title', 'data-tauri-drag-region': '' }, `初始化「${vaultName}」`),
     el('div', { class: 'auth-desc' }, '密码用于加密派生主密钥，请设置 8 位以上高强度密码。\n若忘记密码，仅可通过恢复码重置。'),
     ...pwMeter.elements,
     pwd2,
@@ -715,8 +715,8 @@ function startLockoutCountdown(seconds, btn, input, errEl) {
 }
 
 function renderUnlock() {
-  const container = el('div', { class: 'auth-container' });
-  const card = el('div', { class: 'auth-card' });
+  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
+  const card = el('div', { class: 'auth-card', 'data-tauri-drag-region': '' });
   const errDiv = el('div', { class: 'error-text' });
   const pwd = el('input', { type: 'password', class: 'form-input', placeholder: '输入密码' });
   const rememberCb = el('input', { type: 'checkbox' });
@@ -834,9 +834,9 @@ function renderUnlock() {
   pwd.addEventListener('keydown', e => { if (e.key === 'Enter') doUnlock(); });
 
   card.append(
-    el('div', { class: 'lock-icon', html: authBadgeSvg('lock') }),
+    el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('lock') }),
     vaultPill,
-    el('div', { class: 'auth-title' }, `解锁「${vaultName}」`),
+    el('div', { class: 'auth-title', 'data-tauri-drag-region': '' }, `解锁「${vaultName}」`),
     pwd,
     el('label', { class: 'form-checkbox' }, [rememberCb, ' 记住密码']),
     errDiv,
@@ -856,16 +856,13 @@ function renderUnlock() {
     startLockoutCountdown(state.lockoutRemaining, unlockBtn, pwd, errDiv);
   } else {
     setTimeout(() => pwd.focus(), 50);
-    if (state.hasSavedPassword && state.biometricsAvailable && state.biometricsEnabled) {
-      setTimeout(() => doBioUnlock(), 180);
-    }
   }
   return container;
 }
 
 function renderRecoveryCode() {
-  const container = el('div', { class: 'auth-container' });
-  const card = el('div', { class: 'auth-card' });
+  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
+  const card = el('div', { class: 'auth-card', 'data-tauri-drag-region': '' });
   const copyBtn = el('button', {
     class: 'btn btn-secondary',
     style: 'margin-bottom:12px;display:flex;align-items:center;justify-content:center;gap:6px;',
@@ -874,7 +871,7 @@ function renderRecoveryCode() {
   const done = () => { state.pendingRecoveryCode = ''; enterMain(); };
 
   card.append(
-    el('div', { class: 'lock-icon', html: authBadgeSvg('shield') }),
+    el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('shield') }),
     el('div', { class: 'auth-title' }, '请保存您的恢复码'),
     el('div', { class: 'auth-desc' }, '如果忘记密码，您可以使用此恢复码重置密码。'),
     el('div', { class: 'recovery-warning' }, '恢复码只显示一次！请务必妥善保存，丢失将无法找回。'),
@@ -887,8 +884,8 @@ function renderRecoveryCode() {
 }
 
 function renderRecoveryFlow() {
-  const container = el('div', { class: 'auth-container' });
-  const card = el('div', { class: 'auth-card' });
+  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
+  const card = el('div', { class: 'auth-card', 'data-tauri-drag-region': '' });
   const steps = el('div', { class: 'steps' });
   for (let i = 1; i <= 3; i++) steps.appendChild(el('div', { class: 'step-dot' + (i <= state.recoveryStep ? ' active' : '') }));
   const errDiv = el('div', { class: 'error-text' });
@@ -903,7 +900,7 @@ function renderRecoveryFlow() {
       render();
     };
     card.append(
-      el('div', { class: 'lock-icon', html: authBadgeSvg('key') }),
+      el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('key') }),
       el('div', { class: 'auth-title' }, '使用恢复码重置'),
       el('div', { class: 'auth-desc' }, '第 1 步：输入您保存的恢复码'),
       steps, codeInput, errDiv,
@@ -937,7 +934,7 @@ function renderRecoveryFlow() {
     };
     p2.addEventListener('keydown', e => { if (e.key === 'Enter') next(); });
     card.append(
-      el('div', { class: 'lock-icon', html: authBadgeSvg('lock') }),
+      el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('lock') }),
       el('div', { class: 'auth-title' }, '设置新密码'),
       el('div', { class: 'auth-desc' }, '第 2 步：设置新的 8 位以上高强度密码'),
       steps, ...pwMeter.elements, p2, errDiv,
@@ -967,7 +964,7 @@ function renderRecoveryFlow() {
       }
     };
     card.append(
-      el('div', { class: 'lock-icon', html: authBadgeSvg('success') }),
+      el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('success') }),
       el('div', { class: 'auth-title' }, '密码重置成功'),
       el('div', { class: 'auth-desc' }, '第 3 步：请保存新的恢复码'),
       el('div', { class: 'recovery-warning' }, '旧恢复码已失效，请妥善保存新恢复码。'),
@@ -1022,7 +1019,7 @@ function renderMain() {
 
   // ---- 左侧 Finder 毛玻璃边栏 ----
   const sidebar = el('aside', { class: 'sidebar', id: 'sidebar' });
-  sidebar.appendChild(el('div', { class: 'sidebar-top-drag' }));
+  sidebar.appendChild(el('div', { class: 'sidebar-top-drag', 'data-tauri-drag-region': '' }));
   sidebar.appendChild(el('div', { class: 'sidebar-vault-wrap' }, [
     createVaultPill({
       id: 'vaultPill',
@@ -1116,7 +1113,7 @@ function renderMain() {
   const mainWorkspace = el('div', { class: 'main-workspace' });
 
   // 顶部一体化毛玻璃工具栏
-  const topbar = el('div', { class: 'topbar' });
+  const topbar = el('div', { class: 'topbar', 'data-tauri-drag-region': '' });
   const currentFolderNode = (!isTrash && state.currentFolderId)
     ? state.entries.find(e => e.id === state.currentFolderId)
     : null;
@@ -1140,10 +1137,10 @@ function renderMain() {
       }
     }));
   }
-  leftChildren.push(el('div', { class: 'topbar-nav-title', title: navTitle }, navTitle));
+  leftChildren.push(el('div', { class: 'topbar-nav-title', 'data-tauri-drag-region': '', title: navTitle }, navTitle));
   const countLabel = el('span', { class: 'count-label', id: 'countLabel' });
   leftChildren.push(countLabel);
-  const left = el('div', { class: 'topbar-left' }, leftChildren);
+  const left = el('div', { class: 'topbar-left', 'data-tauri-drag-region': '' }, leftChildren);
 
   const searchInput = el('input', {
     type: 'text', class: 'search-input',
@@ -1159,7 +1156,7 @@ function renderMain() {
       updateCountLabel();
     }, 120);
   });
-  const center = el('div', { class: 'topbar-center' }, [
+  const center = el('div', { class: 'topbar-center', 'data-tauri-drag-region': '' }, [
     el('div', { class: 'search-box' }, [
       el('span', { class: 'search-icon', html: sfIcon('search', 14, 1.9) }),
       searchInput
@@ -1275,7 +1272,7 @@ function renderMain() {
   ]);
   rightItems.push(multiBtn, webdavBtn, gearBtn, panicBtnEl, lockBtnEl);
 
-  const right = el('div', { class: 'topbar-right' }, rightItems);
+  const right = el('div', { class: 'topbar-right', 'data-tauri-drag-region': '' }, rightItems);
   topbar.append(left, center, right);
 
   // Action bar

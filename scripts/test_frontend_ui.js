@@ -520,9 +520,11 @@ async function runTests() {
     assert(h.doc.querySelector('#app').textContent.includes('创建并解锁'), 'Setup 页应正常渲染');
 
     s.currentVault.exists = true;
+    s.hasSavedPassword = true;
     s.biometricsAvailable = true;
     s.biometricsEnabled = true;
     s.screen = 'unlock';
+    h.ipcCalls.length = 0;
     let rejectUnlock = null;
     h.setInvokeHandler(async (cmd) => {
       if (cmd === 'unlock') {
@@ -533,6 +535,10 @@ async function runTests() {
     h.sandbox.render();
     h.flushTimers();
     assert(h.doc.querySelector('#app').textContent.includes('解锁'), 'Unlock 页应正常渲染');
+    assert(
+      !h.ipcCalls.some(c => c.cmd === 'unlock_with_biometrics' || c.cmd === 'unlock_with_keychain'),
+      '进入解锁页绝不能自动触发 Touch ID 或钥匙串解锁弹窗，必须等待用户手动点击'
+    );
 
     // 验证点击解锁立即进入 loading 态并在失败后恢复可交互
     const pwdInput = h.doc.querySelector('#app input.form-input');
@@ -556,6 +562,7 @@ async function runTests() {
     h.sandbox.render();
     h.flushTimers();
     assert(h.doc.querySelector('#app').textContent.includes('使用恢复码重置'), 'Recovery 找回密码页应正常渲染');
+    assert(h.doc.querySelector('.auth-container[data-tauri-drag-region]'), '认证页面应挂载 Tauri 原生窗口拖拽属性 data-tauri-drag-region');
     console.log('✅ Test 1: Setup / Unlock (含异步 Loading 态) / Recover 页面渲染正常');
   }
 
@@ -582,6 +589,8 @@ async function runTests() {
 
     const listEl = h.doc.querySelector('#listContainer');
     assert(listEl, '应存在 #listContainer');
+    assert(h.doc.querySelector('.sidebar-top-drag[data-tauri-drag-region]'), '主界面边栏顶部应支持 Tauri 原生拖拽');
+    assert(h.doc.querySelector('.topbar[data-tauri-drag-region]'), '主界面顶栏应支持 Tauri 原生拖拽');
     const rows = listEl.querySelectorAll('.file-item');
     assert.strictEqual(rows.length, 2, '根目录列表只应渲染 2 个直接子项（v1 与 f1），过滤掉子目录文件与回收站条目');
     assert(rows.some(r => r.dataset.id === 'v1') && rows.some(r => r.dataset.id === 'f1'), '渲染的条目 ID 应准确');

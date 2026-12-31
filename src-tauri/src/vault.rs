@@ -918,28 +918,28 @@ impl VaultManager {
             .ok()
             .and_then(|b| serde_json::from_slice::<Keyring>(&b).ok());
 
-        let keyring = Keyring {
-            version: KEYRING_VERSION,
-            password_wrap,
-            recovery_salt,
-            recovery_wrap,
-            iterations: Some(crypto::ARGON2_DEFAULT_ITERATIONS),
-            recovery_iterations: Some(crypto::ARGON2_DEFAULT_ITERATIONS),
-            kdf_type: Some(crypto::KDF_TYPE_ARGON2ID.to_string()),
-            memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
-            parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
-            recovery_kdf_type: Some(crypto::KDF_TYPE_ARGON2ID.to_string()),
-            recovery_memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
-            recovery_parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
-            device_wrap: None,
-            duress_wrap: prev_duress.as_ref().and_then(|k| k.duress_wrap.clone()),
-            duress_salt: prev_duress.as_ref().and_then(|k| k.duress_salt.clone()),
-            duress_memory_kib: prev_duress.as_ref().and_then(|k| k.duress_memory_kib),
-            duress_iterations: prev_duress.as_ref().and_then(|k| k.duress_iterations),
-            duress_parallelism: prev_duress.as_ref().and_then(|k| k.duress_parallelism),
-        };
         let keyring_json =
-            serde_json::to_vec(&keyring).map_err(|e| format!("序列化 keyring 失败: {e}"))?;
+            serde_json::to_vec(&Keyring {
+                version: KEYRING_VERSION,
+                password_wrap,
+                recovery_salt,
+                recovery_wrap,
+                iterations: Some(crypto::ARGON2_DEFAULT_ITERATIONS),
+                recovery_iterations: Some(crypto::ARGON2_DEFAULT_ITERATIONS),
+                kdf_type: Some(crypto::KDF_TYPE_ARGON2ID.to_string()),
+                memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
+                parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
+                recovery_kdf_type: Some(crypto::KDF_TYPE_ARGON2ID.to_string()),
+                recovery_memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
+                recovery_parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
+                device_wrap: None,
+                duress_wrap: prev_duress.as_ref().and_then(|k| k.duress_wrap.clone()),
+                duress_salt: prev_duress.as_ref().and_then(|k| k.duress_salt.clone()),
+                duress_memory_kib: prev_duress.as_ref().and_then(|k| k.duress_memory_kib),
+                duress_iterations: prev_duress.as_ref().and_then(|k| k.duress_iterations),
+                duress_parallelism: prev_duress.as_ref().and_then(|k| k.duress_parallelism),
+            })
+            .map_err(|e| format!("序列化 keyring 失败: {e}"))?;
         atomic_write(&self.keyring_path(), &keyring_json)?;
         atomic_write(&self.salt_path(), &password_salt)?;
 
@@ -956,7 +956,10 @@ impl VaultManager {
         self.save_index()?;
 
         if remember {
-            let _ = self.remember_device_credentials(&master_key);
+            // 若当前保险箱已保存有效 device_wrap，避免每次密码解锁都重复覆写系统钥匙串导致触发额外权限弹窗
+            if !self.has_saved_password() {
+                let _ = self.remember_device_credentials(&master_key);
+            }
         } else if self.has_saved_password() {
             self.forget_device_credentials();
         }
@@ -1099,7 +1102,10 @@ impl VaultManager {
         self.append_audit_log("unlock", "info", "使用主密码成功解锁保险箱");
 
         if remember {
-            let _ = self.remember_device_credentials(&master_key);
+            // 若当前保险箱已保存有效 device_wrap，避免每次密码解锁都重复覆写系统钥匙串导致触发额外权限弹窗
+            if !self.has_saved_password() {
+                let _ = self.remember_device_credentials(&master_key);
+            }
         } else if self.has_saved_password() {
             self.forget_device_credentials();
         }
@@ -1349,7 +1355,7 @@ impl VaultManager {
             recovery_kdf_type: Some(crypto::KDF_TYPE_ARGON2ID.to_string()),
             recovery_memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
             recovery_parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
-            device_wrap: None,
+            device_wrap: prev_duress.as_ref().and_then(|k| k.device_wrap.clone()),
             duress_wrap: prev_duress.as_ref().and_then(|k| k.duress_wrap.clone()),
             duress_salt: prev_duress.as_ref().and_then(|k| k.duress_salt.clone()),
             duress_memory_kib: prev_duress.as_ref().and_then(|k| k.duress_memory_kib),
@@ -1376,12 +1382,16 @@ impl VaultManager {
         self.is_duress_mode = false;
     }
 
-    /// 为当前保险箱生成高熵随机设备密钥（32 字节），加密包装主密钥为 device_wrap 写入 keyring.json，
-    /// 并在系统钥匙串中仅存储设备密钥。系统钥匙串中绝不存放用户明文主密码！
+    /// 为当前保险箱生成高熵随机设备密钥（32 字节），先写入系统钥匙串再更新 keyring.json 的 device_wrap；
+    /// 若用户拒绝钥匙串访问或写入失败，绝不写入孤立的 device_wrap，避免下次启动循环弹出钥匙串授权框。
     fn remember_device_credentials(&self, master_key: &[u8; 32]) -> Result<(), String> {
         let mut dev_key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut dev_key);
         let wrap = crypto::encrypt(master_key, &dev_key)?;
+
+        let save_res = keychain::save_device_key(&self.current_vault_id, &dev_key);
+        crypto::zeroize_slice(&mut dev_key);
+        save_res?;
 
         if self.keyring_path().exists() {
             let bytes =
@@ -1394,17 +1404,11 @@ impl VaultManager {
             atomic_write(&self.keyring_path(), &updated)?;
         }
 
-        keychain::save_device_key(&self.current_vault_id, &dev_key)?;
-        // 彻底清除旧版本遗留的明文密码凭据
-        let _ = keychain::delete_password(&self.current_vault_id);
-        crypto::zeroize_slice(&mut dev_key);
         Ok(())
     }
 
-    /// 清除设备记住的凭据（钥匙串与 keyring 包装）
+    /// 清除设备记住的凭据（先剥离 keyring 包装标记，再尽力清理钥匙串；即使钥匙串被拒绝也不再重复触发弹窗）
     fn forget_device_credentials(&self) {
-        let _ = keychain::delete_device_key(&self.current_vault_id);
-        let _ = keychain::delete_password(&self.current_vault_id);
         if self.keyring_path().exists() {
             if let Ok(bytes) = fs::read(self.keyring_path()) {
                 if let Ok(mut keyring) = serde_json::from_slice::<Keyring>(&bytes) {
@@ -1417,6 +1421,8 @@ impl VaultManager {
                 }
             }
         }
+        let _ = keychain::delete_device_key(&self.current_vault_id);
+        let _ = keychain::delete_password(&self.current_vault_id);
     }
 
     pub fn has_saved_password(&self) -> bool {
@@ -1483,7 +1489,9 @@ impl VaultManager {
         // 解锁成功后执行单向静默升级：生成设备密钥，替代钥匙串中的明文密码
         if let Some(ref protected_mk) = self.master_key {
             let mk = **protected_mk;
-            let _ = self.remember_device_credentials(&mk);
+            if self.remember_device_credentials(&mk).is_ok() {
+                let _ = keychain::delete_password(&self.current_vault_id);
+            }
         }
 
         Ok(entries)
@@ -3910,7 +3918,7 @@ impl VaultManager {
             recovery_kdf_type: Some(crypto::KDF_TYPE_ARGON2ID.to_string()),
             recovery_memory_kib: Some(crypto::ARGON2_DEFAULT_MEMORY_KIB),
             recovery_parallelism: Some(crypto::ARGON2_DEFAULT_PARALLELISM),
-            device_wrap: None,
+            device_wrap: prev_duress.as_ref().and_then(|k| k.device_wrap.clone()),
             duress_wrap: prev_duress.as_ref().and_then(|k| k.duress_wrap.clone()),
             duress_salt: prev_duress.as_ref().and_then(|k| k.duress_salt.clone()),
             duress_memory_kib: prev_duress.as_ref().and_then(|k| k.duress_memory_kib),
@@ -4158,6 +4166,9 @@ impl VaultManager {
             return Err(
                 "尚未在系统钥匙串中记录当前保险箱凭据，请先使用密码解锁并勾选「记住密码」".into(),
             );
+        }
+        if keychain::is_keychain_denied() {
+            return Err("本次会话已拒绝钥匙串访问，请直接输入主密码解锁".into());
         }
         biometrics::authenticate("解锁 FileLocker 个人安全保险箱")?;
         self.unlock_with_keychain()

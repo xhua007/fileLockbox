@@ -92,6 +92,11 @@
     width: 100%;
     margin: 0 auto 16px auto;
   }
+  .lock-icon svg { pointer-events: none; }
+  [data-tauri-drag-region] { -webkit-app-region: drag; }
+  button, input, select, textarea, a, .vault-pill, .search-box, .seg-group, .recovery-code-box {
+    -webkit-app-region: no-drag;
+  }
   .auth-title { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; margin-bottom: 8px; }
   .auth-desc {
     color: var(--text-secondary);

@@ -42,16 +42,34 @@ fn entry(vault_id: &str) -> Result<Entry, String> {
     Entry::new(&service, ACCOUNT).map_err(|e| format!("钥匙串访问失败: {e}"))
 }
 
+fn try_delete_entry(en: &Entry) {
+    if is_keychain_denied() {
+        return;
+    }
+    match en.delete_password() {
+        Ok(()) | Err(keyring::Error::NoEntry) => {}
+        Err(_) => mark_keychain_denied(),
+    }
+}
+
+fn save_entry_secret(en: &Entry, secret: &str, err_label: &str) -> Result<(), String> {
+    if is_keychain_denied() {
+        return Err("钥匙串访问已被用户在此次运行中拒绝".into());
+    }
+    // 直接写入/覆盖凭据（macOS security-framework 会自动原地更新），避免先删后写触发两次系统授权弹窗
+    en.set_password(secret).map_err(|e| {
+        mark_keychain_denied();
+        format!("{err_label}: {e}")
+    })
+}
+
 /// 将主密码写入系统钥匙串。
 ///
 /// 说明：这里只是「操作系统凭据存储」，**不包含生物识别门控**。
 /// 是否能免密读取取决于系统对钥匙串访问控制的设置，应用本身不再做指纹/Face ID 校验。
 pub fn save_password(vault_id: &str, pwd: &str) -> Result<(), String> {
-    reset_keychain_denied();
     let en = entry(vault_id)?;
-    let _ = en.delete_password();
-    en.set_password(pwd)
-        .map_err(|e| format!("保存密码到钥匙串失败: {e}"))
+    save_entry_secret(&en, pwd, "保存密码到钥匙串失败")
 }
 
 pub fn load_password(vault_id: &str) -> Result<String, String> {
@@ -72,7 +90,7 @@ pub fn delete_password(vault_id: &str) -> Result<(), String> {
         return Ok(());
     }
     if let Ok(en) = entry(vault_id) {
-        let _ = en.delete_password();
+        try_delete_entry(&en);
     }
     Ok(())
 }
@@ -106,11 +124,8 @@ fn device_key_entry(vault_id: &str) -> Result<Entry, String> {
 
 /// 保存设备密钥到系统钥匙串（32 字节高熵随机数，绝不存用户主密码明文）。
 pub fn save_device_key(vault_id: &str, device_key: &[u8; 32]) -> Result<(), String> {
-    reset_keychain_denied();
     let en = device_key_entry(vault_id)?;
-    let _ = en.delete_password();
-    en.set_password(&STANDARD.encode(device_key))
-        .map_err(|e| format!("保存设备密钥到钥匙串失败: {e}"))
+    save_entry_secret(&en, &STANDARD.encode(device_key), "保存设备密钥到钥匙串失败")
 }
 
 pub fn load_device_key(vault_id: &str) -> Result<[u8; 32], String> {
@@ -140,7 +155,7 @@ pub fn delete_device_key(vault_id: &str) -> Result<(), String> {
         return Ok(());
     }
     if let Ok(en) = device_key_entry(vault_id) {
-        let _ = en.delete_password();
+        try_delete_entry(&en);
     }
     Ok(())
 }
