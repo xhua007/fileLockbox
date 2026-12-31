@@ -540,12 +540,29 @@ async function runTests() {
       '进入解锁页绝不能自动触发 Touch ID 或钥匙串解锁弹窗，必须等待用户手动点击'
     );
 
-    // 验证点击解锁立即进入 loading 态并在失败后恢复可交互
+    // 验证悬浮卡片布局、点缀结构、密码显隐与解锁 loading 态
+    const authContainer = h.doc.querySelector('.auth-container');
+    assert(authContainer && h.doc.querySelector('.auth-card'), 'Unlock 应渲染悬浮卡片');
+    assert(!h.doc.querySelector('.auth-style-switcher') && !h.doc.querySelector('.auth-minimal-badges'), '应仅保留悬浮卡片，不渲染风格切换器与极简微胶囊');
+    assert(h.doc.querySelector('.auth-showcase') && h.doc.querySelectorAll('.auth-feature-item').length === 3, '悬浮卡片应渲染左侧安全特性展示栏');
+    assert(h.doc.querySelector('.auth-brand-corner') && h.doc.querySelector('.auth-footer-note'), '认证舞台应包含左上品牌标识与底部加密提示脚注');
+    assert(!h.doc.querySelector('#app').textContent.includes('零知识'), '首页展示文案应使用通俗表达而非“零知识”术语');
+    assert(h.doc.querySelector('#app').textContent.includes('纯本地离线加密'), '解锁页应展示通俗的纯本地离线加密说明');
+    assert(h.doc.querySelector('.auth-input-wrap .auth-input-icon'), '密码框左侧应渲染安全锁定图标');
     const pwdInput = h.doc.querySelector('#app input.form-input');
+    const eyeBtn = h.doc.querySelector('#app .pwd-eye-btn');
     const unlockBtn = h.doc.querySelector('#app button.btn-primary');
+    assert(eyeBtn, '解锁输入框应渲染显隐密码切换按钮');
+    assert.strictEqual(pwdInput.type, 'password', '密码输入框初始应为隐藏态');
+    eyeBtn.click();
+    assert.strictEqual(pwdInput.type, 'text', '点击眼睛按钮应切换为明文可见态');
+    eyeBtn.click();
+    assert.strictEqual(pwdInput.type, 'password', '再次点击眼睛按钮应恢复隐藏态');
+
     pwdInput.value = 'wrong-pass';
     unlockBtn.click();
     assert(unlockBtn.classList.contains('is-loading') && unlockBtn.disabled, '点击解锁应立即激活按钮 loading 态');
+    assert(eyeBtn.disabled, '解锁期间显隐密码按钮应同步禁用');
     assert(unlockBtn.querySelector('.apple-spinner'), 'loading 态应渲染 .apple-spinner 指示器');
     assert(pwdInput.disabled, '解锁期间密码输入框应临时禁用');
     await new Promise(r => setTimeout(r, 10));
@@ -557,6 +574,7 @@ async function runTests() {
     h.flushTimers();
     assert(!unlockBtn.classList.contains('is-loading') && !unlockBtn.disabled, '密码错误后按钮应恢复可点击');
     assert.strictEqual(pwdInput.disabled, false, '密码错误后输入框应恢复可输入');
+    assert.strictEqual(eyeBtn.disabled, false, '密码错误后显隐密码按钮应恢复可点击');
 
     s.screen = 'recovery-flow';
     h.sandbox.render();
@@ -900,7 +918,7 @@ async function runTests() {
     const noteOverlays = h.doc.querySelectorAll('.modal-overlay');
     noteOverlays.forEach(o => o.remove());
 
-    // 4. 体检、空间查重、跨库迁移、零知识备份、审计日志弹窗均能正常打开与渲染
+    // 4. 体检、空间查重、跨库迁移、密文备份、审计日志弹窗均能正常打开与渲染
     await h.sandbox.showHealthCheckModal();
     assert(h.doc.querySelector('#modalOverlay').textContent.includes('孤立碎片'), '体检弹窗应渲染孤立碎片统计');
     h.sandbox.closeModal();
@@ -914,7 +932,7 @@ async function runTests() {
     h.sandbox.closeModal();
 
     await h.sandbox.showZeroKnowledgeBackupModal();
-    assert(h.doc.querySelector('#modalOverlay').textContent.includes('零知识增量自动备份'), '零知识备份弹窗应正常渲染');
+    assert(h.doc.querySelector('#modalOverlay').textContent.includes('密文增量自动备份'), '密文备份弹窗应正常渲染');
     h.sandbox.closeModal();
 
     await h.sandbox.showAuditLogsModal();
@@ -929,9 +947,9 @@ async function runTests() {
     h.sandbox.showContextMenu(10, 10);
     assert.strictEqual(h.doc.querySelector('#contextMenu [data-action="strip-exif"]').style.display, 'none', '非图片应隐藏 EXIF 剥离');
 
-    // 6. 从零知识备份目录恢复
+    // 6. 从加密备份目录恢复
     await h.sandbox.restoreZeroKnowledgeBackupAction('/tmp/zk_bak');
-    assert(h.ipcCalls.some(c => c.cmd === 'restore_zero_knowledge_backup' && c.args.sourceDir === '/tmp/zk_bak'), '零知识目录恢复应调用正确命令');
+    assert(h.ipcCalls.some(c => c.cmd === 'restore_zero_knowledge_backup' && c.args.sourceDir === '/tmp/zk_bak'), '加密备份目录恢复应调用正确命令');
 
     console.log('✅ Test 7: 流式视频/CSV/Markdown预览、隐私卡片、体检/去重/跨库迁移/备份恢复/审计弹窗全部正常');
   }

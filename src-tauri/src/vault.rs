@@ -5108,7 +5108,7 @@ impl VaultManager {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or(cfg.backup_target_dir.clone())
-            .ok_or_else(|| "请先设置零知识增量备份的目标文件夹路径".to_string())?;
+            .ok_or_else(|| "请先设置密文增量备份的目标文件夹路径".to_string())?;
 
         let root_backup_dir = PathBuf::from(&target_str);
         if root_backup_dir == self.vault_dir || root_backup_dir.starts_with(&self.vault_dir) {
@@ -5190,7 +5190,7 @@ impl VaultManager {
                 "backup",
                 "info",
                 format!(
-                    "完成零知识增量备份至「{}」：新增/更新 {}，跳过 {}，裁剪 {}",
+                    "完成密文增量备份至「{}」：新增/更新 {}，跳过 {}，裁剪 {}",
                     vault_backup_dir.to_string_lossy(),
                     copied_files,
                     skipped_files,
@@ -5236,7 +5236,7 @@ impl VaultManager {
     pub fn restore_zero_knowledge_backup(&mut self, source_dir: &str) -> Result<VaultInfo, String> {
         let raw_dir = PathBuf::from(source_dir.trim());
         if !raw_dir.is_dir() {
-            return Err("请选择有效的零知识备份文件夹路径".into());
+            return Err("请选择有效的加密备份文件夹路径".into());
         }
 
         // 支持直接选择 FileLocker_Backup_<id>，或选择其上层目录（当上层仅含一个备份子目录时自动定位）
@@ -5257,7 +5257,7 @@ impl VaultManager {
             } else if candidates.len() > 1 {
                 return Err("该目录下包含多个保险箱备份镜像，请直接选中具体的 FileLocker_Backup_* 文件夹".into());
             } else {
-                return Err("所选目录不是有效的零知识备份镜像（缺少 salt.bin 或 index.enc）".into());
+                return Err("所选目录不是有效的加密备份镜像（缺少 salt.bin 或 index.enc）".into());
             }
         };
 

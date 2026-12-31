@@ -117,13 +117,14 @@ const SF_ICON_PATHS = {
   'sort-asc': '<path d="M12 18V6M7.5 10.5L12 6l4.5 4.5"/>',
   'sort-desc': '<path d="M12 6v12M7.5 13.5L12 18l4.5-1.5" style="display:none"/><path d="M12 6v12M7.5 13.5L12 18l4.5-4.5"/>',
   eye: '<path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.6"/>',
+  'eye-off': '<path d="M17.9 17.9A10.6 10.6 0 0 1 12 18c-6 0-9.5-6-9.5-6a18.2 18.2 0 0 1 4.9-5.8"/><path d="M9.9 6.2A9.2 9.2 0 0 1 12 6c6 0 9.5 6 9.5 6a18.2 18.2 0 0 1-2.1 3.1"/><path d="M14.1 14.1a2.6 2.6 0 1 1-3.7-3.7"/><path d="M3 3l18 18"/>',
   pencil: '<path d="M16.2 4.5l3.3 3.3L8.2 19.1H4.8v-3.4L16.2 4.5z"/>',
   move: '<path d="M4 7.5A2 2 0 0 1 6 5.5h3.5l1.8 2H18a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-9z"/><path d="M10 13h5M13 10.5L15.5 13 13 15.5"/>',
   export: '<path d="M12 15.5V4.5M8 8.5L12 4.5l4 4"/><path d="M5 14.5v3.5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3.5"/>',
   restore: '<path d="M4.5 9.5A7.5 7.5 0 1 1 6.2 16"/><path d="M4.5 5v4.5H9"/>',
   clock: '<circle cx="12" cy="12" r="8.2"/><path d="M12 7.5v4.8l3.2 1.8"/>',
   clipboard: '<rect x="7" y="4" width="10" height="3.2" rx="1.2"/><path d="M7 5.6H5.8A1.8 1.8 0 0 0 4 7.4v11.8A1.8 1.8 0 0 0 5.8 21h12.4a1.8 1.8 0 0 0 1.8-1.8V7.4a1.8 1.8 0 0 0-1.8-1.8H17"/>',
-  fingerprint: '<path d="M12 4.5a7.5 7.5 0 0 1 7.2 5.4"/><path d="M6.8 6.8A7.5 7.5 0 0 1 16.5 5.8"/><path d="M5 12a7 7 0 0 1 14 0v2.5"/><path d="M8.5 12a3.5 3.5 0 0 1 7 0v3.5a2.5 2.5 0 0 1-5 0V12"/><path d="M12 12v5.5"/>',
+  fingerprint: '<path d="M6.4 8.8A7.2 7.2 0 0 1 17.6 8.8"/><path d="M4.8 14.5V12a7.2 7.2 0 0 1 14.4 0v2.2"/><path d="M8.4 16.8V12a3.6 3.6 0 0 1 7.2 0v3.2a2.2 2.2 0 0 1-2.2 2.2"/><path d="M12 12.2v6.6"/>',
   pulse: '<path d="M3.5 12h4l2.5-6.5 4 13 2.5-6.5h4"/>',
   chart: '<path d="M5 19V11M12 19V5M19 19v-8"/>',
   cloud: '<path d="M7 18h10.2a3.8 3.8 0 0 0 .6-7.5A5.5 5.5 0 0 0 7.2 8.8 4.2 4.2 0 0 0 7 18z"/>',
@@ -184,17 +185,19 @@ function setButtonLoading(btn, loading, loadingText = '处理中…', restoreCon
   }
 }
 
-// 认证页 macOS 轻磨砂质感徽章 SVG（柔光玻璃底 + SF 线性图标，不抢主按钮焦点）
+// 认证页 macOS 轻磨砂质感徽章 SVG（渐层玻璃底 + SF 线性图标，细腻聚焦不抢主按钮）
 function authBadgeSvg(kind = 'lock') {
   const themes = {
-    lock: { fill: 'rgba(0, 122, 255, 0.08)', stroke: 'rgba(0, 122, 255, 0.18)', iconColor: 'var(--primary)', icon: SF_ICON_PATHS.lock },
-    unlock: { fill: 'rgba(0, 122, 255, 0.08)', stroke: 'rgba(0, 122, 255, 0.18)', iconColor: 'var(--primary)', icon: SF_ICON_PATHS.lock },
-    shield: { fill: 'rgba(52, 199, 89, 0.10)', stroke: 'rgba(52, 199, 89, 0.24)', iconColor: '#34C759', icon: SF_ICON_PATHS.shield },
-    key: { fill: 'rgba(175, 82, 222, 0.10)', stroke: 'rgba(175, 82, 222, 0.22)', iconColor: '#AF52DE', icon: SF_ICON_PATHS.key },
-    success: { fill: 'rgba(52, 199, 89, 0.10)', stroke: 'rgba(52, 199, 89, 0.24)', iconColor: '#34C759', icon: SF_ICON_PATHS['check-circle'] }
+    lock: { top: 'rgba(0, 122, 255, 0.16)', bottom: 'rgba(0, 122, 255, 0.05)', stroke: 'rgba(0, 122, 255, 0.24)', iconColor: 'var(--primary)', icon: SF_ICON_PATHS.lock },
+    unlock: { top: 'rgba(0, 122, 255, 0.16)', bottom: 'rgba(0, 122, 255, 0.05)', stroke: 'rgba(0, 122, 255, 0.24)', iconColor: 'var(--primary)', icon: SF_ICON_PATHS.lock },
+    shield: { top: 'rgba(52, 199, 89, 0.18)', bottom: 'rgba(52, 199, 89, 0.06)', stroke: 'rgba(52, 199, 89, 0.28)', iconColor: '#34C759', icon: SF_ICON_PATHS.shield },
+    key: { top: 'rgba(175, 82, 222, 0.18)', bottom: 'rgba(175, 82, 222, 0.06)', stroke: 'rgba(175, 82, 222, 0.28)', iconColor: '#AF52DE', icon: SF_ICON_PATHS.key },
+    success: { top: 'rgba(52, 199, 89, 0.18)', bottom: 'rgba(52, 199, 89, 0.06)', stroke: 'rgba(52, 199, 89, 0.28)', iconColor: '#34C759', icon: SF_ICON_PATHS['check-circle'] }
   };
-  const t = themes[kind] || themes.lock;
-  return `<svg width="56" height="56" viewBox="0 0 56 56" fill="none" xmlns="http://www.w3.org/2000/svg" style="display:block;margin:0 auto;"><rect x="2" y="2" width="52" height="52" rx="15" fill="${t.fill}" stroke="${t.stroke}" stroke-width="1"/><g transform="translate(15,15) scale(1.08)" stroke="${t.iconColor}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none">${t.icon}</g></svg>`;
+  const key = themes[kind] ? kind : 'lock';
+  const t = themes[key];
+  const gradId = `fl-badge-grad-${key}`;
+  return `<svg width="54" height="54" viewBox="0 0 54 54" fill="none" xmlns="http://www.w3.org/2000/svg" style="display:block;margin:0 auto;"><defs><linearGradient id="${gradId}" x1="27" y1="2" x2="27" y2="52" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="${t.top}"/><stop offset="1" stop-color="${t.bottom}"/></linearGradient></defs><rect x="2" y="2" width="50" height="50" rx="14.5" fill="url(#${gradId})" stroke="${t.stroke}" stroke-width="1"/><g transform="translate(14.5,14.5) scale(1.04)" stroke="${t.iconColor}" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none">${t.icon}</g></svg>`;
 }
 
 // 苹果 Finder / Notes 风格精致文件图标 SVG
@@ -406,8 +409,44 @@ function checkPasswordStrength(pwd) {
   return { score: 3, text: '密码强度：高（具备强抗 AI/暴力破解能力）', level: 'strong', valid: true };
 }
 
+function createAuthInputWrap(input, { leftIcon = null, rightEl = null, wrapClass = '' } = {}) {
+  const classes = ['auth-input-wrap'];
+  if (wrapClass) classes.push(wrapClass);
+  if (leftIcon) classes.push('has-left-icon');
+  if (rightEl) classes.push('has-right-btn');
+  const children = [];
+  if (leftIcon) {
+    children.push(el('span', { class: 'auth-input-icon', html: sfIcon(leftIcon, 14, 1.8) }));
+  }
+  children.push(input);
+  if (rightEl) children.push(rightEl);
+  return el('div', { class: classes.join(' ') }, children);
+}
+
+function createPasswordField(attrs = {}, wrapClass = '') {
+  const { leftIcon = 'lock', ...inputAttrs } = attrs;
+  const input = el('input', { type: 'password', class: 'form-input', ...inputAttrs });
+  const eyeBtn = el('button', {
+    type: 'button',
+    class: 'pwd-eye-btn',
+    title: '显示密码',
+    'aria-label': '显示或隐藏密码',
+    html: sfIcon('eye', 15, 1.75)
+  });
+  eyeBtn.addEventListener('click', () => {
+    if (input.disabled) return;
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    eyeBtn.innerHTML = sfIcon(show ? 'eye-off' : 'eye', 15, 1.75);
+    eyeBtn.title = show ? '隐藏密码' : '显示密码';
+    input.focus();
+  });
+  const wrap = createAuthInputWrap(input, { leftIcon: leftIcon || null, rightEl: eyeBtn, wrapClass });
+  return { wrap, input, eyeBtn };
+}
+
 function createPasswordInputWithMeter(placeholder) {
-  const input = el('input', { type: 'password', class: 'form-input', placeholder, style: 'margin-bottom:6px;' });
+  const { wrap, input, eyeBtn } = createPasswordField({ placeholder }, 'has-meter');
   const bar = el('div', { class: 'strength-bar' });
   const meter = el('div', { class: 'strength-meter' }, [bar]);
   const text = el('div', { class: 'strength-text' });
@@ -437,7 +476,7 @@ function createPasswordInputWithMeter(placeholder) {
     }
   });
 
-  return { input, elements: [input, meter, text] };
+  return { input, eyeBtn, elements: [wrap, meter, text] };
 }
 
 // ===== Multi-Vault Info =====
@@ -616,30 +655,133 @@ function render() {
   }
 }
 
-function renderLoading() {
-  return el('div', { class: 'auth-container', 'data-tauri-drag-region': '' },
-    el('div', { class: 'auth-card' }, [
-      el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('lock') }),
-      el('div', { class: 'auth-title' }, '文件保险箱'),
-      el('div', { class: 'auth-desc' }, '正在检查保险箱状态…')
+const AUTH_SHOWCASE_PRESETS = {
+  unlock: {
+    badgeKind: 'shield',
+    title: 'FileLocker 安全空间',
+    subtitle: '纯本地离线加密，密码不存盘、不联网，仅在内存临时解密。',
+    features: [
+      { icon: 'lock', title: 'AES-256-GCM 流式分块加密', desc: '大文件分块独立鉴权，防篡改不落盘' },
+      { icon: 'key', title: 'Argon2id 抗暴力密钥派生', desc: '配合安全冷却与系统钥匙串双重保护' },
+      { icon: 'eye-off', title: '零明文预览与防窥保护', desc: '支持隐私遮罩与胁迫伪装保险箱隔离' }
+    ],
+    footText: '本地加密沙盒已就绪'
+  },
+  setup: {
+    badgeKind: 'shield',
+    title: '开启加密保险箱',
+    subtitle: '本地派生不可逆主密钥，您的数据完全由自己掌控。',
+    features: [
+      { icon: 'shield', title: '纯本地无后门', desc: '密码与密钥永不上传，作者也无法查看您的数据' },
+      { icon: 'key', title: '一次性应急恢复码', desc: '创建完成后请立即抄录或妥善保存' },
+      { icon: 'box', title: '多保险箱物理隔离', desc: '支持独立密码、独立目录与胁迫密码空间' }
+    ],
+    footText: '将在本机安全目录初始化'
+  },
+  recovery: {
+    badgeKind: 'key',
+    title: '安全恢复与密钥重封装',
+    subtitle: '通过一次性恢复码验证所有权并轮换新的主密码。',
+    features: [
+      { icon: 'key', title: '高熵恢复码本地校验', desc: '支持直接验证并重新封装保险箱主密钥' },
+      { icon: 'lock', title: '既有加密文件无损保留', desc: '重置密码后可立即解锁访问全部内容' },
+      { icon: 'refresh', title: '自动生成全新恢复码', desc: '重置成功瞬间作废旧恢复码以确保安全' }
+    ],
+    footText: '全程离线本地重封装'
+  }
+};
+
+function createAuthBadgeNode(kind = 'lock', extraClass = '') {
+  const safeKind = ['lock', 'unlock', 'shield', 'key', 'success'].includes(kind) ? kind : 'lock';
+  return el('div', {
+    class: `auth-badge-halo halo-${safeKind}` + (extraClass ? ' ' + extraClass : ''),
+    'data-tauri-drag-region': ''
+  }, [
+    el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg(safeKind) })
+  ]);
+}
+
+function createAuthShowcase(presetKey) {
+  const preset = AUTH_SHOWCASE_PRESETS[presetKey] || AUTH_SHOWCASE_PRESETS.unlock;
+  return el('div', { class: 'auth-showcase', 'data-tauri-drag-region': '' }, [
+    el('div', { class: 'auth-showcase-head', 'data-tauri-drag-region': '' }, [
+      createAuthBadgeNode(preset.badgeKind),
+      el('div', { class: 'auth-showcase-title', 'data-tauri-drag-region': '' }, preset.title),
+      el('div', { class: 'auth-showcase-sub', 'data-tauri-drag-region': '' }, preset.subtitle),
+      el('div', { class: 'auth-feature-list', 'data-tauri-drag-region': '' }, preset.features.map(f =>
+        el('div', { class: 'auth-feature-item' }, [
+          el('div', { class: 'auth-feature-icon', html: sfIcon(f.icon, 14, 1.85) }),
+          el('div', { class: 'auth-feature-body' }, [
+            el('div', { class: 'auth-feature-name' }, f.title),
+            el('div', { class: 'auth-feature-desc' }, f.desc)
+          ])
+        ])
+      ))
+    ]),
+    el('div', { class: 'auth-showcase-foot', 'data-tauri-drag-region': '' }, [
+      el('span', { class: 'auth-status-dot', 'aria-hidden': 'true' }),
+      el('span', {}, preset.footText)
     ])
+  ]);
+}
+
+function createAuthLayout({ showcaseKey = null, footerText = '所有文件仅在本地加密 · 密钥不离开本机' } = {}) {
+  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
+
+  container.appendChild(el('div', { class: 'auth-stage-decor', 'data-tauri-drag-region': '' }, [
+    el('div', { class: 'auth-dot-grid' }),
+    el('div', { class: 'auth-glow-orb orb-a' }),
+    el('div', { class: 'auth-glow-orb orb-b' })
+  ]));
+
+  container.appendChild(el('div', { class: 'auth-brand-corner', 'data-tauri-drag-region': '' }, [
+    el('span', { class: 'brand-icon', html: sfIcon('shield', 14, 1.9) }),
+    el('span', {}, 'FileLocker'),
+    el('span', { class: 'brand-tag' }, '本地安全库')
+  ]));
+
+  const card = el('div', {
+    class: 'auth-card' + (showcaseKey ? '' : ' auth-card-compact'),
+    'data-tauri-drag-region': ''
+  });
+  if (showcaseKey) card.appendChild(createAuthShowcase(showcaseKey));
+  const pane = el('div', { class: 'auth-form-pane', 'data-tauri-drag-region': '' });
+  card.appendChild(pane);
+  container.appendChild(card);
+
+  if (footerText) {
+    container.appendChild(el('div', { class: 'auth-footer-note', 'data-tauri-drag-region': '' }, [
+      el('span', { class: 'foot-icon', html: sfIcon('lock', 12, 1.9) }),
+      el('span', {}, footerText)
+    ]));
+  }
+
+  return { container, card, pane };
+}
+
+function renderLoading() {
+  const { container, pane } = createAuthLayout({ footerText: '' });
+  pane.append(
+    createAuthBadgeNode('lock'),
+    el('div', { class: 'auth-title' }, '文件保险箱'),
+    el('div', { class: 'auth-desc' }, '正在检查保险箱状态…')
   );
+  return container;
 }
 
 function renderSetup() {
-  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
-  const card = el('div', { class: 'auth-card', 'data-tauri-drag-region': '' });
+  const { container, pane } = createAuthLayout({ showcaseKey: 'setup' });
   const errDiv = el('div', { class: 'error-text' });
   const pwMeter = createPasswordInputWithMeter('设置主密码（至少 8 位）');
   const pwd1 = pwMeter.input;
-  const pwd2 = el('input', { type: 'password', class: 'form-input', placeholder: '确认主密码' });
+  const pwd2Field = createPasswordField({ placeholder: '确认主密码' });
+  const pwd2 = pwd2Field.input;
   const rememberCb = el('input', { type: 'checkbox' });
   rememberCb.checked = false; // 默认不勾选，符合最高安全基线
   let submitting = false;
 
-  const vaultName = getCurrentVaultName('默认保险箱');
   const vaultPill = createVaultPill({
-    style: 'margin: 0 auto 16px auto; width: fit-content;',
+    class: 'setup-pill',
     title: '切换保险箱'
   });
 
@@ -652,7 +794,7 @@ function renderSetup() {
     if (!check.valid) { errDiv.textContent = check.text; return; }
     if (p1 !== p2) { errDiv.textContent = '两次输入的密码不一致'; return; }
     submitting = true;
-    setButtonLoading(btn, true, '正在生成主密钥…', '创建并解锁', [pwd1, pwd2, rememberCb]);
+    setButtonLoading(btn, true, '正在生成主密钥…', '创建并解锁', [pwd1, pwMeter.eyeBtn, pwd2, pwd2Field.eyeBtn, rememberCb]);
     await waitNextPaint();
     try {
       const code = await invoke('setup_password', { password: p1, remember: rem });
@@ -664,7 +806,7 @@ function renderSetup() {
       render();
     } catch (e) {
       errDiv.textContent = e || '创建失败';
-      setButtonLoading(btn, false, '', '创建并解锁', [pwd1, pwd2, rememberCb]);
+      setButtonLoading(btn, false, '', '创建并解锁', [pwd1, pwMeter.eyeBtn, pwd2, pwd2Field.eyeBtn, rememberCb]);
       submitting = false;
     }
   };
@@ -672,18 +814,17 @@ function renderSetup() {
   pwd2.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); });
   const btn = el('button', { class: 'btn btn-primary', onclick: submit }, '创建并解锁');
 
-  card.append(
-    el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('lock') }),
+  pane.append(
+    createAuthBadgeNode('lock', 'auth-form-icon hide-on-split'),
+    el('div', { class: 'auth-title', 'data-tauri-drag-region': '' }, '初始化保险箱'),
     vaultPill,
-    el('div', { class: 'auth-title', 'data-tauri-drag-region': '' }, `初始化「${vaultName}」`),
     el('div', { class: 'auth-desc' }, '密码用于加密派生主密钥，请设置 8 位以上高强度密码。\n若忘记密码，仅可通过恢复码重置。'),
     ...pwMeter.elements,
-    pwd2,
+    pwd2Field.wrap,
     el('label', { class: 'form-checkbox' }, [rememberCb, ' 记住此保险箱密码']),
     el('div', { class: 'form-checkbox-hint' }, '仅建议在个人私有电脑开启，公共设备建议关闭以防凭据被访问。'),
     errDiv, btn
   );
-  container.appendChild(card);
   setTimeout(() => pwd1.focus(), 50);
   return container;
 }
@@ -715,19 +856,20 @@ function startLockoutCountdown(seconds, btn, input, errEl) {
 }
 
 function renderUnlock() {
-  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
-  const card = el('div', { class: 'auth-card', 'data-tauri-drag-region': '' });
+  const { container, pane } = createAuthLayout({
+    showcaseKey: 'unlock',
+    footerText: '所有文件仅在本地加密 · 密钥不离开本机 · 按 Return 键快速解锁'
+  });
   const errDiv = el('div', { class: 'error-text' });
-  const pwd = el('input', { type: 'password', class: 'form-input', placeholder: '输入密码' });
+  const pwdField = createPasswordField({ placeholder: '输入密码' });
+  const pwd = pwdField.input;
   const rememberCb = el('input', { type: 'checkbox' });
   rememberCb.checked = !!state.hasSavedPassword;
 
   let unlocking = false;
   const unlockBtn = el('button', { class: 'btn btn-primary', onclick: () => doUnlock() }, '解锁');
 
-  const vaultName = getCurrentVaultName('默认保险箱');
   const vaultPill = createVaultPill({
-    style: 'margin: 0 auto 16px auto; width: fit-content;',
     title: '切换保险箱'
   });
 
@@ -737,7 +879,7 @@ function renderUnlock() {
     errDiv.textContent = '';
     if (!p) { errDiv.textContent = '请输入密码'; return; }
     unlocking = true;
-    setButtonLoading(unlockBtn, true, '正在验证并解锁…', '解锁', [pwd, rememberCb, keychainBtn, bioBtn]);
+    setButtonLoading(unlockBtn, true, '正在验证并解锁…', '解锁', [pwd, pwdField.eyeBtn, rememberCb, keychainBtn, bioBtn]);
     await waitNextPaint();
     try {
       const entries = await invoke('unlock', { password: p, remember: rememberCb.checked });
@@ -750,7 +892,7 @@ function renderUnlock() {
     } catch (e) {
       const errStr = String(e || '解锁失败');
       errDiv.textContent = errStr;
-      setButtonLoading(unlockBtn, false, '', '解锁', [pwd, rememberCb, keychainBtn, bioBtn]);
+      setButtonLoading(unlockBtn, false, '', '解锁', [pwd, pwdField.eyeBtn, rememberCb, keychainBtn, bioBtn]);
       unlocking = false;
 
       // 提取剩余冷却秒数，触发倒计时 UI
@@ -767,14 +909,14 @@ function renderUnlock() {
     class: 'btn bio-btn',
     style: 'display:flex;align-items:center;justify-content:center;gap:6px;',
     onclick: () => doKeychainUnlock()
-  }, [el('span', { html: sfIcon('bolt', 15), style: 'display:inline-flex;' }), ' 使用已记住的密码解锁']);
+  }, [el('span', { class: 'bio-icon', html: sfIcon('bolt', 15, 1.8) }), ' 使用已记住的密码解锁']);
 
   const doKeychainUnlock = async () => {
     if (unlocking || state.lockoutRemaining > 0) return;
     unlocking = true;
     errDiv.textContent = '';
-    const restoreNodes = () => [el('span', { html: sfIcon('bolt', 15), style: 'display:inline-flex;' }), ' 使用已记住的密码解锁'];
-    setButtonLoading(keychainBtn, true, '正在解锁…', [], [pwd, rememberCb, unlockBtn]);
+    const restoreNodes = () => [el('span', { class: 'bio-icon', html: sfIcon('bolt', 15, 1.8) }), ' 使用已记住的密码解锁'];
+    setButtonLoading(keychainBtn, true, '正在解锁…', [], [pwd, pwdField.eyeBtn, rememberCb, unlockBtn]);
     await waitNextPaint();
     try {
       const entries = await invoke('unlock_with_keychain');
@@ -784,7 +926,7 @@ function renderUnlock() {
     } catch (e) {
       const errStr = String(e || '解锁失败，请输入密码');
       errDiv.textContent = errStr;
-      setButtonLoading(keychainBtn, false, '', restoreNodes(), [pwd, rememberCb, unlockBtn]);
+      setButtonLoading(keychainBtn, false, '', restoreNodes(), [pwd, pwdField.eyeBtn, rememberCb, unlockBtn]);
       unlocking = false;
 
       const match = errStr.match(/请等待\s*(\d+)\s*秒/);
@@ -798,14 +940,14 @@ function renderUnlock() {
     class: 'btn bio-btn',
     style: 'display:flex;align-items:center;justify-content:center;gap:6px;',
     onclick: () => doBioUnlock()
-  }, [el('span', { html: sfIcon('fingerprint', 16), style: 'display:inline-flex;' }), ' Touch ID 快速解锁']);
+  }, [el('span', { class: 'bio-icon', html: sfIcon('fingerprint', 17, 1.75) }), ' Touch ID 快速解锁']);
 
   const doBioUnlock = async () => {
     if (unlocking || state.lockoutRemaining > 0) return;
     unlocking = true;
     errDiv.textContent = '';
-    const restoreNodes = () => [el('span', { html: sfIcon('fingerprint', 16), style: 'display:inline-flex;' }), ' Touch ID 快速解锁'];
-    setButtonLoading(bioBtn, true, '请验证指纹或设备密码…', [], [pwd, rememberCb, unlockBtn]);
+    const restoreNodes = () => [el('span', { class: 'bio-icon', html: sfIcon('fingerprint', 17, 1.75) }), ' Touch ID 快速解锁'];
+    setButtonLoading(bioBtn, true, '请验证指纹或设备密码…', [], [pwd, pwdField.eyeBtn, rememberCb, unlockBtn]);
     await waitNextPaint();
     try {
       const entries = await invoke('unlock_with_biometrics');
@@ -815,7 +957,7 @@ function renderUnlock() {
     } catch (e) {
       const errStr = String(e || 'Touch ID 验证失败');
       errDiv.textContent = errStr;
-      setButtonLoading(bioBtn, false, '', restoreNodes(), [pwd, rememberCb, unlockBtn]);
+      setButtonLoading(bioBtn, false, '', restoreNodes(), [pwd, pwdField.eyeBtn, rememberCb, unlockBtn]);
       unlocking = false;
 
       const match = errStr.match(/请等待\s*(\d+)\s*秒/);
@@ -833,24 +975,24 @@ function renderUnlock() {
   };
   pwd.addEventListener('keydown', e => { if (e.key === 'Enter') doUnlock(); });
 
-  card.append(
-    el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('lock') }),
-    vaultPill,
-    el('div', { class: 'auth-title', 'data-tauri-drag-region': '' }, `解锁「${vaultName}」`),
-    pwd,
+  const controlsRow = el('div', { class: 'auth-controls-row' }, [
     el('label', { class: 'form-checkbox' }, [rememberCb, ' 记住密码']),
+    el('button', { type: 'button', class: 'link-btn', title: '用恢复码找回并重置密码', onclick: goRecovery }, '忘记密码？')
+  ]);
+
+  pane.append(
+    createAuthBadgeNode('lock', 'auth-form-icon hide-on-split'),
+    el('div', { class: 'auth-title', 'data-tauri-drag-region': '' }, '解锁保险箱'),
+    vaultPill,
+    pwdField.wrap,
+    controlsRow,
     errDiv,
     unlockBtn
   );
   if (state.hasSavedPassword) {
     const isBio = state.biometricsAvailable && state.biometricsEnabled;
-    card.append(
-      el('div', { class: 'auth-divider' }, el('span', {}, '或')),
-      isBio ? bioBtn : keychainBtn
-    );
+    pane.append(isBio ? bioBtn : keychainBtn);
   }
-  card.append(el('button', { class: 'link-btn', onclick: goRecovery }, '忘记密码？用恢复码找回'));
-  container.appendChild(card);
 
   if (state.lockoutRemaining > 0) {
     startLockoutCountdown(state.lockoutRemaining, unlockBtn, pwd, errDiv);
@@ -861,17 +1003,16 @@ function renderUnlock() {
 }
 
 function renderRecoveryCode() {
-  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
-  const card = el('div', { class: 'auth-card', 'data-tauri-drag-region': '' });
+  const { container, pane } = createAuthLayout({ showcaseKey: 'setup' });
   const copyBtn = el('button', {
     class: 'btn btn-secondary',
-    style: 'margin-bottom:12px;display:flex;align-items:center;justify-content:center;gap:6px;',
+    style: 'width:100%;margin-bottom:10px;display:flex;align-items:center;justify-content:center;gap:6px;',
     onclick: () => copySensitiveWithNotice(state.pendingRecoveryCode, '恢复码')
   }, [el('span', { html: sfIcon('clipboard', 15), style: 'display:inline-flex;' }), ' 复制恢复码']);
   const done = () => { state.pendingRecoveryCode = ''; enterMain(); };
 
-  card.append(
-    el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('shield') }),
+  pane.append(
+    createAuthBadgeNode('shield', 'auth-form-icon hide-on-split'),
     el('div', { class: 'auth-title' }, '请保存您的恢复码'),
     el('div', { class: 'auth-desc' }, '如果忘记密码，您可以使用此恢复码重置密码。'),
     el('div', { class: 'recovery-warning' }, '恢复码只显示一次！请务必妥善保存，丢失将无法找回。'),
@@ -879,19 +1020,18 @@ function renderRecoveryCode() {
     copyBtn,
     el('button', { class: 'btn btn-primary', onclick: done }, '我已保存，进入保险箱')
   );
-  container.appendChild(card);
   return container;
 }
 
 function renderRecoveryFlow() {
-  const container = el('div', { class: 'auth-container', 'data-tauri-drag-region': '' });
-  const card = el('div', { class: 'auth-card', 'data-tauri-drag-region': '' });
+  const { container, pane } = createAuthLayout({ showcaseKey: 'recovery' });
   const steps = el('div', { class: 'steps' });
   for (let i = 1; i <= 3; i++) steps.appendChild(el('div', { class: 'step-dot' + (i <= state.recoveryStep ? ' active' : '') }));
   const errDiv = el('div', { class: 'error-text' });
 
   if (state.recoveryStep === 1) {
     const codeInput = el('input', { class: 'form-input', placeholder: '请输入恢复码', value: state.recoveryCodeInput || '' });
+    const codeWrap = createAuthInputWrap(codeInput, { leftIcon: 'key' });
     codeInput.addEventListener('keydown', e => { if (e.key === 'Enter') next(); });
     const next = () => {
       if (!codeInput.value.trim()) { errDiv.textContent = '请输入恢复码'; return; }
@@ -899,20 +1039,20 @@ function renderRecoveryFlow() {
       state.recoveryStep = 2;
       render();
     };
-    card.append(
-      el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('key') }),
+    pane.append(
+      createAuthBadgeNode('key', 'auth-form-icon hide-on-split'),
       el('div', { class: 'auth-title' }, '使用恢复码重置'),
       el('div', { class: 'auth-desc' }, '第 1 步：输入您保存的恢复码'),
-      steps, codeInput, errDiv,
+      steps, codeWrap, errDiv,
       el('button', { class: 'btn btn-primary', onclick: next }, '下一步'),
-      el('br'),
       el('button', { class: 'link-btn', onclick: () => { state.screen = 'unlock'; render(); } }, '返回解锁')
     );
     setTimeout(() => codeInput.focus(), 50);
   } else if (state.recoveryStep === 2) {
     const pwMeter = createPasswordInputWithMeter('设置新密码（至少 8 位）');
     const p1 = pwMeter.input;
-    const p2 = el('input', { type: 'password', class: 'form-input', placeholder: '确认新密码' });
+    const p2Field = createPasswordField({ placeholder: '确认新密码' });
+    const p2 = p2Field.input;
     p1.addEventListener('keydown', e => { if (e.key === 'Enter') p2.focus(); });
     const confirmBtn = el('button', { class: 'btn btn-primary', onclick: () => next() }, '确认重置');
     const next = async () => {
@@ -920,7 +1060,7 @@ function renderRecoveryFlow() {
       const check = checkPasswordStrength(p1.value);
       if (!check.valid) { errDiv.textContent = check.text; return; }
       if (p1.value !== p2.value) { errDiv.textContent = '两次输入的密码不一致'; return; }
-      setButtonLoading(confirmBtn, true, '正在重置并重新加密…', '确认重置', [p1, p2]);
+      setButtonLoading(confirmBtn, true, '正在重置并重新加密…', '确认重置', [p1, pwMeter.eyeBtn, p2, p2Field.eyeBtn]);
       await waitNextPaint();
       try {
         const code = await invoke('recover_password', { recoveryCode: state.recoveryCodeInput, newPassword: p1.value });
@@ -929,17 +1069,16 @@ function renderRecoveryFlow() {
         render();
       } catch (e) {
         errDiv.textContent = e || '恢复失败，请检查恢复码';
-        setButtonLoading(confirmBtn, false, '', '确认重置', [p1, p2]);
+        setButtonLoading(confirmBtn, false, '', '确认重置', [p1, pwMeter.eyeBtn, p2, p2Field.eyeBtn]);
       }
     };
     p2.addEventListener('keydown', e => { if (e.key === 'Enter') next(); });
-    card.append(
-      el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('lock') }),
+    pane.append(
+      createAuthBadgeNode('lock', 'auth-form-icon hide-on-split'),
       el('div', { class: 'auth-title' }, '设置新密码'),
       el('div', { class: 'auth-desc' }, '第 2 步：设置新的 8 位以上高强度密码'),
-      steps, ...pwMeter.elements, p2, errDiv,
+      steps, ...pwMeter.elements, p2Field.wrap, errDiv,
       confirmBtn,
-      el('br'),
       el('button', {
         class: 'link-btn',
         onclick: () => { state.recoveryStep = 1; render(); }
@@ -948,7 +1087,7 @@ function renderRecoveryFlow() {
     setTimeout(() => p1.focus(), 50);
   } else {
     const copyBtn = el('button', {
-      class: 'btn btn-secondary', style: 'margin-bottom:12px;display:flex;align-items:center;justify-content:center;gap:6px;',
+      class: 'btn btn-secondary', style: 'width:100%;margin-bottom:10px;display:flex;align-items:center;justify-content:center;gap:6px;',
       onclick: () => copySensitiveWithNotice(state.pendingRecoveryCode, '恢复码')
     }, [el('span', { html: sfIcon('clipboard', 15), style: 'display:inline-flex;' }), ' 复制恢复码']);
     const done = async () => {
@@ -963,8 +1102,8 @@ function renderRecoveryFlow() {
         render();
       }
     };
-    card.append(
-      el('div', { class: 'lock-icon', 'data-tauri-drag-region': '', html: authBadgeSvg('success') }),
+    pane.append(
+      createAuthBadgeNode('success', 'auth-form-icon hide-on-split'),
       el('div', { class: 'auth-title' }, '密码重置成功'),
       el('div', { class: 'auth-desc' }, '第 3 步：请保存新的恢复码'),
       el('div', { class: 'recovery-warning' }, '旧恢复码已失效，请妥善保存新恢复码。'),
@@ -974,7 +1113,6 @@ function renderRecoveryFlow() {
       el('button', { class: 'btn btn-primary', onclick: done }, '我已保存')
     );
   }
-  container.appendChild(card);
   return container;
 }
 
@@ -1321,7 +1459,7 @@ function renderMain() {
   for (const e of state.entries) totalBytes += (e.size || 0);
   const statusBar = el('div', { class: 'status-bar' }, [
     el('span', {}, `${totalCount} 个项目 · 已用 ${formatSize(totalBytes)}`),
-    el('span', { style: 'opacity:0.75;' }, 'AES-256-GCM 零知识端到端加密')
+    el('span', { style: 'opacity:0.75;' }, 'AES-256-GCM 本地离线加密')
   ]);
 
   // 回收站专属保护状态条（常规浏览下由左侧 Finder 边栏承担筛选功能）
@@ -3691,10 +3829,10 @@ async function restoreZeroKnowledgeBackupAction(presetDir = null) {
     state.multiSelectMode = false;
     state.screen = 'unlock';
     closeModal();
-    showToast(`✓ 已从零知识镜像恢复保险箱「${info.name}」，请输入原主密码解锁`);
+    showToast(`✓ 已从加密备份恢复保险箱「${info.name}」，请输入原主密码解锁`);
     render();
   } catch (e) {
-    showError('从零知识备份恢复失败: ' + e);
+    showError('从加密备份恢复失败: ' + e);
   } finally {
     setTimeout(() => { state.pickingFile = false; }, 500);
   }
@@ -4827,7 +4965,7 @@ function showCrossVaultMoveModal(ids) {
 
 async function showZeroKnowledgeBackupModal() {
   const modal = el('div', { class: 'modal', style: 'max-width: 540px; width: 92%;' }, [
-    modalTitle('零知识增量自动备份', 'cloud'),
+    modalTitle('密文增量自动备份', 'cloud'),
     el('div', { style: 'padding:16px 0;color:var(--text-secondary);text-align:center;' }, '正在读取备份配置…')
   ]);
   showModal(modal);
@@ -4863,7 +5001,7 @@ async function showZeroKnowledgeBackupModal() {
           targetDir: dirInput.value.trim() || null,
           autoEnabled: autoCb.checked
         });
-        showToast('零知识增量备份配置已保存');
+        showToast('密文增量备份配置已保存');
       } catch (e) { errDiv.textContent = String(e); }
     };
 
@@ -4876,14 +5014,14 @@ async function showZeroKnowledgeBackupModal() {
         statusLine.textContent = '正在执行增量密文镜像同步…';
         const res = await invoke('sync_zero_knowledge_backup', { targetDir: dir });
         statusLine.textContent = `已同步至 ${res.target_dir}：更新 ${res.copied_files}，跳过 ${res.skipped_files}，裁剪 ${res.pruned_files}（传输 ${formatSize(res.synced_bytes)}）`;
-        showToast(`零知识增量备份成功（新增/更新 ${res.copied_files} 项）`);
+        showToast(`密文增量备份成功（新增/更新 ${res.copied_files} 项）`);
       } catch (e) {
         errDiv.textContent = String(e);
       }
     };
 
     modal.append(
-      modalTitle('零知识增量自动备份', 'cloud'),
+      modalTitle('密文增量自动备份', 'cloud'),
       el('div', { class: 'modal-desc' }, '目标目录内仅保留经 AES-256-GCM 加密的密文块与加密索引，可放心存放在 iCloud Drive / OneDrive / U 盘中，无需担心云盘泄密。'),
       el('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:10px;' }, [dirInput, pickBtn]),
       el('label', { class: 'form-checkbox' }, [autoCb, ' 正常锁定保险箱时自动静默增量同步']),
@@ -4903,7 +5041,7 @@ async function showZeroKnowledgeBackupModal() {
   } catch (e) {
     modal.innerHTML = '';
     modal.append(
-      modalTitle('零知识增量自动备份', 'cloud'),
+      modalTitle('密文增量自动备份', 'cloud'),
       el('div', { class: 'error-text' }, '加载失败: ' + e),
       el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
     );
