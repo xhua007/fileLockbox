@@ -6,9 +6,11 @@ use crate::media;
 use crate::models::{
     ActiveEditSession, AppConfig, AuditLogEntry, BackupSyncResult, BackupVerifyResult,
     ClipboardImportResult, ClipboardPayloadData, CreateVaultResult, CsvImportResult,
-    DuplicateGroup, EntryRevision, Keyring, OcrReindexResult, RedactRect, StorageCategoryStat,
-    VaultCleanupResult, VaultEntry, VaultHealthIssue, VaultHealthReport, VaultInfo, VaultProfile,
-    VaultStorageAnalysis, WatchFolderConfigInfo, WatchFolderScanResult,
+    DuplicateGroup, EntryRevision, Keyring, OcrReindexResult, PasswordHealthIssue,
+    PasswordHealthReport, QuickAccessCard, QuickAccessField, RedactRect, ShamirShardsResult,
+    StorageCategoryStat, TotpCodeResult, VaultCleanupResult, VaultEntry, VaultHealthIssue,
+    VaultHealthReport, VaultInfo, VaultProfile, VaultStorageAnalysis, WatchFolderConfigInfo,
+    WatchFolderScanResult,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
@@ -1790,6 +1792,9 @@ impl VaultManager {
                 indexed_text: None,
                 revisions: Vec::new(),
                 image_dhash: None,
+                remind_at: None,
+                remind_days_before: None,
+                remind_note: None,
             });
             vid
         };
@@ -2207,6 +2212,9 @@ impl VaultManager {
                 indexed_text: item.indexed_text,
                 revisions: Vec::new(),
                 image_dhash: item.image_dhash,
+                remind_at: None,
+                remind_days_before: None,
+                remind_note: None,
             };
             added.push(entry);
         }
@@ -3019,6 +3027,9 @@ impl VaultManager {
             indexed_text: None,
             revisions: Vec::new(),
             image_dhash: None,
+            remind_at: None,
+            remind_days_before: None,
+            remind_note: None,
         };
         self.entries.push(entry.clone());
         self.save_index()?;
@@ -3376,6 +3387,49 @@ impl VaultManager {
         Ok(names)
     }
 
+    /// 为重要证件或合同设置非破坏性到期续期提醒（到达到期日时仅做提前/逾期提醒，绝不删除文件）
+    pub fn set_entry_reminder(
+        &mut self,
+        id: &str,
+        remind_at: Option<i64>,
+        days_before: Option<u32>,
+        remind_note: Option<String>,
+    ) -> Result<VaultEntry, String> {
+        self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let clean_note = remind_note
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let clamped_days = days_before.map(|d| d.min(365));
+        self.entries[pos].remind_at = remind_at;
+        self.entries[pos].remind_days_before = if remind_at.is_some() {
+            Some(clamped_days.unwrap_or(30))
+        } else {
+            None
+        };
+        self.entries[pos].remind_note = if remind_at.is_some() {
+            clean_note
+        } else {
+            None
+        };
+        let updated = self.entries[pos].clone();
+        self.save_index()?;
+        self.append_audit_log(
+            "reminder",
+            "info",
+            if remind_at.is_some() {
+                format!("为「{}」设置了到期续期提醒", updated.name)
+            } else {
+                format!("清除了「{}」的到期提醒", updated.name)
+            },
+        );
+        Ok(updated)
+    }
+
     /// 检查当前保险箱是否已配置胁迫密码（处于伪装解锁模式时一律返回 false，确保绝不泄露伪装身份）。
     pub fn has_duress_password(&self) -> bool {
         if self.is_duress_mode || !self.keyring_path().exists() {
@@ -3442,6 +3496,9 @@ impl VaultManager {
             indexed_text: Some(note_text.to_string()),
             revisions: Vec::new(),
             image_dhash: None,
+            remind_at: None,
+            remind_days_before: None,
+            remind_note: None,
         }];
 
         let decoy_anchor = format!("{}__decoy", self.current_vault_id);
@@ -3673,6 +3730,134 @@ impl VaultManager {
         res
     }
 
+    fn collect_plain_items_for_share(
+        &self,
+        entry: &VaultEntry,
+        prefix: &str,
+        out: &mut Vec<(String, Vec<u8>)>,
+        total_bytes: &mut usize,
+        mk: &[u8; 32],
+    ) -> Result<(), String> {
+        const MAX_HTML_BUNDLE_BYTES: usize = 150 * 1024 * 1024;
+        if entry.kind == "vdir" {
+            let folder_prefix = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            let children: Vec<VaultEntry> = self
+                .entries
+                .iter()
+                .filter(|e| !e.is_deleted && e.parent_id.as_deref() == Some(entry.id.as_str()))
+                .cloned()
+                .collect();
+            for ch in children {
+                self.collect_plain_items_for_share(&ch, &folder_prefix, out, total_bytes, mk)?;
+            }
+            return Ok(());
+        }
+
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let mut plain = crypto::decrypt_file_to_bytes(&blob_path, mk)?;
+        if entry.kind == "folder" {
+            let dir_prefix = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{prefix}/{}", entry.name)
+            };
+            {
+                let mut folder_zip = zip::ZipArchive::new(std::io::Cursor::new(&plain))
+                    .map_err(|e| format!("读取文件夹归档失败: {e}"))?;
+                for i in 0..folder_zip.len() {
+                    let mut inner = folder_zip
+                        .by_index(i)
+                        .map_err(|e| format!("读取压缩条目失败: {e}"))?;
+                    let inner_name = inner.name().to_string();
+                    if inner.is_dir() || inner_name.contains("..") {
+                        continue;
+                    }
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut inner, &mut buf)
+                        .map_err(|e| format!("读取条目数据失败: {e}"))?;
+                    *total_bytes = total_bytes.saturating_add(buf.len());
+                    if *total_bytes > MAX_HTML_BUNDLE_BYTES {
+                        buf.zeroize();
+                        return Err("单文件 HTML 自解密包体积上限为 150 MB，超大容量请改用 .flock 格式".into());
+                    }
+                    out.push((format!("{dir_prefix}/{inner_name}"), buf));
+                }
+            }
+            plain.zeroize();
+        } else {
+            let file_name = if entry.kind == "note" {
+                format!("{}.md", entry.name.trim_end_matches(".note"))
+            } else {
+                entry.name.clone()
+            };
+            let rel_path = if prefix.is_empty() {
+                file_name
+            } else {
+                format!("{prefix}/{file_name}")
+            };
+            *total_bytes = total_bytes.saturating_add(plain.len());
+            if *total_bytes > MAX_HTML_BUNDLE_BYTES {
+                plain.zeroize();
+                return Err("单文件 HTML 自解密包体积上限为 150 MB，超大容量请改用 .flock 格式".into());
+            }
+            out.push((rel_path, plain));
+        }
+        Ok(())
+    }
+
+    /// 导出零客户端依赖、纯浏览器 WebCrypto 自解密的 `.html` 安全分享包
+    pub fn export_self_decrypting_html(
+        &self,
+        ids: &[String],
+        title: &str,
+        password: &str,
+        out_path: &str,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        if ids.is_empty() {
+            return Err("请至少选择一个要分享的条目".into());
+        }
+        let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut total_bytes = 0usize;
+        for id in ids {
+            let entry = self
+                .entries
+                .iter()
+                .find(|e| &e.id == id && !e.is_deleted)
+                .ok_or_else(|| format!("条目不存在: {id}"))?;
+            self.collect_plain_items_for_share(entry, "", &mut collected, &mut total_bytes, &mk)?;
+        }
+        if collected.is_empty() {
+            return Err("所选内容中不包含可导出的文件".into());
+        }
+        let pack_title = if title.trim().is_empty() {
+            "FileLocker_Share"
+        } else {
+            title.trim()
+        };
+        let res = crate::pack::write_self_decrypting_html(
+            &collected,
+            pack_title,
+            password,
+            Path::new(out_path),
+        );
+        for (_, mut buf) in collected {
+            buf.zeroize();
+        }
+        if res.is_ok() {
+            self.append_audit_log(
+                "export_html",
+                "info",
+                format!("导出自解密单文件 HTML 分享包「{pack_title}」（{} 项）", ids.len()),
+            );
+        }
+        res
+    }
+
     /// 将 `.flock` 独立加密包解密后直接导入当前已解锁的保险箱（零临时明文残留）。
     pub fn import_flock_pack(
         &mut self,
@@ -3841,6 +4026,9 @@ impl VaultManager {
             indexed_text,
             revisions: Vec::new(),
             image_dhash: None,
+            remind_at: None,
+            remind_days_before: None,
+            remind_note: None,
         };
         self.entries.push(entry);
         self.save_index()?;
@@ -3932,6 +4120,9 @@ impl VaultManager {
                 indexed_text: media::extract_searchable_text("note", note_bytes, true),
                 revisions: Vec::new(),
                 image_dhash: None,
+                remind_at: None,
+                remind_days_before: None,
+                remind_note: None,
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -4088,6 +4279,97 @@ impl VaultManager {
                 ));
             }
         };
+        self.finalize_password_recovery(mk, new_password, "已通过恢复码重置主密码并解锁")
+    }
+
+    /// 生成 Shamir (k-of-n) 门限密钥分片，用于无单点失窃风险的纸质/多点备份恢复
+    pub fn generate_recovery_shards(
+        &self,
+        threshold: u8,
+        total: u8,
+    ) -> Result<ShamirShardsResult, String> {
+        let mk = self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Err("伪装空间不支持导出真实门限恢复分片".into());
+        }
+        let shards = crypto::split_secret_shamir(&mk, threshold, total)?;
+        self.append_audit_log(
+            "recovery_shards",
+            "warn",
+            format!("已生成 {threshold}-of-{total} Shamir 密钥恢复分片"),
+        );
+        Ok(ShamirShardsResult {
+            threshold,
+            total,
+            shards,
+        })
+    }
+
+    /// 使用收集到的 Shamir 门限恢复分片重置主密码并直接解锁保险箱
+    pub fn recover_password_with_shards(
+        &mut self,
+        shards: Vec<String>,
+        new_password: &str,
+    ) -> Result<String, String> {
+        if !self.vault_exists() {
+            return Err("保险箱不存在".into());
+        }
+        validate_password_strength(new_password)?;
+
+        self.refresh_guard();
+        let now = Utc::now().timestamp();
+        if let Some(lockout) = self.recovery_lockout_until {
+            if now < lockout {
+                let remaining = lockout - now;
+                return Err(format!(
+                    "恢复验证输错次数过多，安全保护中，请等待 {remaining} 秒后再试"
+                ));
+            } else {
+                self.recovery_lockout_until = None;
+            }
+        }
+
+        let mk = match crypto::combine_shards_shamir(&shards) {
+            Ok(mk) if self.load_index_with_key(&mk).is_ok() => {
+                self.recovery_failed_attempts = 0;
+                self.recovery_lockout_until = None;
+                self.persist_guard();
+                mk
+            }
+            Ok(mut mk) => {
+                crypto::zeroize_slice(&mut mk);
+                return Err("分片不属于当前选中的保险箱".into());
+            }
+            Err(err_msg) => {
+                self.recovery_failed_attempts += 1;
+                let cooldown = Self::lockout_cooldown(self.recovery_failed_attempts);
+                if cooldown > 0 {
+                    self.recovery_lockout_until = Some(Utc::now().timestamp() + cooldown);
+                }
+                self.persist_guard();
+                self.record_pending_audit(
+                    "unlock_failed",
+                    "alert",
+                    &format!("分片恢复重置失败（连续第 {} 次尝试）", self.recovery_failed_attempts),
+                );
+                if cooldown > 0 {
+                    return Err(format!(
+                        "{err_msg}；安全冷却已触发，请等待 {} 秒后再试",
+                        cooldown
+                    ));
+                }
+                return Err(err_msg);
+            }
+        };
+        self.finalize_password_recovery(mk, new_password, "已通过 Shamir 门限分片重置主密码并解锁")
+    }
+
+    fn finalize_password_recovery(
+        &mut self,
+        mk: [u8; 32],
+        new_password: &str,
+        audit_msg: &str,
+    ) -> Result<String, String> {
         let _ = self.load_index_with_key(&mk)?;
         let new_recovery = crypto::generate_recovery_code();
         self.rewrite_keyring(&mk, new_password, &new_recovery)?;
@@ -4104,7 +4386,7 @@ impl VaultManager {
         let _ = self.purge_expired_trash();
         let _ = self.purge_expired_entries();
         self.flush_pending_audit_events();
-        self.append_audit_log("recovery", "warn", "已通过恢复码重置主密码并解锁");
+        self.append_audit_log("recovery", "warn", audit_msg);
         Ok(new_recovery)
     }
 
@@ -6612,6 +6894,9 @@ impl VaultManager {
                 indexed_text,
                 revisions: Vec::new(),
                 image_dhash: media::compute_image_dhash(&final_bytes),
+                remind_at: None,
+                remind_days_before: None,
+                remind_note: None,
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -6914,6 +7199,9 @@ impl VaultManager {
                 indexed_text,
                 revisions: Vec::new(),
                 image_dhash: None,
+                remind_at: None,
+                remind_days_before: None,
+                remind_note: None,
             });
             imported_count += 1;
         }
@@ -6940,6 +7228,505 @@ impl VaultManager {
             skipped_count,
             format_detected,
         })
+    }
+
+    fn is_totp_card_field(label: &str, value: &str) -> bool {
+        let lower_val = value.trim().to_ascii_lowercase();
+        if lower_val.starts_with("otpauth://") {
+            return true;
+        }
+        let lower_lbl = label.trim().to_ascii_lowercase();
+        (lower_lbl.contains("totp")
+            || lower_lbl.contains("otp")
+            || lower_lbl.contains("动态")
+            || lower_lbl.contains("令牌")
+            || (lower_lbl.contains("二次验证") && !lower_lbl.contains("备用")))
+            && !value.trim().is_empty()
+    }
+
+    fn is_password_audit_field(label: &str, secret: bool, value: &str) -> bool {
+        if value.trim().is_empty() || Self::is_totp_card_field(label, value) {
+            return false;
+        }
+        let lower_lbl = label.trim().to_ascii_lowercase();
+        if lower_lbl.contains("恢复") || lower_lbl.contains("备注") || lower_lbl.contains("note") {
+            return false;
+        }
+        secret
+            || lower_lbl.contains("密码")
+            || lower_lbl.contains("口令")
+            || lower_lbl.contains("password")
+            || lower_lbl.contains("pass")
+            || lower_lbl == "pin"
+    }
+
+    fn is_weak_password_value(pw: &str) -> Option<&'static str> {
+        let char_count = pw.chars().count();
+        if char_count < 8 {
+            return Some("口令长度不足 8 位，极易被暴力字典破解");
+        }
+        let lower = pw.to_ascii_lowercase();
+        if [
+            "123456",
+            "12345678",
+            "123456789",
+            "password",
+            "qwerty",
+            "qwertyuiop",
+            "11111111",
+            "88888888",
+            "admin123",
+            "abc12345",
+        ]
+        .iter()
+        .any(|&pat| lower == pat || lower.contains(pat))
+        {
+            return Some("包含常见弱口令模式或连续键盘/数字序列");
+        }
+        let has_upper = pw.chars().any(|c| c.is_ascii_uppercase());
+        let has_lower = pw.chars().any(|c| c.is_ascii_lowercase());
+        let has_digit = pw.chars().any(|c| c.is_ascii_digit());
+        let has_sym = pw.chars().any(|c| !c.is_alphanumeric());
+        let classes = [has_upper, has_lower, has_digit, has_sym]
+            .iter()
+            .filter(|&&b| b)
+            .count();
+        if char_count < 12 && classes < 2 {
+            return Some("字符种类单一且长度较短，建议升级为 12 位以上混合口令");
+        }
+        None
+    }
+
+    /// 离线扫描库内所有账号密码卡片，识别密码复用、弱口令与超 1 年未改密风险
+    pub fn audit_password_health(&self) -> Result<PasswordHealthReport, String> {
+        let mk = self.require_unlocked()?;
+        let now_ms = Utc::now().timestamp_millis();
+        const ONE_YEAR_MS: i64 = 365 * 86_400 * 1000;
+
+        let mut scanned_cards = 0usize;
+        let mut issues = Vec::new();
+        let mut weak_card_ids = HashSet::new();
+        let mut old_card_ids = HashSet::new();
+        let mut unhealthy_card_ids = HashSet::new();
+        let mut reuse_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+
+        for entry in &self.entries {
+            if entry.is_deleted || entry.kind != "note" {
+                continue;
+            }
+            let blob_path = self.data_dir.join(&entry.cipher_path);
+            let mut plain = match crypto::decrypt_file_to_bytes(&blob_path, &mk) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let parsed = serde_json::from_slice::<serde_json::Value>(&plain).ok();
+            plain.zeroize();
+            let Some(json_val) = parsed else {
+                continue;
+            };
+            if !json_val
+                .get("__fl_card_v1")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            scanned_cards += 1;
+            let title = entry.name.trim_end_matches(".note").to_string();
+            let last_changed = entry
+                .revisions
+                .iter()
+                .map(|r| r.saved_at)
+                .max()
+                .unwrap_or(entry.added_at)
+                .max(entry.added_at);
+            let mut card_has_password = false;
+
+            if let Some(fields) = json_val.get("fields").and_then(|f| f.as_array()) {
+                for f in fields {
+                    let lbl = f.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                    let val = f.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    let secret = f.get("secret").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !Self::is_password_audit_field(lbl, secret, val) {
+                        continue;
+                    }
+                    card_has_password = true;
+                    let pw_hash = crypto::sha256_bytes(val.as_bytes());
+                    reuse_map
+                        .entry(pw_hash)
+                        .or_default()
+                        .push((entry.id.clone(), title.clone()));
+
+                    if let Some(reason) = Self::is_weak_password_value(val) {
+                        if weak_card_ids.insert(entry.id.clone()) {
+                            unhealthy_card_ids.insert(entry.id.clone());
+                            issues.push(PasswordHealthIssue {
+                                entry_id: entry.id.clone(),
+                                entry_name: title.clone(),
+                                issue_type: "weak".into(),
+                                severity: "high".into(),
+                                detail: format!("字段「{lbl}」{reason}"),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if card_has_password && (now_ms - last_changed) > ONE_YEAR_MS {
+                old_card_ids.insert(entry.id.clone());
+                unhealthy_card_ids.insert(entry.id.clone());
+                issues.push(PasswordHealthIssue {
+                    entry_id: entry.id.clone(),
+                    entry_name: title,
+                    issue_type: "old".into(),
+                    severity: "medium".into(),
+                    detail: "密码已超过 365 天未更新，建议定期轮换".into(),
+                });
+            }
+        }
+
+        let mut reused_groups = 0usize;
+        for (_hash, holders) in reuse_map {
+            let unique_cards: Vec<(String, String)> = {
+                let mut seen = HashSet::new();
+                holders
+                    .into_iter()
+                    .filter(|(id, _)| seen.insert(id.clone()))
+                    .collect()
+            };
+            if unique_cards.len() >= 2 {
+                reused_groups += 1;
+                let names_joined: Vec<&str> =
+                    unique_cards.iter().take(3).map(|(_, n)| n.as_str()).collect();
+                for (id, name) in &unique_cards {
+                    unhealthy_card_ids.insert(id.clone());
+                    issues.push(PasswordHealthIssue {
+                        entry_id: id.clone(),
+                        entry_name: name.clone(),
+                        issue_type: "reused".into(),
+                        severity: "high".into(),
+                        detail: format!(
+                            "与 {} 处卡片共用相同口令（{}），存在撞库扩散风险",
+                            unique_cards.len(),
+                            names_joined.join(" / ")
+                        ),
+                    });
+                }
+            }
+        }
+
+        let healthy_cards = scanned_cards.saturating_sub(unhealthy_card_ids.len());
+        Ok(PasswordHealthReport {
+            scanned_cards,
+            healthy_cards,
+            weak_count: weak_card_ids.len(),
+            reused_groups,
+            old_count: old_card_ids.len(),
+            issues,
+        })
+    }
+
+    /// 列出适合快速取用浮窗的机密便签与隐私卡片（敏感值保持脱敏掩码，不向列表接口返回明文密码）
+    pub fn quick_access_cards(&self) -> Result<Vec<QuickAccessCard>, String> {
+        let mk = self.require_unlocked()?;
+        let mut cards = Vec::new();
+        let mut active_notes: Vec<&VaultEntry> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_deleted && e.kind == "note")
+            .collect();
+        active_notes.sort_by(|a, b| {
+            b.is_starred
+                .cmp(&a.is_starred)
+                .then_with(|| b.added_at.cmp(&a.added_at))
+        });
+
+        for entry in active_notes {
+            let blob_path = self.data_dir.join(&entry.cipher_path);
+            let mut plain = match crypto::decrypt_file_to_bytes(&blob_path, &mk) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let title = entry.name.trim_end_matches(".note").to_string();
+            let parsed = serde_json::from_slice::<serde_json::Value>(&plain).ok();
+            let mut template = None;
+            let mut fields = Vec::new();
+
+            if let Some(ref json_val) = parsed {
+                if json_val
+                    .get("__fl_card_v1")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    template = json_val
+                        .get("template")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    if let Some(arr) = json_val.get("fields").and_then(|f| f.as_array()) {
+                        for (idx, f) in arr.iter().enumerate() {
+                            let lbl = f
+                                .get("label")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("字段")
+                                .to_string();
+                            let val = f.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                            if val.trim().is_empty() {
+                                continue;
+                            }
+                            let secret =
+                                f.get("secret").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let is_totp = Self::is_totp_card_field(&lbl, val);
+                            let preview = if secret || is_totp {
+                                "••••••••".to_string()
+                            } else {
+                                let t: String = val.trim().chars().take(28).collect();
+                                if val.trim().chars().count() > 28 {
+                                    format!("{t}…")
+                                } else {
+                                    t
+                                }
+                            };
+                            fields.push(QuickAccessField {
+                                index: idx,
+                                label: lbl,
+                                secret,
+                                preview,
+                                is_totp,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if fields.is_empty() && template.is_none() {
+                let text = String::from_utf8_lossy(&plain).trim().to_string();
+                if !text.is_empty() {
+                    fields.push(QuickAccessField {
+                        index: 0,
+                        label: "便签正文".into(),
+                        secret: true,
+                        preview: "••••••••".into(),
+                        is_totp: false,
+                    });
+                }
+            }
+            plain.zeroize();
+
+            cards.push(QuickAccessCard {
+                id: entry.id.clone(),
+                name: title,
+                is_starred: entry.is_starred,
+                updated_at: entry.last_accessed_at.unwrap_or(entry.added_at),
+                template,
+                fields,
+            });
+        }
+        Ok(cards)
+    }
+
+    fn read_card_field_value(&self, id: &str, field_index: usize) -> Result<(String, String, bool), String> {
+        let mk = self.require_unlocked()?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id && !e.is_deleted && e.kind == "note")
+            .ok_or_else(|| "便签或隐私卡片不存在".to_string())?;
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let mut plain = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let parsed = serde_json::from_slice::<serde_json::Value>(&plain).ok();
+        if let Some(json_val) = parsed {
+            if json_val
+                .get("__fl_card_v1")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let f = json_val
+                    .get("fields")
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.get(field_index))
+                    .ok_or_else(|| "目标字段索引不存在".to_string())?;
+                let lbl = f
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("字段")
+                    .to_string();
+                let val = f
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                plain.zeroize();
+                let is_totp = Self::is_totp_card_field(&lbl, &val);
+                return Ok((lbl, val, is_totp));
+            }
+        }
+        let raw_text = String::from_utf8_lossy(&plain).to_string();
+        plain.zeroize();
+        if field_index != 0 {
+            return Err("自由文本便签仅包含正文内容".into());
+        }
+        Ok(("便签正文".into(), raw_text, false))
+    }
+
+    /// 根据库内卡片字段计算实时 RFC 6238 动态口令（秘钥本身仅停留于后端内存）
+    pub fn compute_entry_totp(
+        &self,
+        id: &str,
+        field_index: usize,
+        timestamp_secs: Option<u64>,
+    ) -> Result<TotpCodeResult, String> {
+        let (_lbl, mut val, is_totp) = self.read_card_field_value(id, field_index)?;
+        if !is_totp {
+            val.zeroize();
+            return Err("该字段未配置有效的 TOTP 密钥".into());
+        }
+        let ts = timestamp_secs.unwrap_or_else(|| Utc::now().timestamp().max(0) as u64);
+        let res = crypto::compute_totp(&val, ts);
+        val.zeroize();
+        res
+    }
+
+    /// 复制快速取用卡片中的指定字段（若为 TOTP 字段则自动实时计算 6 位动态验证码后复制）
+    pub fn copy_quick_access_field_payload(
+        &mut self,
+        id: &str,
+        field_index: usize,
+    ) -> Result<(String, ClipboardPayloadData), String> {
+        let (lbl, mut val, is_totp) = self.read_card_field_value(id, field_index)?;
+        let text_out = if is_totp {
+            let ts = Utc::now().timestamp().max(0) as u64;
+            let otp = crypto::compute_totp(&val, ts)?;
+            val.zeroize();
+            otp.code
+        } else {
+            val
+        };
+        if text_out.trim().is_empty() {
+            return Err(format!("字段「{lbl}」内容为空"));
+        }
+        self.record_entry_access(id);
+        Ok((
+            if is_totp {
+                format!("{lbl} 动态验证码")
+            } else {
+                lbl
+            },
+            ClipboardPayloadData {
+                kind: "text".into(),
+                text: Some(text_out),
+                image_bytes: None,
+            },
+        ))
+    }
+
+    /// 对 PDF 文件逐页栅格化并叠防篡改斜纹水印后导出为扁平只读 PDF（彻底剥离原文本层防删改水印）
+    pub fn export_pdf_with_watermark(
+        &mut self,
+        id: &str,
+        dest_path: &str,
+        text: &str,
+        color_mode: &str,
+        opacity: f64,
+        tiled: bool,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id && !e.is_deleted && e.kind == "file")
+            .ok_or_else(|| "PDF 文件不存在".to_string())?
+            .clone();
+        if !entry.name.to_ascii_lowercase().ends_with(".pdf") {
+            return Err("仅支持对 PDF 文件执行防篡改栅格化水印导出".into());
+        }
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let mut raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let out_pdf = media::pdf_with_watermark_bytes(&raw, text, color_mode, opacity, tiled)?;
+        raw.zeroize();
+        atomic_write(Path::new(dest_path), &out_pdf)?;
+        self.record_entry_access(id);
+        self.append_audit_log(
+            "export",
+            "info",
+            format!("已为 PDF「{}」生成防篡改栅格化水印副本", entry.name),
+        );
+        Ok(())
+    }
+
+    /// 将 1~2 张证件照片（如身份证正反面）按标准 A4 复印件比例拼版并可选叠加防盗用斜纹水印导出为 `.pdf` 或 `.jpg`
+    pub fn export_id_card_a4_collage(
+        &mut self,
+        ids: &[String],
+        dest_path: &str,
+        watermark_text: Option<String>,
+        color_mode: &str,
+        opacity: f64,
+        tiled: bool,
+        output_format: &str,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        if ids.is_empty() || ids.len() > 2 {
+            return Err("证件正反面 A4 拼图请选中 1 至 2 张照片".into());
+        }
+        let mut raw_images = Vec::with_capacity(ids.len());
+        for id in ids {
+            let entry = self
+                .entries
+                .iter()
+                .find(|e| e.id == *id && !e.is_deleted && e.kind == "file")
+                .ok_or_else(|| format!("图片条目不存在: {id}"))?;
+            let blob_path = self.data_dir.join(&entry.cipher_path);
+            let raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+            raw_images.push(raw);
+        }
+        let res_bytes = media::id_card_a4_collage_bytes(
+            &raw_images,
+            watermark_text.as_deref(),
+            color_mode,
+            opacity,
+            tiled,
+            output_format,
+        );
+        for mut buf in raw_images {
+            buf.zeroize();
+        }
+        let out_bytes = res_bytes?;
+        atomic_write(Path::new(dest_path), &out_bytes)?;
+        for id in ids {
+            self.record_entry_access(id);
+        }
+        self.append_audit_log(
+            "export",
+            "info",
+            format!("已生成 {} 张证件的 A4 合版复印件（{output_format}）", ids.len()),
+        );
+        Ok(())
+    }
+
+    /// 定时与设备重连后台自动增量备份检查：启用了自动备份且距上次备份不少于 `min_interval_secs` 时自动同步
+    pub fn maybe_run_auto_backup(&mut self, min_interval_secs: i64) -> Result<Option<BackupSyncResult>, String> {
+        if !self.is_unlocked || self.is_duress_mode {
+            return Ok(None);
+        }
+        let (target_opt, auto_enabled, last_at_opt) = self.get_backup_config();
+        let Some(target_dir) = target_opt else {
+            return Ok(None);
+        };
+        if !auto_enabled {
+            return Ok(None);
+        }
+        let target_path = Path::new(&target_dir);
+        if !target_path.exists() || !target_path.is_dir() {
+            return Ok(None);
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        if let Some(last_ms) = last_at_opt {
+            if min_interval_secs > 0 && (now_ms - last_ms) < min_interval_secs.saturating_mul(1000) {
+                return Ok(None);
+            }
+        }
+        let res = self.sync_zero_knowledge_backup(Some(target_dir))?;
+        Ok(Some(res))
     }
 
     /// 从零知识增量备份镜像目录（`FileLocker_Backup_<id>` 或包含单个备份目录的父目录）恢复为一个独立的新保险箱
@@ -7459,6 +8246,9 @@ mod tests {
             indexed_text: None,
             revisions: Vec::new(),
             image_dhash: None,
+            remind_at: None,
+            remind_days_before: None,
+            remind_note: None,
         });
         vm.save_index().unwrap();
 
@@ -7532,6 +8322,9 @@ mod tests {
             indexed_text: None,
             revisions: Vec::new(),
             image_dhash: None,
+            remind_at: None,
+            remind_days_before: None,
+            remind_note: None,
         });
         vm.save_index().unwrap();
 
@@ -7558,6 +8351,9 @@ mod tests {
             indexed_text: None,
             revisions: Vec::new(),
             image_dhash: None,
+            remind_at: None,
+            remind_days_before: None,
+            remind_note: None,
         });
         vm.save_index().unwrap();
 
@@ -9577,6 +10373,175 @@ mod tests {
             .unwrap();
         assert_eq!(clip_img.kind, "image");
         assert!(clip_img.image_bytes.unwrap().starts_with(&[0xFF, 0xD8]));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_totp_password_audit_reminders_shamir_html_and_autobackup() {
+        let base = std::env::temp_dir().join(format!("fl_suite_v4_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongMaster#2027", false).unwrap();
+
+        // 1. 账号卡片（含 TOTP 与相同弱口令复用）
+        let card1 = serde_json::json!({
+            "__fl_card_v1": true,
+            "template": "account",
+            "fields": [
+                { "label": "网站/应用", "value": "GitHub", "secret": false },
+                { "label": "账号", "value": "alice@example.com", "secret": false },
+                { "label": "登录密码", "value": "123456", "secret": true },
+                { "label": "TOTP 密钥", "value": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "secret": true }
+            ]
+        });
+        let card2 = serde_json::json!({
+            "__fl_card_v1": true,
+            "template": "account",
+            "fields": [
+                { "label": "网站/应用", "value": "GitLab", "secret": false },
+                { "label": "登录密码", "value": "123456", "secret": true }
+            ]
+        });
+        let n1 = vm
+            .save_note(None, "GitHub账号", &serde_json::to_string(&card1).unwrap())
+            .unwrap();
+        let _n2 = vm
+            .save_note(None, "GitLab账号", &serde_json::to_string(&card2).unwrap())
+            .unwrap();
+
+        // Quick Access 列表不泄漏敏感密码明文，且支持直接计算与复制 TOTP 动态码
+        let qa_list = vm.quick_access_cards().unwrap();
+        assert_eq!(qa_list.len(), 2);
+        let gh_qa = qa_list.iter().find(|c| c.id == n1.id).unwrap();
+        assert!(gh_qa.fields.iter().any(|f| f.secret && f.preview == "••••••••"));
+        let totp_field = gh_qa.fields.iter().find(|f| f.is_totp).unwrap();
+        let totp_res = vm.compute_entry_totp(&n1.id, totp_field.index, Some(59)).unwrap();
+        assert_eq!(totp_res.code, "287082");
+
+        let (clip_lbl, clip_payload) = vm
+            .copy_quick_access_field_payload(&n1.id, totp_field.index)
+            .unwrap();
+        assert!(clip_lbl.contains("动态验证码"));
+        assert_eq!(clip_payload.text.unwrap().len(), 6);
+
+        // 离线密码健康审计应检出弱口令与复用
+        let health = vm.audit_password_health().unwrap();
+        assert_eq!(health.scanned_cards, 2);
+        assert_eq!(health.weak_count, 2);
+        assert_eq!(health.reused_groups, 1);
+
+        // 2. 非破坏性到期续期提醒
+        let remind_ts = Utc::now().timestamp_millis() + 7 * 86_400 * 1000;
+        let updated = vm
+            .set_entry_reminder(&n1.id, Some(remind_ts), Some(15), Some("续签令牌".into()))
+            .unwrap();
+        assert_eq!(updated.remind_at, Some(remind_ts));
+        assert_eq!(updated.remind_days_before, Some(15));
+        assert_eq!(vm.purge_expired_entries().unwrap().len(), 0);
+
+        // 3. 自解密单文件 HTML 分享包导出
+        let out_html = base.join("portable_share.html");
+        vm.export_self_decrypting_html(
+            std::slice::from_ref(&n1.id),
+            "GitHub交接包",
+            "SharePass999",
+            &out_html.to_string_lossy(),
+        )
+        .unwrap();
+        let html_str = fs::read_to_string(&out_html).unwrap();
+        assert!(html_str.contains("fl-payload"));
+
+        // 4. 自动增量备份调度
+        let bk_dir = base.join("auto_bk");
+        fs::create_dir_all(&bk_dir).unwrap();
+        vm.set_backup_config(Some(bk_dir.to_string_lossy().to_string()), true).unwrap();
+        let bk_res = vm.maybe_run_auto_backup(0).unwrap();
+        assert!(bk_res.is_some());
+
+        // 5. Shamir 2-of-3 恢复分片生成 + 使用分片重置主密码
+        let shards_res = vm.generate_recovery_shards(2, 3).unwrap();
+        assert_eq!(shards_res.threshold, 2);
+        assert_eq!(shards_res.shards.len(), 3);
+
+        vm.lock();
+        let new_rec = vm
+            .recover_password_with_shards(
+                vec![shards_res.shards[0].clone(), shards_res.shards[2].clone()],
+                "NewShamirPass!2027",
+            )
+            .unwrap();
+        assert!(!new_rec.is_empty());
+        assert!(vm.is_unlocked);
+        vm.lock();
+        assert!(vm.unlock("NewShamirPass!2027", false).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_pdf_watermark_and_id_card_a4_collage_vault() {
+        let base = std::env::temp_dir().join(format!("fl_pdf_a4_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2027", false).unwrap();
+
+        let w = 80usize;
+        let h = 50usize;
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        let file_size: u32 = 54 + (w * 3 * h) as u32;
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(h as i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&((w * 3 * h) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        bmp.resize(file_size as usize, 210u8);
+
+        let p1 = base.join("id_front.bmp");
+        let p2 = base.join("id_back.bmp");
+        fs::write(&p1, &bmp).unwrap();
+        fs::write(&p2, &bmp).unwrap();
+        let added = vm
+            .add_files(vec![
+                p1.to_string_lossy().to_string(),
+                p2.to_string_lossy().to_string(),
+            ])
+            .unwrap();
+
+        let out_a4_pdf = base.join("id_a4.pdf");
+        vm.export_id_card_a4_collage(
+            &[added[0].id.clone(), added[1].id.clone()],
+            &out_a4_pdf.to_string_lossy(),
+            Some("仅供入职办理".into()),
+            "crimson",
+            0.35,
+            true,
+            "pdf",
+        )
+        .unwrap();
+        assert!(fs::read(&out_a4_pdf).unwrap().starts_with(b"%PDF-1.4"));
+
+        // 将生成的 PDF 入库后再测 PDF 栅格化防篡改水印导出
+        let added_pdf = vm
+            .add_files(vec![out_a4_pdf.to_string_lossy().to_string()])
+            .unwrap();
+        let out_wm_pdf = base.join("contract_wm.pdf");
+        vm.export_pdf_with_watermark(
+            &added_pdf[0].id,
+            &out_wm_pdf.to_string_lossy(),
+            "严禁复制扩散",
+            "slate",
+            0.30,
+            true,
+        )
+        .unwrap();
+        assert!(fs::read(&out_wm_pdf).unwrap().starts_with(b"%PDF-1.4"));
 
         let _ = fs::remove_dir_all(&base);
     }

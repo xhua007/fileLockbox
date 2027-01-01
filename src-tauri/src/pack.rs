@@ -395,3 +395,300 @@ fn hex_encode(bytes: &[u8]) -> String {
     }
     s
 }
+
+fn guess_mime_for_html(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".txt")
+        || lower.ends_with(".md")
+        || lower.ends_with(".csv")
+        || lower.ends_with(".json")
+    {
+        "text/plain;charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// 生成零客户端依赖、纯浏览器 WebCrypto (PBKDF2-HMAC-SHA256 60万轮 + AES-256-GCM) 自解密单文件 HTML 包。
+pub fn write_self_decrypting_html(
+    items: &[(String, Vec<u8>)],
+    title: &str,
+    password: &str,
+    out_path: &Path,
+) -> Result<(), String> {
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm, Nonce,
+    };
+    use base64::Engine as _;
+
+    if password.chars().count() < 4 {
+        return Err("传输口令至少需要 4 位字符".into());
+    }
+    if items.is_empty() {
+        return Err("请至少包含一个可导出条目".into());
+    }
+
+    #[derive(Serialize)]
+    struct HtmlBundleEntry {
+        name: String,
+        size: usize,
+        offset: usize,
+        mime: String,
+    }
+
+    let mut meta_list = Vec::with_capacity(items.len());
+    let mut raw_concat = Vec::new();
+    for (name, bytes) in items {
+        let offset = raw_concat.len();
+        raw_concat.extend_from_slice(bytes);
+        meta_list.push(HtmlBundleEntry {
+            name: name.clone(),
+            size: bytes.len(),
+            offset,
+            mime: guess_mime_for_html(name).to_string(),
+        });
+    }
+
+    let meta_json =
+        serde_json::to_vec(&meta_list).map_err(|e| format!("序列化 HTML 清单失败: {e}"))?;
+    let mut plain = Vec::with_capacity(8 + 4 + meta_json.len() + raw_concat.len());
+    plain.extend_from_slice(b"FLHTML01");
+    plain.extend_from_slice(&(meta_json.len() as u32).to_be_bytes());
+    plain.extend_from_slice(&meta_json);
+    plain.extend_from_slice(&raw_concat);
+    raw_concat.zeroize();
+
+    let mut salt = [0u8; 16];
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut iv);
+    let iterations: u32 = crypto::PBKDF2_ITERATIONS;
+    let mut key = crypto::derive_key_password_with_iter(password, &salt, iterations);
+
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("初始化 AES 失败: {e}"))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+        .map_err(|e| format!("AES-GCM 加密失败: {e}"))?;
+    key.zeroize();
+    plain.zeroize();
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let payload_obj = serde_json::json!({
+        "v": 1,
+        "title": title,
+        "kdf": "PBKDF2-SHA256",
+        "iter": iterations,
+        "salt": b64.encode(salt),
+        "iv": b64.encode(iv),
+        "cipher": b64.encode(&ciphertext),
+        "count": items.len(),
+        "created_at": Utc::now().timestamp_millis(),
+    });
+    let safe_json = serde_json::to_string(&payload_obj)
+        .map_err(|e| format!("序列化载荷 JSON 失败: {e}"))?
+        .replace("</", "<\\/");
+
+    let safe_title = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>{safe_title} - FileLocker 安全加密包</title>
+<style>
+  :root {{ color-scheme: light dark; --bg:#f5f5f7; --card:#ffffff; --text:#1d1d1f; --sub:#6e6e73; --line:rgba(60,60,67,0.16); --blue:#007aff; --danger:#ff3b30; }}
+  @media (prefers-color-scheme:dark) {{ :root {{ --bg:#161618; --card:#232326; --text:#f5f5f7; --sub:#98989d; --line:rgba(255,255,255,0.14); --blue:#0a84ff; }} }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; min-height:100vh; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif; background:var(--bg); color:var(--text); display:flex; align-items:center; justify-content:center; padding:24px; }}
+  .card {{ width:100%; max-width:560px; background:var(--card); border:0.5px solid var(--line); border-radius:18px; padding:28px; box-shadow:0 20px 50px rgba(0,0,0,0.12); }}
+  .badge {{ display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:999px; background:rgba(0,122,255,0.12); color:var(--blue); font-size:12px; font-weight:600; margin-bottom:12px; }}
+  h1 {{ margin:0 0 6px; font-size:20px; letter-spacing:-0.3px; }}
+  .desc {{ font-size:13px; color:var(--sub); line-height:1.55; margin-bottom:18px; }}
+  input {{ width:100%; padding:11px 13px; border-radius:10px; border:1px solid var(--line); background:transparent; color:var(--text); font-size:14px; outline:none; margin-bottom:12px; }}
+  input:focus {{ border-color:var(--blue); box-shadow:0 0 0 3px rgba(0,122,255,0.18); }}
+  button {{ border:none; border-radius:10px; padding:10px 16px; font-size:14px; font-weight:600; cursor:pointer; background:var(--blue); color:#fff; width:100%; }}
+  button:disabled {{ opacity:0.55; cursor:default; }}
+  .err {{ color:var(--danger); font-size:12.5px; margin:8px 0 0; min-height:18px; }}
+  .list {{ margin-top:16px; border:0.5px solid var(--line); border-radius:12px; overflow:hidden; }}
+  .row {{ display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; border-bottom:0.5px solid var(--line); font-size:13px; }}
+  .row:last-child {{ border-bottom:none; }}
+  .row-name {{ flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:500; }}
+  .row-meta {{ font-size:11.5px; color:var(--sub); font-variant-numeric:tabular-nums; }}
+  .btn-sm {{ width:auto; padding:5px 11px; font-size:12px; border-radius:7px; background:rgba(0,122,255,0.12); color:var(--blue); }}
+  .preview-box {{ margin-top:14px; padding:12px; border-radius:10px; border:0.5px solid var(--line); max-height:320px; overflow:auto; font-size:12.5px; }}
+  .preview-box img {{ max-width:100%; border-radius:8px; display:block; margin:0 auto; }}
+  .preview-box pre {{ margin:0; white-space:pre-wrap; word-break:break-word; font-family:ui-monospace,monospace; }}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="badge">AES-256-GCM 离线浏览器自解密</div>
+  <h1 id="pkgTitle">{safe_title}</h1>
+  <div class="desc" id="pkgMeta">正在初始化安全解密环境…</div>
+  <div id="unlockPane">
+    <input id="pw" type="password" placeholder="输入提取口令（纯本地浏览器计算解密，不上传任何数据）"/>
+    <button id="unlockBtn">立即解密查看</button>
+    <div class="err" id="err"></div>
+  </div>
+  <div id="filesPane" style="display:none;">
+    <div class="list" id="fileList"></div>
+    <div class="preview-box" id="previewBox" style="display:none;"></div>
+  </div>
+</div>
+<script id="fl-payload" type="application/json">{safe_json}</script>
+<script>
+(function(){{
+  const payload = JSON.parse(document.getElementById('fl-payload').textContent);
+  document.getElementById('pkgMeta').textContent = '共 ' + payload.count + ' 个加密文件 · PBKDF2-SHA256 (' + payload.iter.toLocaleString() + ' 轮) + AES-256-GCM';
+  const b64ToBytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const fmtSize = n => n < 1024 ? n + ' B' : (n < 1048576 ? (n/1024).toFixed(1)+' KB' : (n/1048576).toFixed(2)+' MB');
+  const btn = document.getElementById('unlockBtn');
+  const pw = document.getElementById('pw');
+  const err = document.getElementById('err');
+  async function runUnlock(){{
+    err.textContent = '';
+    if(!window.crypto || !window.crypto.subtle){{ err.textContent = '当前浏览环境不支持 WebCrypto，请改用 Chrome / Safari / Edge 打开本文件。'; return; }}
+    if(!pw.value){{ err.textContent = '请输入提取口令'; return; }}
+    btn.disabled = true; btn.textContent = '正在派生密钥并解密…';
+    try {{
+      const enc = new TextEncoder();
+      const baseKey = await crypto.subtle.importKey('raw', enc.encode(pw.value), 'PBKDF2', false, ['deriveKey']);
+      const aesKey = await crypto.subtle.deriveKey(
+        {{ name:'PBKDF2', salt:b64ToBytes(payload.salt), iterations:payload.iter, hash:'SHA-256' }},
+        baseKey,
+        {{ name:'AES-GCM', length:256 }},
+        false,
+        ['decrypt']
+      );
+      const decBuf = await crypto.subtle.decrypt({{ name:'AES-GCM', iv:b64ToBytes(payload.iv) }}, aesKey, b64ToBytes(payload.cipher));
+      const bytes = new Uint8Array(decBuf);
+      const magic = new TextDecoder().decode(bytes.slice(0, 8));
+      if(magic !== 'FLHTML01') throw new Error('无效格式');
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const metaLen = dv.getUint32(8, false);
+      const meta = JSON.parse(new TextDecoder().decode(bytes.slice(12, 12 + metaLen)));
+      const dataStart = 12 + metaLen;
+      document.getElementById('unlockPane').style.display = 'none';
+      const filesPane = document.getElementById('filesPane');
+      const list = document.getElementById('fileList');
+      const preview = document.getElementById('previewBox');
+      filesPane.style.display = 'block';
+      list.innerHTML = '';
+      meta.forEach(item => {{
+        const slice = bytes.slice(dataStart + item.offset, dataStart + item.offset + item.size);
+        const row = document.createElement('div'); row.className = 'row';
+        const nm = document.createElement('span'); nm.className = 'row-name'; nm.textContent = item.name;
+        const sz = document.createElement('span'); sz.className = 'row-meta'; sz.textContent = fmtSize(item.size);
+        row.appendChild(nm); row.appendChild(sz);
+        if(item.mime.startsWith('image/') || item.mime.startsWith('text/')){{
+          const pvBtn = document.createElement('button'); pvBtn.className = 'btn-sm'; pvBtn.textContent = '预览';
+          pvBtn.onclick = () => {{
+            preview.style.display = 'block'; preview.innerHTML = '';
+            if(item.mime.startsWith('image/')){{
+              const img = document.createElement('img');
+              img.src = URL.createObjectURL(new Blob([slice], {{ type:item.mime }}));
+              preview.appendChild(img);
+            }} else {{
+              const pre = document.createElement('pre');
+              pre.textContent = new TextDecoder().decode(slice);
+              preview.appendChild(pre);
+            }}
+          }};
+          row.appendChild(pvBtn);
+        }}
+        const dlBtn = document.createElement('button'); dlBtn.className = 'btn-sm'; dlBtn.textContent = '保存';
+        dlBtn.onclick = () => {{
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(new Blob([slice], {{ type:item.mime }}));
+          a.download = item.name.split('/').pop() || 'file';
+          a.click();
+        }};
+        row.appendChild(dlBtn);
+        list.appendChild(row);
+      }});
+    }} catch(e) {{
+      err.textContent = '提取口令错误或文件已被篡改';
+      btn.disabled = false; btn.textContent = '立即解密查看';
+    }}
+  }}
+  btn.addEventListener('click', runUnlock);
+  pw.addEventListener('keydown', e => {{ if(e.key === 'Enter') runUnlock(); }});
+}})();
+</script>
+</body>
+</html>"#
+    );
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    }
+    fs::write(out_path, html.as_bytes()).map_err(|e| format!("写入自解密 HTML 文件失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_self_decrypting_html_roundtrip() {
+        use aes_gcm::{aead::Aead, KeyInit, Aes256Gcm, Nonce};
+        use base64::Engine as _;
+
+        let dir = std::env::temp_dir().join(format!("fl_html_pack_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let out_html = dir.join("share.html");
+
+        let items = vec![
+            ("contract</script>.txt".to_string(), b"Confidential Agreement 2027".to_vec()),
+            ("photo.png".to_string(), vec![137, 80, 78, 71, 13, 10, 26, 10]),
+        ];
+        write_self_decrypting_html(&items, "Test<Share>", "share-pass-888", &out_html).unwrap();
+
+        let html = fs::read_to_string(&out_html).unwrap();
+        assert!(!html.contains("</script>.txt"), "文件名中的闭合 script 标签必须被转义");
+        let start = html.find(r#"<script id="fl-payload" type="application/json">"#).unwrap()
+            + r#"<script id="fl-payload" type="application/json">"#.len();
+        let end = html[start..].find("</script>").unwrap() + start;
+        let payload_json = html[start..end].replace("<\\/", "</");
+        let val: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let salt = b64.decode(val["salt"].as_str().unwrap()).unwrap();
+        let iv = b64.decode(val["iv"].as_str().unwrap()).unwrap();
+        let cipher_bytes = b64.decode(val["cipher"].as_str().unwrap()).unwrap();
+        let iter = val["iter"].as_u64().unwrap() as u32;
+
+        let key = crypto::derive_key_password_with_iter("share-pass-888", &salt, iter);
+        let dec = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .decrypt(Nonce::from_slice(&iv), cipher_bytes.as_slice())
+            .unwrap();
+        assert_eq!(&dec[..8], b"FLHTML01");
+        let meta_len = u32::from_be_bytes([dec[8], dec[9], dec[10], dec[11]]) as usize;
+        let meta: Vec<serde_json::Value> = serde_json::from_slice(&dec[12..12 + meta_len]).unwrap();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0]["name"].as_str().unwrap(), "contract</script>.txt");
+        let data_start = 12 + meta_len;
+        let len0 = meta[0]["size"].as_u64().unwrap() as usize;
+        assert_eq!(&dec[data_start..data_start + len0], b"Confidential Agreement 2027");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1507,7 +1507,206 @@ async function runTests() {
     console.log('✅ Test 10: 智能视图、边栏目录树、Cmd+K指令面板、图片局部打码与复制、CSV导入、dHash相似图及双语切换全部通过');
   }
 
-  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (10/10 组场景)！');
+  // ---- Test 11: TOTP动态口令、快速取用浮窗、口令安全体检、到期提醒、证件A4拼图与PDF水印、自解密HTML、Shamir分片恢复 ----
+  {
+    const h = await createHarness();
+    const soonRemindAt = Date.now() + 5 * 86400 * 1000;
+    h.setInvokeHandler(async (cmd, args) => {
+      if (cmd === 'pick_save_path') return '/tmp/' + ((args && args.defaultName) || 'export.out');
+      if (cmd === 'quick_access_cards') {
+        return [{
+          id: 'card1',
+          name: 'GitHub账号',
+          is_starred: true,
+          updated_at: Date.now(),
+          template: 'account',
+          fields: [
+            { index: 0, label: '账号', secret: false, preview: 'alice@example.com', is_totp: false },
+            { index: 1, label: '登录密码', secret: true, preview: '••••••••', is_totp: false },
+            { index: 2, label: 'TOTP 动态密钥', secret: true, preview: '••••••••', is_totp: true }
+          ]
+        }];
+      }
+      if (cmd === 'compute_entry_totp' || cmd === 'generate_totp_code') {
+        return { code: '287082', remaining_secs: 19, period: 30, digits: 6, issuer: null, account: null };
+      }
+      if (cmd === 'copy_quick_access_field') return 'TOTP 动态密钥 动态验证码';
+      if (cmd === 'copy_sensitive_text') return null;
+      if (cmd === 'audit_password_health') {
+        return {
+          scanned_cards: 2,
+          healthy_cards: 0,
+          weak_count: 1,
+          reused_groups: 1,
+          old_count: 1,
+          issues: [
+            { entry_id: 'card1', entry_name: 'GitHub账号', issue_type: 'weak', severity: 'high', detail: '口令过短' },
+            { entry_id: 'card1', entry_name: 'GitHub账号', issue_type: 'reused', severity: 'high', detail: '与 2 处卡片共用口令' }
+          ]
+        };
+      }
+      if (cmd === 'read_note') {
+        return JSON.stringify({
+          __fl_card_v1: true,
+          template: 'account',
+          fields: [
+            { label: '登录账号', value: 'alice@example.com', secret: false },
+            { label: 'TOTP 动态密钥', value: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ', secret: true }
+          ]
+        });
+      }
+      if (cmd === 'set_entry_reminder') {
+        const idx = h.state.entries.findIndex(e => e.id === args.id);
+        if (idx !== -1) {
+          h.state.entries[idx] = {
+            ...h.state.entries[idx],
+            remind_at: args.remindAt,
+            remind_days_before: args.daysBefore,
+            remind_note: args.remindNote
+          };
+        }
+        return h.state.entries[idx] || null;
+      }
+      if (cmd === 'export_id_card_a4_collage' || cmd === 'export_pdf_with_watermark' || cmd === 'export_self_decrypting_html') {
+        return null;
+      }
+      if (cmd === 'generate_recovery_shards') {
+        return {
+          threshold: args.threshold || 2,
+          total: args.total || 3,
+          shards: [
+            'FLSHARD1-2O3-1-AAAAAA-BBBBBB',
+            'FLSHARD1-2O3-2-CCCCCC-DDDDDD',
+            'FLSHARD1-2O3-3-EEEEEE-FFFFFF'
+          ]
+        };
+      }
+      if (cmd === 'recover_password_with_shards') return 'NEW-REC-CODE-2027-XXXX';
+      return undefined;
+    });
+
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.viewMode = 'list';
+    s.currentTab = 'files';
+    s.currentFolderId = null;
+    s.reminderBannerDismissed = false;
+
+    h.setEntries([
+      { id: 'card1', name: 'GitHub账号.note', kind: 'note', size: 220, cipher_path: 'c1.enc', added_at: 1700000001000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'id_f', name: 'id_front.jpg', kind: 'file', size: 4096, cipher_path: 'if.enc', added_at: 1700000002000, parent_id: null, is_deleted: false, tags: ['证件'], remind_at: soonRemindAt, remind_days_before: 30, remind_note: '身份证换领' },
+      { id: 'id_b', name: 'id_back.jpg', kind: 'file', size: 4096, cipher_path: 'ib.enc', added_at: 1700000003000, parent_id: null, is_deleted: false, tags: ['证件'] },
+      { id: 'pdf1', name: 'lease_contract.pdf', kind: 'file', size: 8192, cipher_path: 'p1.enc', added_at: 1700000004000, parent_id: null, is_deleted: false, tags: [] }
+    ]);
+
+    h.sandbox.render();
+    h.flushTimers();
+
+    // 1. 到期续期提醒横幅 + 智能视图 + 设置弹窗
+    const filterBar = h.doc.querySelector('#filterBar');
+    assert(filterBar && filterBar.style.display !== 'none' && filterBar.textContent.includes('到期管家'), '存在即将到期证件时应显示提醒横幅');
+    h.doc.querySelector('#viewRemindersBannerBtn').click();
+    assert.strictEqual(s.filterType, 'reminders', '点击提醒横幅立即查看应切入到期提醒视图');
+    assert.strictEqual(s.filteredEntries.length, 1);
+
+    h.sandbox.showReminderModal(s.entries[3]);
+    h.doc.querySelector('#reminderNoteInput').value = '租房合同续签';
+    h.doc.querySelector('#saveReminderBtn').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'set_entry_reminder' && c.args.id === 'pdf1' && c.args.remindNote === '租房合同续签'), '保存到期提醒应调用 set_entry_reminder');
+    h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="all"]').click();
+
+    // 2. 全局快速取用浮窗 (Cmd+Shift+K) 与实时 TOTP 复制
+    h.doc.dispatchEvent({ type: 'keydown', key: 'k', metaKey: true, shiftKey: true, target: h.doc.body, preventDefault() {} });
+    await new Promise(r => setTimeout(r, 20));
+    const qaModal = h.doc.querySelector('#quickAccessModal');
+    assert(qaModal, 'Cmd+Shift+K 应打开快速取用浮窗');
+    const totpValEl = qaModal.querySelector('.totp-btn .qa-field-val');
+    assert(totpValEl && totpValEl.textContent.includes('287 082'), '快速取用卡片应计算并格式化展示实时 6 位 TOTP 动态码');
+    qaModal.querySelector('.totp-btn').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'copy_quick_access_field' && c.args.id === 'card1' && c.args.fieldIndex === 2), '点击 TOTP 按钮应通过后端安全计算并复制动态验证码');
+    h.sandbox.closeModal();
+
+    // 3. 卡片编辑器内置 2FA 实时口令渲染
+    h.sandbox.openNoteModal(s.entries[0]);
+    await new Promise(r => setTimeout(r, 20));
+    const cardTotpPill = h.doc.querySelector('.totp-pill');
+    assert(cardTotpPill && cardTotpPill.textContent.includes('287 082'), '卡片编辑窗含 TOTP 字段时应实时渲染 2FA 动态码胶囊');
+    h.doc.querySelectorAll('.modal-overlay button').find(b => b.textContent === '取消').click();
+
+    // 4. 离线账号口令安全体检 (#gearMenu password-health)
+    const pwHealthMenuBtn = h.doc.querySelector('#gearMenu [data-action="password-health"]');
+    h.doc.dispatchEvent({ type: 'click', target: pwHealthMenuBtn, preventDefault() {}, stopPropagation() {} });
+    await new Promise(r => setTimeout(r, 20));
+    const phModal = h.doc.querySelector('#passwordHealthModal');
+    assert(phModal && phModal.textContent.includes('弱口令') && phModal.textContent.includes('密码复用组'), '口令体检弹窗应展示扫描汇总与风险条目');
+    h.sandbox.closeModal();
+
+    // 5. 证件正反面标准 A4 拼图导出 + PDF 防篡改栅格化水印 + .html 自解密分享包
+    s.multiSelectMode = true;
+    s.selectedIds.clear();
+    s.selectedIds.add('id_f');
+    s.selectedIds.add('id_b');
+    h.sandbox.render();
+    const collageBtn = h.doc.querySelector('#idCollageActionBtn');
+    assert(collageBtn, '选中 2 张图片时操作栏应展示「证件A4拼图…」按钮');
+    collageBtn.click();
+    h.doc.querySelector('#collageFmtJpgBtn').click();
+    h.doc.querySelector('#confirmIdCollageBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    const collageCall = h.ipcCalls.find(c => c.cmd === 'export_id_card_a4_collage');
+    assert(collageCall && collageCall.args.ids.length === 2 && collageCall.args.outputFormat === 'jpg', '点击证件拼图导出应传入两张图片与输出格式');
+
+    // 验证 PDF 右键菜单放开水印选项且调用 export_pdf_with_watermark
+    s.contextMenuTargetId = 'pdf1';
+    h.sandbox.showContextMenu(10, 10);
+    const pdfWmCtxItem = h.doc.querySelector('#contextMenu [data-action="watermark"]');
+    assert(pdfWmCtxItem && pdfWmCtxItem.style.display !== 'none', 'PDF 右键菜单应支持加水印安全导出');
+    h.sandbox.showWatermarkExportModal(s.entries[3]);
+    h.doc.querySelector('#confirmWatermarkExportBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'export_pdf_with_watermark' && c.args.id === 'pdf1'), 'PDF 加水印弹窗确认后应调用 export_pdf_with_watermark');
+
+    // 导出自解密单文件 .html
+    h.sandbox.showExportFlockPackModal(['id_f'], '证件分享');
+    h.doc.querySelector('#packFormatHtmlBtn').click();
+    h.doc.querySelector('#flockPackPwInput').value = 'Share1234';
+    h.doc.querySelector('#confirmPackExportBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'export_self_decrypting_html' && c.args.password === 'Share1234'), '切换自解密 HTML 格式打包应调用 export_self_decrypting_html');
+
+    // 6. Shamir 2-of-3 恢复分片生成 + 登录恢复页面分片重置流程
+    const shamirMenuBtn = h.doc.querySelector('#gearMenu [data-action="shamir-shards"]');
+    h.doc.dispatchEvent({ type: 'click', target: shamirMenuBtn, preventDefault() {}, stopPropagation() {} });
+    h.doc.querySelector('#generateShardsBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.strictEqual(h.doc.querySelectorAll('#shamirShardsResult .shard-box').length, 3, '2-of-3 门限应展示 3 份独立分片');
+    h.sandbox.closeModal();
+
+    s.screen = 'recovery-flow';
+    s.recoveryStep = 1;
+    h.sandbox.render();
+    h.doc.querySelector('#recModeShardsBtn').click();
+    h.doc.querySelector('#recoveryShardsInput').value = 'FLSHARD1-2O3-1-AAAAAA-BBBBBB\nFLSHARD1-2O3-3-EEEEEE-FFFFFF';
+    h.doc.querySelector('#app button.btn-primary').click();
+    h.flushTimers();
+    assert.strictEqual(s.recoveryStep, 2, '贴入 2 份有效分片后应进入第 2 步重设密码');
+    const pwInputs = h.doc.querySelectorAll('#app input.form-input');
+    pwInputs[0].value = 'StrongRecovered#2027';
+    pwInputs[1].value = 'StrongRecovered#2027';
+    h.doc.querySelector('#app button.btn-primary').click();
+    h.flushTimers();
+    await new Promise(r => setTimeout(r, 20));
+    h.flushTimers();
+    assert(h.ipcCalls.some(c => c.cmd === 'recover_password_with_shards' && c.args.shards.length === 2), '分片找回密码第 2 步应调用 recover_password_with_shards');
+
+    console.log('✅ Test 11: TOTP动态口令、快速取用浮窗、口令安全体检、到期提醒、证件A4拼图与PDF水印、自解密HTML及Shamir分片恢复全部通过');
+  }
+
+  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (11/11 组场景)！');
 }
 
 runTests().catch(err => {

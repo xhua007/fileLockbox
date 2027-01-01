@@ -33,6 +33,8 @@ const state = {
   pendingRecoveryCode: '',
   recoveryStep: 1,
   recoveryCodeInput: '',
+  recoveryMode: 'code', // 'code' | 'shards'
+  recoveryShardsInput: '',
   modalOpen: false,
   lockoutRemaining: 0,
   lockoutInterval: null,
@@ -44,8 +46,9 @@ const state = {
   activeEdits: new Set(),
   pickingFile: false,
   currentTab: 'files', // 'files' | 'trash'
-  filterType: 'all', // 'all' | 'starred' | 'recents' | 'untagged' | 'large' | 'expiring' | 'note' | 'image' | 'document' | 'media' | 'other'
+  filterType: 'all', // 'all' | 'starred' | 'recents' | 'untagged' | 'large' | 'expiring' | 'reminders' | 'note' | 'image' | 'document' | 'media' | 'other'
   filterTag: '',
+  reminderBannerDismissed: false,
   trashRetentionDays: 30,
   webdavRunning: false,
   viewMode: localStorage.getItem('filelocker_view_mode') === 'grid' ? 'grid' : 'list',
@@ -143,7 +146,8 @@ const SF_ICON_PATHS = {
   copy: '<rect x="8.5" y="8.5" width="11" height="11.5" rx="2"/><path d="M5.5 15.5H5A1.5 1.5 0 0 1 3.5 14V5A1.5 1.5 0 0 1 5 3.5h9A1.5 1.5 0 0 1 15.5 5v.5"/>',
   command: '<path d="M8 8V6a2 2 0 1 0-2 2h12a2 2 0 1 0-2-2v12a2 2 0 1 0 2-2H6a2 2 0 1 0 2 2V8z"/>',
   redact: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.4"/><path d="M8.5 9.5h3v3h-3zM12.5 9.5h3v3h-3zM8.5 13.5h3v2.5h-3z"/>',
-  'chevron-right': '<path d="M9.5 6.5l5.5 5.5-5.5 5.5"/>'
+  'chevron-right': '<path d="M9.5 6.5l5.5 5.5-5.5 5.5"/>',
+  bell: '<path d="M6.2 14.5v-3.8a5.8 5.8 0 0 1 11.6 0v3.8l1.6 2.5H4.6l1.6-2.5z"/><path d="M10 19.2a2.2 2.2 0 0 0 4 0"/>'
 };
 
 const I18N_EN = {
@@ -160,6 +164,10 @@ const I18N_EN = {
   '未打标签': 'Untagged',
   '大文件 (>10MB)': 'Large (>10MB)',
   '即将自毁': 'Expiring Soon',
+  '到期提醒': 'Reminders',
+  '快速取用': 'Quick Access',
+  '账号口令安全体检…': 'Password Health Audit…',
+  '设置到期续期提醒…': 'Set Expiry Reminder…',
   '文件夹': 'Folders',
   '标签': 'Tags',
   '回收站': 'Trash',
@@ -1147,24 +1155,66 @@ function renderRecoveryFlow() {
   const errDiv = el('div', { class: 'error-text' });
 
   if (state.recoveryStep === 1) {
-    const codeInput = el('input', { class: 'form-input', placeholder: '请输入恢复码', value: state.recoveryCodeInput || '' });
-    const codeWrap = createAuthInputWrap(codeInput, { leftIcon: 'key' });
-    codeInput.addEventListener('keydown', e => { if (e.key === 'Enter') next(); });
-    const next = () => {
-      if (!codeInput.value.trim()) { errDiv.textContent = '请输入恢复码'; return; }
-      state.recoveryCodeInput = codeInput.value.trim();
-      state.recoveryStep = 2;
-      render();
-    };
-    pane.append(
-      createAuthBadgeNode('key', 'auth-form-icon hide-on-split'),
-      el('div', { class: 'auth-title' }, '使用恢复码重置'),
-      el('div', { class: 'auth-desc' }, '第 1 步：输入您保存的恢复码'),
-      steps, codeWrap, errDiv,
-      el('button', { class: 'btn btn-primary', onclick: next }, '下一步'),
-      el('button', { class: 'link-btn', onclick: () => { state.screen = 'unlock'; render(); } }, '返回解锁')
-    );
-    setTimeout(() => codeInput.focus(), 50);
+    const modeSeg = el('div', { class: 'seg-group', style: 'margin-bottom:12px;' }, [
+      el('button', {
+        id: 'recModeCodeBtn',
+        class: 'seg-btn' + (state.recoveryMode !== 'shards' ? ' active' : ''),
+        onclick: () => { state.recoveryMode = 'code'; render(); }
+      }, '24 位恢复码'),
+      el('button', {
+        id: 'recModeShardsBtn',
+        class: 'seg-btn' + (state.recoveryMode === 'shards' ? ' active' : ''),
+        onclick: () => { state.recoveryMode = 'shards'; render(); }
+      }, 'Shamir 门限分片')
+    ]);
+
+    if (state.recoveryMode === 'shards') {
+      const shardsInput = el('textarea', {
+        id: 'recoveryShardsInput',
+        class: 'form-input',
+        style: 'min-height:110px;font-family:monospace;font-size:12px;line-height:1.5;resize:vertical;',
+        placeholder: '每行粘贴 1 份 FLSHARD1-... 恢复分片（如 2-of-3 门限只需贴入任意 2 份）',
+        value: state.recoveryShardsInput || ''
+      });
+      shardsInput.value = state.recoveryShardsInput || '';
+      const nextShards = () => {
+        const lines = shardsInput.value.split('\n').map(l => l.trim()).filter(Boolean);
+        if (lines.length < 2) { errDiv.textContent = '请至少贴入 2 份有效的 Shamir 恢复分片'; return; }
+        state.recoveryShardsInput = shardsInput.value;
+        state.recoveryStep = 2;
+        render();
+      };
+      pane.append(
+        createAuthBadgeNode('key', 'auth-form-icon hide-on-split'),
+        el('div', { class: 'auth-title' }, '使用恢复码重置'),
+        modeSeg,
+        el('div', { class: 'auth-desc' }, '第 1 步：粘贴凑齐门限数量的 Shamir 密钥分片'),
+        steps, shardsInput, errDiv,
+        el('button', { class: 'btn btn-primary', onclick: nextShards }, '下一步'),
+        el('button', { class: 'link-btn', onclick: () => { state.screen = 'unlock'; render(); } }, '返回解锁')
+      );
+      setTimeout(() => shardsInput.focus(), 50);
+    } else {
+      const codeInput = el('input', { class: 'form-input', placeholder: '请输入恢复码', value: state.recoveryCodeInput || '' });
+      const codeWrap = createAuthInputWrap(codeInput, { leftIcon: 'key' });
+      codeInput.addEventListener('keydown', e => { if (e.key === 'Enter') next(); });
+      const next = () => {
+        if (!codeInput.value.trim()) { errDiv.textContent = '请输入恢复码'; return; }
+        state.recoveryCodeInput = codeInput.value.trim();
+        state.recoveryStep = 2;
+        render();
+      };
+      pane.append(
+        createAuthBadgeNode('key', 'auth-form-icon hide-on-split'),
+        el('div', { class: 'auth-title' }, '使用恢复码重置'),
+        modeSeg,
+        el('div', { class: 'auth-desc' }, '第 1 步：输入您保存的恢复码'),
+        steps, codeWrap, errDiv,
+        el('button', { class: 'btn btn-primary', onclick: next }, '下一步'),
+        el('button', { class: 'link-btn', onclick: () => { state.screen = 'unlock'; render(); } }, '返回解锁')
+      );
+      setTimeout(() => codeInput.focus(), 50);
+    }
   } else if (state.recoveryStep === 2) {
     const pwMeter = createPasswordInputWithMeter('设置新密码（至少 8 位）');
     const p1 = pwMeter.input;
@@ -1180,12 +1230,18 @@ function renderRecoveryFlow() {
       setButtonLoading(confirmBtn, true, '正在重置并重新加密…', '确认重置', [p1, pwMeter.eyeBtn, p2, p2Field.eyeBtn]);
       await waitNextPaint();
       try {
-        const code = await invoke('recover_password', { recoveryCode: state.recoveryCodeInput, newPassword: p1.value });
+        const code = state.recoveryMode === 'shards'
+          ? await invoke('recover_password_with_shards', {
+              shards: (state.recoveryShardsInput || '').split('\n').map(l => l.trim()).filter(Boolean),
+              newPassword: p1.value
+            })
+          : await invoke('recover_password', { recoveryCode: state.recoveryCodeInput, newPassword: p1.value });
         state.pendingRecoveryCode = code;
+        state.recoveryShardsInput = '';
         state.recoveryStep = 3;
         render();
       } catch (e) {
-        errDiv.textContent = e || '恢复失败，请检查恢复码';
+        errDiv.textContent = e || '恢复失败，请检查恢复凭证';
         setButtonLoading(confirmBtn, false, '', '确认重置', [p1, pwMeter.eyeBtn, p2, p2Field.eyeBtn]);
       }
     };
@@ -1199,7 +1255,7 @@ function renderRecoveryFlow() {
       el('button', {
         class: 'link-btn',
         onclick: () => { state.recoveryStep = 1; render(); }
-      }, '上一步：修改恢复码')
+      }, '上一步：修改恢复凭证')
     );
     setTimeout(() => p1.focus(), 50);
   } else {
@@ -1255,6 +1311,9 @@ function enterMain() {
       if (state.pendingTrayAction === 'quick-note') {
         state.pendingTrayAction = null;
         openNoteModal();
+      } else if (state.pendingTrayAction === 'quick-access') {
+        state.pendingTrayAction = null;
+        await showQuickAccessModal();
       } else if (state.pendingTrayAction === 'quick-clipboard') {
         state.pendingTrayAction = null;
         await importFromClipboardAction();
@@ -1329,7 +1388,15 @@ function renderMain() {
   }
 
   // 智能整理视图
+  const nowMs = Date.now();
+  const isReminderDue = e => {
+    if (!e.remind_at) return false;
+    const days = typeof e.remind_days_before === 'number' ? e.remind_days_before : 30;
+    return (e.remind_at - nowMs) <= days * 86400 * 1000;
+  };
+  const dueReminderCount = activeEntries.filter(isReminderDue).length;
   const smartDefs = [
+    ['reminders', 'bell', t('到期提醒'), dueReminderCount > 0 ? dueReminderCount : activeEntries.filter(e => matchesFilterType(e, 'reminders')).length],
     ['untagged', 'tag', t('未打标签'), activeEntries.filter(e => matchesFilterType(e, 'untagged')).length],
     ['large', 'chart', t('大文件 (>10MB)'), activeEntries.filter(e => matchesFilterType(e, 'large')).length],
     ['expiring', 'clock', t('即将自毁'), activeEntries.filter(e => matchesFilterType(e, 'expiring')).length]
@@ -1709,6 +1776,13 @@ function renderMain() {
         class: 'btn btn-outline',
         onclick: () => showBatchPdfExportModal(selectedImageIds)
       }, '合成 PDF…'));
+      if (selectedImageIds.length <= 2) {
+        actionNodes.push(el('button', {
+          id: 'idCollageActionBtn',
+          class: 'btn btn-outline',
+          onclick: () => showIdCardCollageModal(selectedImageIds)
+        }, '证件A4拼图…'));
+      }
     }
     actionNodes.push(
       el('button', { class: 'btn btn-danger', onclick: moveSelectedToTrash }, '移入回收站'),
@@ -1740,11 +1814,12 @@ function renderMain() {
     el('span', { style: 'opacity:0.75;' }, t('AES-256-GCM 本地离线加密'))
   ]);
 
-  // 回收站专属保护状态条（常规浏览下由左侧 Finder 边栏承担筛选功能）
+  // 回收站专属保护状态条 / 证件到期提醒横幅（常规浏览下不叠加多余顶栏）
+  const showReminderBanner = !isTrash && dueReminderCount > 0 && !state.reminderBannerDismissed && state.filterType !== 'reminders';
   const filterBar = el('div', {
     class: 'filter-bar',
     id: 'filterBar',
-    style: isTrash ? '' : 'display:none;'
+    style: (isTrash || showReminderBanner) ? '' : 'display:none;'
   });
   if (isTrash) {
     const retentionText = state.trashRetentionDays > 0
@@ -1756,6 +1831,32 @@ function renderMain() {
       el('span', { html: sfIcon('shield', 14, 1.8), style: 'display:inline-flex;color:var(--primary);' }),
       `回收站中的文件仍保持强加密保护 · ${retentionText}`
     ]));
+  } else if (showReminderBanner) {
+    filterBar.append(
+      el('span', {
+        style: 'font-size: 12px; color: var(--text); white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; margin-right: auto;'
+      }, [
+        el('span', { html: sfIcon('bell', 14, 1.9), style: 'display:inline-flex;color:#FF9F0A;' }),
+        `到期管家：有 ${dueReminderCount} 项重要证件或合同临近/超出续期日（绝不自动删除）`
+      ]),
+      el('button', {
+        id: 'viewRemindersBannerBtn',
+        class: 'btn btn-secondary',
+        style: 'width:auto;padding:3px 10px;font-size:11.5px;',
+        onclick: () => {
+          state.currentTab = 'files';
+          state.filterType = 'reminders';
+          state.currentFolderId = null;
+          state.selectedIds.clear();
+          render();
+        }
+      }, '立即查看'),
+      el('button', {
+        class: 'btn btn-ghost',
+        style: 'width:auto;padding:3px 8px;font-size:11.5px;',
+        onclick: () => { state.reminderBannerDismissed = true; render(); }
+      }, '暂不提醒')
+    );
   }
 
   // 面包屑导航栏（仅在目录浏览态且存在文件夹上下文时展示；跨目录筛选/搜索时自动隐藏）
@@ -1891,6 +1992,7 @@ function isSupportedImageEntry(entry) {
 
 function matchesFilterType(entry, filterType) {
   if (!filterType || filterType === 'all') return true;
+  if (filterType === 'reminders') return !!entry.remind_at;
   if (filterType === 'starred') return !!entry.is_starred;
   if (filterType === 'recents') return entry.kind !== 'vdir' && entry.kind !== 'folder';
   if (entry.kind === 'vdir' || entry.kind === 'folder') return false;
@@ -1945,6 +2047,11 @@ function applyFilterAndSort() {
   if (!isTrash && state.filterType === 'recents') {
     list.sort((a, b) => (b.last_accessed_at || b.added_at || 0) - (a.last_accessed_at || a.added_at || 0));
     state.filteredEntries = list.slice(0, 50);
+    return;
+  }
+  if (!isTrash && state.filterType === 'reminders') {
+    list.sort((a, b) => (a.remind_at || 0) - (b.remind_at || 0));
+    state.filteredEntries = list;
     return;
   }
 
@@ -3697,6 +3804,7 @@ const CARD_PRESETS = {
       { label: '网站/应用名称', value: '', secret: false },
       { label: '登录账号/邮箱', value: '', secret: false },
       { label: '登录密码', value: '', secret: true },
+      { label: 'TOTP 动态密钥', value: '', secret: true },
       { label: '2FA 备用恢复码', value: '', secret: true }
     ]
   },
@@ -3732,6 +3840,16 @@ function openNoteModal(entry = null) {
 
   let cardMode = false;
   let cardData = { __fl_card_v1: true, template: 'account', fields: JSON.parse(JSON.stringify(CARD_PRESETS.account.fields)) };
+  let noteTotpTimer = null;
+  let totpRefreshers = [];
+  const cleanupNoteOverlay = () => {
+    if (noteTotpTimer) {
+      clearInterval(noteTotpTimer);
+      noteTotpTimer = null;
+    }
+    totpRefreshers = [];
+    overlay.remove();
+  };
 
   const contentTextarea = el('textarea', {
     class: 'form-input',
@@ -3753,8 +3871,20 @@ function openNoteModal(entry = null) {
   };
   contentTextarea.addEventListener('input', updateStats);
 
+  function isTotpCardFieldUI(label, val) {
+    const lv = String(val || '').trim().toLowerCase();
+    if (lv.startsWith('otpauth://')) return true;
+    const ll = String(label || '').trim().toLowerCase();
+    return (ll.includes('totp') || ll.includes('otp') || ll.includes('动态') || ll.includes('令牌') || (ll.includes('二次验证') && !ll.includes('备用')));
+  }
+
   function renderCardEditor() {
     cardContainer.innerHTML = '';
+    totpRefreshers = [];
+    if (noteTotpTimer) {
+      clearInterval(noteTotpTimer);
+      noteTotpTimer = null;
+    }
     const presetRow = el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;' }, [
       el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;' }, Object.entries(CARD_PRESETS).map(([k, p]) => el('button', {
         class: 'btn ' + (cardData.template === k ? 'btn-secondary' : 'btn-outline'),
@@ -3842,7 +3972,61 @@ function openNoteModal(entry = null) {
         }
       });
       cardContainer.appendChild(el('div', { class: 'card-field-row' }, [lblInput, valInput, eyeBtn, secToggle, cpBtn, delBtn]));
+
+      if (isTotpCardFieldUI(field.label, field.value)) {
+        const totpBox = el('div', { style: 'display:none;margin:-2px 0 8px 136px;align-items:center;gap:8px;' });
+        const totpPill = el('button', {
+          class: 'totp-pill',
+          title: '点击复制 6 位实时动态验证码（30s 自动清空）',
+          onclick: async () => {
+            const codeText = (totpPill.dataset.rawCode || '').trim();
+            if (!codeText) return;
+            try {
+              await invoke('copy_sensitive_text', { text: codeText });
+              startClipboardCountdown(30, '2FA 动态验证码');
+            } catch (err) { showError('复制失败: ' + err); }
+          }
+        });
+        totpBox.appendChild(totpPill);
+        cardContainer.appendChild(totpBox);
+
+        const refreshTotp = async () => {
+          const raw = String(field.value || '').trim();
+          if (!raw) {
+            totpBox.style.display = 'none';
+            return;
+          }
+          try {
+            const res = await invoke('generate_totp_code', { secretOrUri: raw });
+            if (!res || !res.code) { totpBox.style.display = 'none'; return; }
+            totpBox.style.display = 'flex';
+            totpPill.dataset.rawCode = res.code;
+            const formatted = res.code.length === 6 ? `${res.code.slice(0, 3)} ${res.code.slice(3)}` : res.code;
+            totpPill.innerHTML = '';
+            totpPill.append(
+              el('span', { html: sfIcon('clock', 12, 2), style: 'display:inline-flex;' }),
+              el('span', {}, `2FA: ${formatted}`),
+              el('span', { class: 'totp-ttl' + (res.remaining_secs <= 5 ? ' expiring' : '') }, `${res.remaining_secs}s`)
+            );
+          } catch {
+            totpBox.style.display = 'none';
+          }
+        };
+        valInput.addEventListener('input', () => { refreshTotp(); });
+        totpRefreshers.push(refreshTotp);
+        refreshTotp();
+      }
     });
+    if (totpRefreshers.length > 0) {
+      noteTotpTimer = setInterval(() => {
+        if (!overlay.isConnected) {
+          clearInterval(noteTotpTimer);
+          noteTotpTimer = null;
+          return;
+        }
+        totpRefreshers.forEach(fn => fn());
+      }, 1000);
+    }
   }
 
   const modeBtnText = el('button', { class: 'seg-btn active' }, '自由文本');
@@ -4021,7 +4205,7 @@ function openNoteModal(entry = null) {
 
   const cancelBtn = el('button', {
     class: 'btn btn-outline',
-    onclick: () => overlay.remove()
+    onclick: cleanupNoteOverlay
   }, '取消');
 
   const saveBtn = el('button', {
@@ -4040,7 +4224,7 @@ function openNoteModal(entry = null) {
         });
         state.entries = await invoke('list_entries');
         showToast(noteId ? '已更新并加密保存' : '机密内容已加密保存');
-        overlay.remove();
+        cleanupNoteOverlay();
         render();
       } catch (e) {
         showError('保存失败: ' + e);
@@ -4247,11 +4431,35 @@ async function initDragDropListener() {
 function showExportFlockPackModal(ids, defaultTitle) {
   if (!ids || ids.length === 0) return;
   const overlay = el('div', { class: 'modal-overlay' });
-  const modal = el('div', { class: 'modal', style: 'max-width: 440px;' });
+  const modal = el('div', { class: 'modal', style: 'max-width: 460px;' });
+  let packFormat = 'flock'; // 'flock' | 'html'
+
+  const fmtDesc = el('div', { class: 'modal-desc', style: 'margin-bottom:12px;' });
+  const fmtFlockBtn = el('button', {
+    id: 'packFormatFlockBtn',
+    class: 'seg-btn active',
+    onclick: () => { packFormat = 'flock'; syncFmtUI(); }
+  }, '.flock 客户端加密包');
+  const fmtHtmlBtn = el('button', {
+    id: 'packFormatHtmlBtn',
+    class: 'seg-btn',
+    onclick: () => { packFormat = 'html'; syncFmtUI(); }
+  }, '.html 浏览器免安装自解密');
+  const fmtSeg = el('div', { class: 'seg-group', style: 'margin-bottom:12px;' }, [fmtFlockBtn, fmtHtmlBtn]);
+
+  function syncFmtUI() {
+    fmtFlockBtn.classList.toggle('active', packFormat === 'flock');
+    fmtHtmlBtn.classList.toggle('active', packFormat === 'html');
+    fmtDesc.textContent = packFormat === 'html'
+      ? `已选 ${ids.length} 项。将生成零客户端依赖的离线单文件 HTML（PBKDF2 60万轮 + AES-256-GCM），对方用任意浏览器打开输入口令即可现场解密。`
+      : `已选 ${ids.length} 项。打包后将使用 Argon2id + AES-256-GCM 独立加密，可安全通过微信、邮件或网盘分享，对方无需知道您的主密码。`;
+  }
+  syncFmtUI();
 
   const pwInput = el('input', {
     type: 'text',
     class: 'form-input',
+    id: 'flockPackPwInput',
     style: 'margin-bottom:0;flex:1;font-family:monospace;',
     placeholder: '设置独立传输口令（至少 4 位）'
   });
@@ -4283,6 +4491,7 @@ function showExportFlockPackModal(ids, defaultTitle) {
   });
 
   const exportBtn = el('button', {
+    id: 'confirmPackExportBtn',
     class: 'btn btn-primary',
     style: 'width:auto;padding:8px 18px;',
     onclick: async () => {
@@ -4294,13 +4503,20 @@ function showExportFlockPackModal(ids, defaultTitle) {
       try {
         state.pickingFile = true;
         const cleanTitle = (defaultTitle || 'FileLocker_Share').replace(/\.note$/, '');
-        const outPath = await invoke('pick_save_path', { defaultName: `${cleanTitle}.flock` }).catch(() => null);
+        const defaultName = packFormat === 'html' ? `${cleanTitle}_自解密分享.html` : `${cleanTitle}.flock`;
+        const outPath = await invoke('pick_save_path', { defaultName }).catch(() => null);
         if (!outPath) return;
         exportBtn.disabled = true;
         exportBtn.textContent = '加密打包中…';
-        await invoke('export_flock_pack', { ids, password: pw, outPath });
-        overlay.remove();
-        showToast('已导出独立 .flock 加密分享包');
+        if (packFormat === 'html') {
+          await invoke('export_self_decrypting_html', { ids, title: cleanTitle, password: pw, outPath });
+          overlay.remove();
+          showToast('已导出零依赖自解密 HTML 分享包');
+        } else {
+          await invoke('export_flock_pack', { ids, password: pw, outPath });
+          overlay.remove();
+          showToast('已导出独立 .flock 加密分享包');
+        }
       } catch (e) {
         showError('打包失败: ' + e);
         exportBtn.disabled = false;
@@ -4312,8 +4528,9 @@ function showExportFlockPackModal(ids, defaultTitle) {
   }, '选择路径并打包');
 
   modal.append(
-    modalTitle('打包独立加密分享包 (.flock)', 'box'),
-    el('div', { class: 'modal-desc', style: 'margin-bottom:14px;' }, `已选 ${ids.length} 项。打包后将使用 Argon2id + AES-256-GCM 独立加密，可安全通过微信、邮件或网盘分享，对方无需知道您的主密码。`),
+    modalTitle('打包独立加密分享包', 'box'),
+    fmtSeg,
+    fmtDesc,
     el('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:12px;' }, [pwInput, genBtn, copyPwBtn]),
     el('div', { class: 'modal-actions' }, [
       el('button', { class: 'btn btn-ghost', onclick: () => overlay.remove() }, '取消'),
@@ -4880,6 +5097,7 @@ function showContextMenu(x, y) {
   const ext = target && target.name ? target.name.split('.').pop().toLowerCase() : '';
   const isExifPhoto = !!(target && target.kind === 'file' && ['jpg', 'jpeg', 'png'].includes(ext));
   const isImg = isSupportedImageEntry(target);
+  const isPdf = !!(target && target.kind === 'file' && ext === 'pdf');
   menu.querySelectorAll('.context-menu-item').forEach(el => {
     const act = el.dataset.action;
     if (act === 'star') {
@@ -4893,7 +5111,9 @@ function showContextMenu(x, y) {
       el.style.display = ['copy-clipboard', 'edit', 'restore', 'strip-exif', 'revisions', 'redact-export', 'watermark', 'export-pdf'].includes(act) ? 'none' : '';
     } else if (act === 'strip-exif') {
       el.style.display = isExifPhoto ? '' : 'none';
-    } else if (act === 'watermark' || act === 'export-pdf' || act === 'redact-export') {
+    } else if (act === 'watermark') {
+      el.style.display = (isImg || isPdf) ? '' : 'none';
+    } else if (act === 'export-pdf' || act === 'redact-export') {
       el.style.display = isImg ? '' : 'none';
     } else {
       el.style.display = '';
@@ -5084,6 +5304,7 @@ document.addEventListener('click', e => {
     else if (action === 'strip-exif') stripEntryExifAction(entry);
     else if (action === 'tags') showTagsModal(entry);
     else if (action === 'revisions') showRevisionsModal(entry);
+    else if (action === 'reminder') showReminderModal(entry);
     else if (action === 'expiration') showExpirationModal(entry);
     else if (action === 'watermark') showWatermarkExportModal(entry);
     else if (action === 'export-pdf') showBatchPdfExportModal([entry.id]);
@@ -5146,6 +5367,7 @@ document.addEventListener('click', e => {
   if (gItem) {
     const action = gItem.dataset.action;
     if (action === 'changepw') { hideGearMenu(); showChangePasswordModal(); }
+    else if (action === 'shamir-shards') { hideGearMenu(); showShamirShardsModal(); }
     else if (action === 'duress-settings') { hideGearMenu(); showDuressSettingsModal(); }
     else if (action === 'toggle-biometrics') {
       state.biometricsEnabled = !state.biometricsEnabled;
@@ -5196,6 +5418,7 @@ document.addEventListener('click', e => {
       hideGearMenu();
     }
     else if (action === 'health-check') { hideGearMenu(); showHealthCheckModal(); }
+    else if (action === 'password-health') { hideGearMenu(); showPasswordHealthModal(); }
     else if (action === 'storage-analysis') { hideGearMenu(); showStorageAnalysisModal(); }
     else if (action === 'rebuild-ocr') { hideGearMenu(); rebuildSearchIndexAction(); }
     else if (action === 'zk-backup') { hideGearMenu(); showZeroKnowledgeBackupModal(); }
@@ -5954,6 +6177,9 @@ function showCommandPalette() {
     const groups = [];
 
     const actions = [
+      { id: 'act-quick-access', title: '快速取用账号密码与动态码', meta: '⌘⇧K', icon: 'bolt', kw: 'quick access totp otp password 快速 取用 验证码', run: () => showQuickAccessModal() },
+      { id: 'act-pw-health', title: '账号口令安全体检（弱密码/复用）', meta: '安全', icon: 'shield', kw: 'password audit health weak reuse 口令 密码 体检', run: () => showPasswordHealthModal() },
+      { id: 'act-shamir', title: '生成恢复密钥门限分片 (2-of-3)', meta: '安全', icon: 'key', kw: 'shamir shard recovery 分片 恢复', run: () => showShamirShardsModal() },
       { id: 'act-note', title: '新建机密便签 / 卡片', meta: '动作', icon: 'note', kw: 'note card 便签 密码', run: () => openNoteModal() },
       { id: 'act-folder', title: '新建虚拟文件夹', meta: '动作', icon: 'folder-plus', kw: 'folder dir 目录 文件夹', run: () => showCreateFolderModal() },
       { id: 'act-csv', title: '从浏览器 CSV 导入密码卡片', meta: '导入', icon: 'key', kw: 'csv chrome safari password import 导入', run: () => showCsvImportModal() },
@@ -5966,6 +6192,7 @@ function showCommandPalette() {
 
     const views = [
       { id: 'view-all', title: t('全部文件'), meta: '视图', icon: 'files', kw: 'all 全部', run: () => { state.currentTab = 'files'; state.filterType = 'all'; state.currentFolderId = null; state.filterTag = ''; render(); } },
+      { id: 'view-reminders', title: t('到期提醒'), meta: '智能视图', icon: 'bell', kw: 'reminder expiry renewal 到期 续期 提醒', run: () => { state.currentTab = 'files'; state.filterType = 'reminders'; state.currentFolderId = null; render(); } },
       { id: 'view-untagged', title: t('未打标签'), meta: '智能视图', icon: 'tag', kw: 'untagged 未标签', run: () => { state.currentTab = 'files'; state.filterType = 'untagged'; state.currentFolderId = null; render(); } },
       { id: 'view-large', title: t('大文件 (>10MB)'), meta: '智能视图', icon: 'chart', kw: 'large 大文件', run: () => { state.currentTab = 'files'; state.filterType = 'large'; state.currentFolderId = null; render(); } },
       { id: 'view-expiring', title: t('即将自毁'), meta: '智能视图', icon: 'clock', kw: 'expiring 自毁 过期', run: () => { state.currentTab = 'files'; state.filterType = 'expiring'; state.currentFolderId = null; render(); } },
@@ -6199,7 +6426,7 @@ async function showZeroKnowledgeBackupModal() {
       modalTitle('密文增量自动备份', 'cloud'),
       el('div', { class: 'modal-desc' }, '目标目录内仅保留经 AES-256-GCM 加密的密文块与加密索引，可放心存放在 iCloud Drive / OneDrive / U 盘中，无需担心云盘泄密。'),
       el('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:10px;' }, [dirInput, pickBtn]),
-      el('label', { class: 'form-checkbox' }, [autoCb, ' 正常锁定保险箱时自动静默增量同步']),
+      el('label', { class: 'form-checkbox' }, [autoCb, ' 解锁期间定时与锁屏时自动静默增量同步（支持外接盘重连自动续传）']),
       statusLine,
       verifyReportBox,
       errDiv,
@@ -6618,6 +6845,7 @@ function updateInspectorPane(targetPane = null) {
   addKv('位置', getEntryPathLabel(entry) || '根目录');
   addKv('存入时间', formatCompactDate(entry.added_at));
   if (entry.last_accessed_at) addKv('最近访问', formatCompactDate(entry.last_accessed_at));
+  if (entry.remind_at) addKv('续期提醒', formatCompactDate(entry.remind_at) + (entry.remind_note ? ` (${entry.remind_note})` : ''));
   if (entry.expires_at) addKv('定时自毁', formatCompactDate(entry.expires_at));
   if (entry.content_hash) addKv('SHA-256', entry.content_hash.slice(0, 14) + '…');
 
@@ -6659,13 +6887,19 @@ function updateInspectorPane(targetPane = null) {
       onclick: () => showRevisionsModal(entry)
     }, `历史版本 (${revCount})`));
   }
-  if (isSupportedImageEntry(entry)) {
+  if (isSupportedImageEntry(entry) || (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.pdf'))) {
     actionsWrap.appendChild(el('button', {
       class: 'btn btn-outline',
       style: 'width:auto;padding:5px 10px;font-size:12px;',
       onclick: () => showWatermarkExportModal(entry)
     }, '加水印导出…'));
   }
+  actionsWrap.appendChild(el('button', {
+    class: 'btn btn-outline',
+    id: 'inspectorReminderBtn',
+    style: 'width:auto;padding:5px 10px;font-size:12px;',
+    onclick: () => showReminderModal(entry)
+  }, '到期提醒…'));
 
   pane.append(
     thumbBox,
@@ -6822,6 +7056,7 @@ function showBatchRenameModal(ids) {
 }
 
 function showWatermarkExportModal(entry) {
+  const isPdf = entry.kind === 'file' && entry.name.toLowerCase().endsWith('.pdf');
   const modal = el('div', { class: 'modal', style: 'max-width: 480px; width: 92%;' });
   const textInp = el('input', {
     class: 'form-input',
@@ -6859,34 +7094,480 @@ function showWatermarkExportModal(entry) {
       const wmText = textInp.value.trim();
       if (!wmText) { errDiv.textContent = '请输入水印文字内容'; return; }
       const stem = entry.name.replace(/\.[^.]+$/, '');
-      const destPath = await invoke('pick_save_path', { defaultName: `${stem}_水印版.jpg` }).catch(() => null);
+      const defaultName = isPdf ? `${stem}_水印防伪版.pdf` : `${stem}_水印版.jpg`;
+      const destPath = await invoke('pick_save_path', { defaultName }).catch(() => null);
       if (!destPath) return;
       try {
-        await invoke('export_image_with_watermark', {
-          id: entry.id,
-          destPath,
-          text: wmText,
-          colorMode,
-          opacity: (parseInt(opacityInp.value || '35', 10) || 35) / 100,
-          tiled: !!tiledCb.checked
-        });
-        closeModal();
-        showToast('已导出带防盗用水印图片');
+        const opacity = (parseInt(opacityInp.value || '35', 10) || 35) / 100;
+        if (isPdf) {
+          await invoke('export_pdf_with_watermark', {
+            id: entry.id,
+            destPath,
+            text: wmText,
+            colorMode,
+            opacity,
+            tiled: !!tiledCb.checked
+          });
+          closeModal();
+          showToast('已导出防篡改栅格化水印 PDF');
+        } else {
+          await invoke('export_image_with_watermark', {
+            id: entry.id,
+            destPath,
+            text: wmText,
+            colorMode,
+            opacity,
+            tiled: !!tiledCb.checked
+          });
+          closeModal();
+          showToast('已导出带防盗用水印图片');
+        }
       } catch (e) { errDiv.textContent = String(e); }
     }
   }, '选择保存位置并导出…');
 
   modal.append(
-    modalTitle('加防盗用水印导出', 'stamp'),
-    el('div', { class: 'modal-desc' }, `在内存中为「${entry.name}」叠加斜向防盗用文字水印后导出，完全不修改保险箱内部原件。`),
+    modalTitle(isPdf ? 'PDF 防篡改栅格化水印导出' : '加防盗用水印导出', 'stamp'),
+    el('div', { class: 'modal-desc' }, isPdf
+      ? `将「${entry.name}」在内存中逐页渲染为防拆改图像层、铺满斜向水印并合成只读 PDF 导出，彻底防止第三方用 PDF 编辑器去掉水印。`
+      : `在内存中为「${entry.name}」叠加斜向防盗用文字水印后导出，完全不修改保险箱内部原件。`),
     textInp,
     colorBox,
     el('div', { style: 'display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12.5px;' }, ['透明度：', opacityInp, opacityLabel]),
-    el('label', { class: 'form-checkbox' }, [tiledCb, ' 斜向平铺满整张图片（防裁剪涂抹，推荐身份证件使用）']),
+    el('label', { class: 'form-checkbox' }, [tiledCb, ' 斜向平铺满整页内容（防裁剪涂抹，推荐证件与合同使用）']),
     errDiv,
     el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
       el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
       exportBtn
+    ])
+  );
+  showModal(modal);
+}
+
+function showIdCardCollageModal(imageIds) {
+  if (!imageIds || imageIds.length === 0 || imageIds.length > 2) return;
+  const modal = el('div', { class: 'modal', id: 'idCardCollageModal', style: 'max-width: 480px; width: 92%;' });
+  const wmInp = el('input', {
+    class: 'form-input',
+    id: 'collageWatermarkInput',
+    value: '仅供办理相关业务使用，他用无效',
+    placeholder: '可选防盗用水印文字（留空则无水印导出白底 A4 拼图）'
+  });
+  let outFormat = 'pdf';
+  const fmtPdfBtn = el('button', {
+    class: 'seg-btn active',
+    id: 'collageFmtPdfBtn',
+    onclick: () => { outFormat = 'pdf'; syncFmt(); }
+  }, '导出 A4 PDF (.pdf)');
+  const fmtJpgBtn = el('button', {
+    class: 'seg-btn',
+    id: 'collageFmtJpgBtn',
+    onclick: () => { outFormat = 'jpg'; syncFmt(); }
+  }, '导出高清图片 (.jpg)');
+  const syncFmt = () => {
+    fmtPdfBtn.classList.toggle('active', outFormat === 'pdf');
+    fmtJpgBtn.classList.toggle('active', outFormat === 'jpg');
+  };
+  const tiledCb = el('input', { type: 'checkbox' });
+  tiledCb.checked = true;
+  const errDiv = el('div', { class: 'error-text' });
+
+  const confirmBtn = el('button', {
+    id: 'confirmIdCollageBtn',
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      const defaultName = outFormat === 'pdf' ? '身份证件A4复印件.pdf' : '身份证件A4复印件.jpg';
+      const destPath = await invoke('pick_save_path', { defaultName }).catch(() => null);
+      if (!destPath) return;
+      try {
+        await invoke('export_id_card_a4_collage', {
+          ids: imageIds,
+          destPath,
+          watermarkText: wmInp.value.trim() || null,
+          colorMode: 'crimson',
+          opacity: 0.34,
+          tiled: !!tiledCb.checked,
+          outputFormat: outFormat
+        });
+        closeModal();
+        showToast('已导出标准 A4 证件合版复印件');
+      } catch (e) { errDiv.textContent = String(e); }
+    }
+  }, '选择位置并生成…');
+
+  modal.append(
+    modalTitle('证件正反面标准 A4 合版拼图', 'photo'),
+    el('div', { class: 'modal-desc' }, `已选中 ${imageIds.length} 张证件照，将自动居中排版到 150 DPI 标准 A4 白底纸面上并可选叠加全页防盗用斜纹水印。`),
+    el('div', { class: 'seg-group', style: 'margin-bottom:10px;' }, [fmtPdfBtn, fmtJpgBtn]),
+    wmInp,
+    el('label', { class: 'form-checkbox' }, [tiledCb, ' 斜向平铺全页防盗用文字水印']),
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      confirmBtn
+    ])
+  );
+  showModal(modal);
+}
+
+function showReminderModal(entry) {
+  const modal = el('div', { class: 'modal', id: 'reminderModal', style: 'max-width: 440px; width: 92%;' });
+  const pad2 = n => String(n).padStart(2, '0');
+  const formatDateValue = ts => {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  };
+  const defaultTs = entry.remind_at || (Date.now() + 30 * 86400 * 1000);
+  const dateInp = el('input', {
+    type: 'date',
+    id: 'reminderDateInput',
+    class: 'form-input',
+    value: formatDateValue(defaultTs)
+  });
+  dateInp.value = formatDateValue(defaultTs);
+
+  const daysSel = el('select', { class: 'form-input', id: 'reminderDaysSelect' }, [
+    el('option', { value: '7' }, '提前 7 天提醒'),
+    el('option', { value: '15' }, '提前 15 天提醒'),
+    el('option', { value: '30' }, '提前 30 天提醒'),
+    el('option', { value: '60' }, '提前 60 天提醒'),
+    el('option', { value: '90' }, '提前 90 天提醒（适合护照/身份证）')
+  ]);
+  daysSel.value = String(entry.remind_days_before || 30);
+
+  const noteInp = el('input', {
+    class: 'form-input',
+    id: 'reminderNoteInput',
+    placeholder: '提醒备注（如：身份证换证 / 租房合同续签）',
+    value: entry.remind_note || ''
+  });
+  noteInp.value = entry.remind_note || '';
+  const errDiv = el('div', { class: 'error-text' });
+
+  const saveBtn = el('button', {
+    id: 'saveReminderBtn',
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      if (!dateInp.value) { errDiv.textContent = '请选择证件或合同的到期日期'; return; }
+      const ts = new Date(`${dateInp.value}T09:00:00`).getTime();
+      if (!Number.isFinite(ts)) { errDiv.textContent = '日期格式无效'; return; }
+      try {
+        await invoke('set_entry_reminder', {
+          id: entry.id,
+          remindAt: ts,
+          daysBefore: parseInt(daysSel.value, 10) || 30,
+          remindNote: noteInp.value.trim() || null
+        });
+        state.entries = await invoke('list_entries');
+        state.reminderBannerDismissed = false;
+        closeModal();
+        render();
+        showToast('已设置到期续期提醒（仅提醒，绝不删除原件）');
+      } catch (e) { errDiv.textContent = String(e); }
+    }
+  }, '保存提醒');
+
+  const clearBtn = el('button', {
+    id: 'clearReminderBtn',
+    class: 'btn btn-outline',
+    style: 'width:auto;padding:8px 12px;' + (entry.remind_at ? '' : 'display:none;'),
+    onclick: async () => {
+      try {
+        await invoke('set_entry_reminder', { id: entry.id, remindAt: null, daysBefore: null, remindNote: null });
+        state.entries = await invoke('list_entries');
+        closeModal();
+        render();
+        showToast('已取消该条目的到期提醒');
+      } catch (e) { errDiv.textContent = String(e); }
+    }
+  }, '清除提醒');
+
+  modal.append(
+    modalTitle('设置到期续期提醒', 'bell'),
+    el('div', { class: 'modal-desc' }, `为「${entry.name}」设定证件换领、合同续签或保单续期日。与“限时自毁”不同，本功能仅作提醒，绝不会删除您的文件。`),
+    dateInp,
+    daysSel,
+    noteInp,
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      clearBtn,
+      saveBtn
+    ])
+  );
+  showModal(modal);
+}
+
+async function showPasswordHealthModal() {
+  const modal = el('div', { class: 'modal', id: 'passwordHealthModal', style: 'max-width: 580px; width: 92%;' }, [
+    modalTitle('账号口令安全体检', 'shield'),
+    el('div', { style: 'padding:20px 0;text-align:center;color:var(--text-secondary);' }, '正在纯离线分析加密账号卡片的口令强度、复用率与改密周期…'),
+    el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+  ]);
+  showModal(modal);
+
+  try {
+    const rep = await invoke('audit_password_health');
+    modal.innerHTML = '';
+    const summary = el('div', {
+      style: 'display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:14px;'
+    });
+    const mkStat = (label, val, danger = false) => el('div', {
+      style: `padding:10px;border-radius:10px;background:var(--bg-secondary);border:0.5px solid var(--border);text-align:center;`
+    }, [
+      el('div', { style: `font-size:18px;font-weight:700;font-variant-numeric:tabular-nums;color:${danger && val > 0 ? 'var(--danger)' : 'var(--text)'};` }, String(val)),
+      el('div', { style: 'font-size:11px;color:var(--text-secondary);margin-top:2px;' }, label)
+    ]);
+    summary.append(
+      mkStat('已扫描卡片', rep.scanned_cards),
+      mkStat('弱口令', rep.weak_count, true),
+      mkStat('密码复用组', rep.reused_groups, true),
+      mkStat('超1年未改', rep.old_count, true)
+    );
+
+    const listBox = el('div', { style: 'max-height:280px;overflow-y:auto;border:0.5px solid var(--border);border-radius:10px;padding:6px 10px;' });
+    if (!rep.issues || rep.issues.length === 0) {
+      listBox.appendChild(el('div', { style: 'padding:24px;text-align:center;color:var(--text-secondary);font-size:13px;' },
+        rep.scanned_cards === 0
+          ? '库内暂无结构化账号密码卡片（可通过新建隐私卡片或导入浏览器 CSV 添加）'
+          : `安全状况良好：${rep.scanned_cards} 张账号卡片均未发现弱口令、重复复用或长期未改密风险`
+      ));
+    } else {
+      rep.issues.forEach(iss => {
+        const badgeColor = iss.severity === 'high' ? 'var(--danger)' : '#FF9F0A';
+        const row = el('div', {
+          style: 'display:flex;align-items:center;gap:10px;padding:8px 4px;border-bottom:0.5px solid var(--border-light);font-size:12.5px;'
+        }, [
+          el('span', {
+            style: `padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;color:#fff;background:${badgeColor};flex-shrink:0;`
+          }, iss.issue_type === 'reused' ? '复用' : (iss.issue_type === 'weak' ? '弱口令' : '陈旧')),
+          el('div', { style: 'flex:1;min-width:0;' }, [
+            el('div', { style: 'font-weight:600;' }, iss.entry_name),
+            el('div', { style: 'font-size:11.5px;color:var(--text-secondary);margin-top:2px;' }, iss.detail)
+          ]),
+          el('button', {
+            class: 'btn btn-outline',
+            style: 'width:auto;padding:4px 10px;font-size:11.5px;',
+            onclick: () => {
+              const target = state.entries.find(e => e.id === iss.entry_id);
+              closeModal();
+              if (target) openNoteModal(target);
+            }
+          }, '立即修改')
+        ]);
+        listBox.appendChild(row);
+      });
+    }
+
+    modal.append(
+      modalTitle('账号口令安全体检（零联网离线扫描）', 'shield'),
+      summary,
+      listBox,
+      el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+        el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')
+      ])
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      modalTitle('账号口令安全体检', 'shield'),
+      el('div', { class: 'error-text' }, '扫描失败: ' + e),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+async function showQuickAccessModal() {
+  if (state.screen !== 'main') return;
+  let qaTimer = null;
+  const modal = el('div', { class: 'modal', id: 'quickAccessModal', style: 'max-width: 560px; width: 92%;' }, [
+    modalTitle('快速取用账号密码与动态验证码', 'bolt'),
+    el('div', { style: 'padding:18px 0;text-align:center;color:var(--text-secondary);' }, '正在加载快速取用卡片…')
+  ]);
+  showModal(modal);
+  state.previewCleanup = () => {
+    if (qaTimer) {
+      clearInterval(qaTimer);
+      qaTimer = null;
+    }
+  };
+
+  try {
+    const cards = await invoke('quick_access_cards');
+    if (!$('#quickAccessModal')) return;
+    modal.innerHTML = '';
+    const searchInp = el('input', {
+      id: 'quickAccessInput',
+      class: 'form-input',
+      style: 'margin-bottom:10px;',
+      placeholder: '搜索账号名称、网站、用户名或字段名…'
+    });
+    const listWrap = el('div', { id: 'quickAccessList', style: 'max-height:360px;overflow-y:auto;padding-right:2px;' });
+    let totpUpdaters = [];
+
+    const renderCards = () => {
+      listWrap.innerHTML = '';
+      totpUpdaters = [];
+      const q = searchInp.value.trim().toLowerCase();
+      const matched = (Array.isArray(cards) ? cards : []).filter(c => {
+        if (!q) return true;
+        if ((c.name || '').toLowerCase().includes(q)) return true;
+        return Array.isArray(c.fields) && c.fields.some(f => (f.label || '').toLowerCase().includes(q));
+      });
+      if (matched.length === 0) {
+        listWrap.appendChild(el('div', { style: 'padding:24px;text-align:center;color:var(--text-secondary);font-size:12.5px;' }, '未找到匹配的机密便签或账号卡片'));
+        return;
+      }
+      matched.forEach(card => {
+        const cardBox = el('div', { class: 'qa-card', 'data-qa-id': card.id });
+        const head = el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;' }, [
+          el('div', { style: 'font-weight:600;font-size:13.5px;display:flex;align-items:center;gap:6px;' }, [
+            card.is_starred ? el('span', { html: sfIcon('star', 13, 2), style: 'color:#FF9F0A;display:inline-flex;' }) : null,
+            card.name
+          ]),
+          el('button', {
+            class: 'btn btn-ghost',
+            style: 'width:auto;padding:2px 8px;font-size:11.5px;',
+            onclick: () => {
+              const target = state.entries.find(e => e.id === card.id);
+              closeModal();
+              if (target) openNoteModal(target);
+            }
+          }, '编辑卡片')
+        ]);
+        const grid = el('div', { class: 'qa-field-grid' });
+        (card.fields || []).forEach(f => {
+          const btn = el('button', {
+            class: 'qa-field-btn' + (f.is_totp ? ' totp-btn' : ''),
+            'data-field-index': String(f.index),
+            title: `点击安全复制「${f.label}」（30s 后自动清剪贴板）`,
+            onclick: async () => {
+              try {
+                const copiedLbl = await invoke('copy_quick_access_field', { id: card.id, fieldIndex: f.index, timeoutSecs: 30 });
+                startClipboardCountdown(30, copiedLbl || f.label);
+              } catch (err) { showError('复制失败: ' + err); }
+            }
+          }, [
+            el('span', { html: sfIcon(f.is_totp ? 'clock' : (f.secret ? 'key' : 'copy'), 12, 1.9), style: 'display:inline-flex;opacity:0.8;' }),
+            el('span', { style: 'font-weight:500;' }, f.label),
+            el('span', { class: 'qa-field-val', style: 'color:var(--text-secondary);font-family:monospace;font-size:11.5px;' }, f.is_totp ? '计算中…' : f.preview)
+          ]);
+          grid.appendChild(btn);
+
+          if (f.is_totp) {
+            const valEl = btn.querySelector('.qa-field-val');
+            const updateTotp = async () => {
+              try {
+                const res = await invoke('compute_entry_totp', { id: card.id, fieldIndex: f.index });
+                if (valEl && res && res.code) {
+                  const codeStr = res.code.length === 6 ? `${res.code.slice(0, 3)} ${res.code.slice(3)}` : res.code;
+                  valEl.textContent = `${codeStr} (${res.remaining_secs}s)`;
+                  valEl.style.color = res.remaining_secs <= 5 ? 'var(--danger)' : 'var(--primary)';
+                }
+              } catch {}
+            };
+            totpUpdaters.push(updateTotp);
+            updateTotp();
+          }
+        });
+        cardBox.append(head, grid);
+        listWrap.appendChild(cardBox);
+      });
+    };
+
+    searchInp.addEventListener('input', renderCards);
+    renderCards();
+    qaTimer = setInterval(() => {
+      if (!modal.isConnected) {
+        clearInterval(qaTimer);
+        qaTimer = null;
+        return;
+      }
+      totpUpdaters.forEach(fn => fn());
+    }, 1000);
+
+    modal.append(
+      modalTitle('快速取用账号密码与动态验证码', 'bolt'),
+      el('div', { class: 'modal-desc' }, '敏感口令默认保持掩码保护，点击任意字段即刻后台解密/计算动态码写入防窥剪贴板并在 30 秒后自动清除。'),
+      searchInp,
+      listWrap,
+      el('div', { class: 'modal-actions', style: 'margin-top:12px;' }, [
+        el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')
+      ])
+    );
+    setTimeout(() => searchInp.focus(), 20);
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      modalTitle('快速取用', 'bolt'),
+      el('div', { class: 'error-text' }, '加载失败: ' + e),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+function showShamirShardsModal() {
+  const modal = el('div', { class: 'modal', id: 'shamirShardsModal', style: 'max-width: 540px; width: 92%;' });
+  let threshold = 2;
+  let total = 3;
+  const p23Btn = el('button', {
+    class: 'seg-btn active',
+    id: 'shardPreset23Btn',
+    onclick: () => { threshold = 2; total = 3; syncPreset(); }
+  }, '2-of-3（日常/家庭推荐）');
+  const p35Btn = el('button', {
+    class: 'seg-btn',
+    id: 'shardPreset35Btn',
+    onclick: () => { threshold = 3; total = 5; syncPreset(); }
+  }, '3-of-5（高安全托管）');
+  const syncPreset = () => {
+    p23Btn.classList.toggle('active', threshold === 2 && total === 3);
+    p35Btn.classList.toggle('active', threshold === 3 && total === 5);
+  };
+  const resultBox = el('div', { id: 'shamirShardsResult', style: 'margin-top:12px;' });
+  const errDiv = el('div', { class: 'error-text' });
+
+  const genBtn = el('button', {
+    id: 'generateShardsBtn',
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      try {
+        const res = await invoke('generate_recovery_shards', { threshold, total });
+        resultBox.innerHTML = '';
+        resultBox.appendChild(el('div', { style: 'font-size:12px;color:var(--text-secondary);margin-bottom:8px;' },
+          `已生成 ${res.shards.length} 份密钥分片（凑齐任意 ${res.threshold} 份即可恢复主密码，单独 1 份无法解密任何内容）：`
+        ));
+        res.shards.forEach((shardStr, idx) => {
+          const row = el('div', { class: 'shard-box' }, [
+            el('span', { style: 'font-size:11.5px;font-weight:600;color:var(--primary);flex-shrink:0;' }, `#${idx + 1}`),
+            el('div', { class: 'shard-code' }, shardStr),
+            el('button', {
+              class: 'btn btn-outline',
+              style: 'width:auto;padding:4px 10px;font-size:11.5px;',
+              onclick: () => copySensitiveWithNotice(shardStr, `第 ${idx + 1} 号恢复分片`)
+            }, '复制分片')
+          ]);
+          resultBox.appendChild(row);
+        });
+      } catch (e) { errDiv.textContent = String(e); }
+    }
+  }, '立即生成门限恢复分片');
+
+  modal.append(
+    modalTitle('Shamir 密钥门限分片备份', 'key'),
+    el('div', { class: 'modal-desc' }, '采用 GF(2^8) Shamir 门限秘密共享将主密钥拆分为多份分片。您可以分散存放在 U 盘、银行卡盒、可信亲友处，彻底消除“单份恢复码丢失或被盗”的风险。'),
+    el('div', { class: 'seg-group', style: 'margin-bottom:10px;' }, [p23Btn, p35Btn]),
+    genBtn,
+    resultBox,
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')
     ])
   );
   showModal(modal);
@@ -7057,6 +7738,20 @@ async function initTrayActionListeners() {
         showToast('请先解锁保险箱，随后将自动打开新建便签');
       }
     });
+    await listen('tray-quick-access', () => {
+      if (state.screen === 'main') {
+        showQuickAccessModal();
+      } else {
+        state.pendingTrayAction = 'quick-access';
+        showToast('请先解锁保险箱，随后将打开快速取用面板');
+      }
+    });
+    await listen('vault-auto-backup-synced', e => {
+      const res = e && e.payload ? e.payload : null;
+      if (res && res.copied_files > 0) {
+        showToast(`后台已自动增量加密同步 ${res.copied_files} 项到备份目录`);
+      }
+    });
     await listen('tray-need-unlock-clipboard', () => {
       state.pendingTrayAction = 'quick-clipboard';
       showToast('请先解锁保险箱，解锁后将自动加密存入剪贴板内容');
@@ -7145,6 +7840,13 @@ document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.shiftKey && keyLower === 'l') {
     e.preventDefault();
     doPanicLock();
+    return;
+  }
+  // Cmd/Ctrl+Shift+K for Quick Access (Account Cards & Live 2FA TOTP)
+  if ((e.metaKey || e.ctrlKey) && e.shiftKey && keyLower === 'k' && state.screen === 'main') {
+    e.preventDefault();
+    if ($('#quickAccessModal')) closeModal();
+    else showQuickAccessModal();
     return;
   }
   // Cmd/Ctrl+L to lock

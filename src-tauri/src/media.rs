@@ -976,6 +976,104 @@ mod macos_imageio {
                 .ok_or_else(|| "打码后图像编码失败".to_string())
         }
     }
+
+    pub fn render_id_card_a4_collage(
+        images: &[Vec<u8>],
+        watermark_text: Option<&str>,
+        color_mode: &str,
+        opacity: f64,
+        tiled: bool,
+    ) -> Result<Vec<u8>, String> {
+        if images.is_empty() || images.len() > 2 {
+            return Err("A4 证件拼图仅支持选择 1 至 2 张图片（正反面）".into());
+        }
+        unsafe {
+            let a4_w = 1240usize;
+            let a4_h = 1754usize;
+            let cs = CfPtr(CGColorSpaceCreateDeviceRGB());
+            if cs.0.is_null() {
+                return Err("无法创建 A4 色彩空间".into());
+            }
+            let ctx = CfPtr(CGBitmapContextCreate(
+                ptr::null_mut(),
+                a4_w,
+                a4_h,
+                8,
+                a4_w * 4,
+                cs.0,
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            ));
+            if ctx.0.is_null() {
+                return Err("无法创建 A4 画布上下文".into());
+            }
+            let full_rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: a4_w as f64,
+                    height: a4_h as f64,
+                },
+            };
+            CGContextSetRGBFillColor(ctx.0, 1.0, 1.0, 1.0, 1.0);
+            CGContextFillRect(ctx.0, full_rect);
+
+            let max_card_w = 720.0_f64;
+            let max_card_h = 460.0_f64;
+            let centers: Vec<f64> = if images.len() == 1 {
+                vec![a4_h as f64 * 0.5]
+            } else {
+                vec![a4_h as f64 * 0.67, a4_h as f64 * 0.33]
+            };
+
+            for (idx, raw) in images.iter().enumerate() {
+                let cg_raw = decode_oriented_cgimage_from_bytes(raw)
+                    .ok_or_else(|| format!("无法解码第 {} 张证件照片", idx + 1))?;
+                let cg = CfPtr(cg_raw);
+                let iw = CGImageGetWidth(cg.0);
+                let ih = CGImageGetHeight(cg.0);
+                if iw == 0 || ih == 0 {
+                    return Err(format!("第 {} 张证件照片尺寸无效", idx + 1));
+                }
+                let scale = (max_card_w / iw as f64).min(max_card_h / ih as f64);
+                let draw_w = iw as f64 * scale;
+                let draw_h = ih as f64 * scale;
+                let x = (a4_w as f64 - draw_w) * 0.5;
+                let y = centers[idx] - draw_h * 0.5;
+
+                // 细边框衬底（模拟真实复印件纸面效果）
+                CGContextSetRGBFillColor(ctx.0, 0.84, 0.86, 0.90, 1.0);
+                CGContextFillRect(
+                    ctx.0,
+                    CGRect {
+                        origin: CGPoint { x: x - 2.0, y: y - 2.0 },
+                        size: CGSize {
+                            width: draw_w + 4.0,
+                            height: draw_h + 4.0,
+                        },
+                    },
+                );
+                CGContextDrawImage(
+                    ctx.0,
+                    CGRect {
+                        origin: CGPoint { x, y },
+                        size: CGSize {
+                            width: draw_w,
+                            height: draw_h,
+                        },
+                    },
+                    cg.0,
+                );
+            }
+
+            let out_cg = CfPtr(CGBitmapContextCreateImage(ctx.0));
+            let a4_jpeg = encode_cgimage_to_jpeg(out_cg.0, 0.92)
+                .ok_or_else(|| "A4 证件拼图 JPEG 编码失败".to_string())?;
+            if let Some(wm) = watermark_text.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                draw_text_watermark(&a4_jpeg, wm, color_mode, opacity, tiled)
+            } else {
+                Ok(a4_jpeg)
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1686,6 +1784,63 @@ pub fn redact_image_bytes(
     }
 }
 
+/// 将 1~2 张证件照片（正面/反面）在纯内存按 A4 标准比例居中排版并支持叠防水印，导出为 `.pdf` 或 `.jpg`
+pub fn id_card_a4_collage_bytes(
+    images: &[Vec<u8>],
+    watermark_text: Option<&str>,
+    color_mode: &str,
+    opacity: f64,
+    tiled: bool,
+    output_format: &str,
+) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let jpeg = macos_imageio::render_id_card_a4_collage(
+            images,
+            watermark_text,
+            color_mode,
+            opacity,
+            tiled,
+        )?;
+        if output_format.eq_ignore_ascii_case("pdf") {
+            images_to_pdf_bytes(&[jpeg], None, color_mode, opacity, false, false)
+        } else {
+            Ok(jpeg)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (images, watermark_text, color_mode, opacity, tiled, output_format);
+        Err("当前平台暂不支持证件 A4 合版排版导出".into())
+    }
+}
+
+/// 将敏感 PDF 逐页在内存栅格化渲染、叠加防篡改斜纹水印并合成为扁平只读 PDF（剥离原可选文字与注释层）
+pub fn pdf_with_watermark_bytes(
+    pdf_bytes: &[u8],
+    text: &str,
+    color_mode: &str,
+    opacity: f64,
+    tiled: bool,
+) -> Result<Vec<u8>, String> {
+    if text.trim().is_empty() {
+        return Err("水印文字不能为空".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pages = macos_imageio::render_pdf_pages_as_jpegs(pdf_bytes, 60);
+        if pages.is_empty() {
+            return Err("无法渲染此 PDF 页面，请确认 PDF 文件未损坏且未设置打开密码".into());
+        }
+        images_to_pdf_bytes(&pages, Some(text), color_mode, opacity, tiled, false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pdf_bytes, text, color_mode, opacity, tiled);
+        Err("当前平台暂不支持 PDF 栅格化水印导出".into())
+    }
+}
+
 /// 纯离线提取可供全文/OCR检索的文本摘要（便签与卡片、文本代码、Office、PDF、图片 Vision OCR）
 pub fn extract_searchable_text(ext: &str, data: &[u8], is_note: bool) -> Option<String> {
     if data.is_empty() {
@@ -2358,5 +2513,34 @@ mod tests {
         assert!(solid_out.starts_with(&[0xFF, 0xD8]));
         let mosaic_out = redact_image_bytes(&bmp, &rects, "mosaic").unwrap();
         assert!(mosaic_out.starts_with(&[0xFF, 0xD8]));
+
+        // 测试证件正反面 A4 合版（JPEG 与 PDF 输出）及 PDF 栅格化防伪水印导出
+        let collage_jpg = id_card_a4_collage_bytes(
+            &[bmp.clone(), jpeg.clone()],
+            Some("仅供办理业务使用"),
+            "crimson",
+            0.35,
+            true,
+            "jpg",
+        )
+        .unwrap();
+        assert!(collage_jpg.starts_with(&[0xFF, 0xD8]));
+        assert_eq!(parse_jpeg_dimensions(&collage_jpg), Some((1240, 1754, 3)));
+
+        let collage_pdf = id_card_a4_collage_bytes(
+            &[bmp, jpeg],
+            Some("仅限审核"),
+            "slate",
+            0.30,
+            true,
+            "pdf",
+        )
+        .unwrap();
+        assert!(collage_pdf.starts_with(b"%PDF-1.4"));
+
+        let watermarked_pdf =
+            pdf_with_watermark_bytes(&collage_pdf, "内部合同禁止外传", "crimson", 0.4, true)
+                .unwrap();
+        assert!(watermarked_pdf.starts_with(b"%PDF-1.4"));
     }
 }

@@ -52,6 +52,15 @@ pub struct VaultEntry {
     /// 图片感知哈希（64位 dHash，用于识别重压缩或不同分辨率的视觉相似图片）
     #[serde(default)]
     pub image_dhash: Option<u64>,
+    /// 非破坏性证件/合同到期续期提醒时间戳（unix ms，仅提醒绝不删除）
+    #[serde(default)]
+    pub remind_at: Option<i64>,
+    /// 提前多少天开始提醒（默认 30 天）
+    #[serde(default)]
+    pub remind_days_before: Option<u32>,
+    /// 提醒事项备注（例如“身份证到期换证”）
+    #[serde(default)]
+    pub remind_note: Option<String>,
 }
 
 /// 条目版本历史快照元数据
@@ -337,6 +346,70 @@ pub struct ClipboardPayloadData {
     pub kind: String, // "image" | "text"
     pub text: Option<String>,
     pub image_bytes: Option<Vec<u8>>,
+}
+
+/// RFC 6238 TOTP 动态验证码结果
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TotpCodeResult {
+    pub code: String,
+    pub remaining_secs: u64,
+    pub period: u64,
+    pub digits: u32,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// 账号口令安全体检单条风险项
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PasswordHealthIssue {
+    pub entry_id: String,
+    pub entry_name: String,
+    pub issue_type: String, // "reused" | "weak" | "old"
+    pub severity: String,   // "high" | "medium"
+    pub detail: String,
+}
+
+/// 离线口令卫生安全体检汇总报告
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PasswordHealthReport {
+    pub scanned_cards: usize,
+    pub healthy_cards: usize,
+    pub weak_count: usize,
+    pub reused_groups: usize,
+    pub old_count: usize,
+    pub issues: Vec<PasswordHealthIssue>,
+}
+
+/// 快速取用小窗单字段摘要（敏感字段在 preview 阶段脱敏）
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct QuickAccessField {
+    pub index: usize,
+    pub label: String,
+    pub secret: bool,
+    pub preview: String,
+    pub is_totp: bool,
+}
+
+/// 快速取用卡片/便签条目
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct QuickAccessCard {
+    pub id: String,
+    pub name: String,
+    pub is_starred: bool,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub template: Option<String>,
+    pub fields: Vec<QuickAccessField>,
+}
+
+/// Shamir 门限恢复分片生成结果
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ShamirShardsResult {
+    pub threshold: u8,
+    pub total: u8,
+    pub shards: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

@@ -1541,6 +1541,491 @@ pub fn generate_secure_password(
     String::from_utf8(result).map_err(|e| format!("密码编码失败: {e}"))
 }
 
+// =========================================================================
+// Base32 (RFC 4648)、RFC 6238 TOTP 动态口令与 GF(2^8) Shamir 门限密钥分片
+// =========================================================================
+
+const BASE32_STD_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+pub fn encode_base32_std(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 8 + 4) / 5);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in data {
+        buf = (buf << 8) | (b as u32);
+        bits += 8;
+        while bits >= 5 {
+            let idx = ((buf >> (bits - 5)) & 0x1F) as usize;
+            out.push(BASE32_STD_ALPHABET[idx] as char);
+            bits -= 5;
+        }
+    }
+    if bits > 0 {
+        let idx = ((buf << (5 - bits)) & 0x1F) as usize;
+        out.push(BASE32_STD_ALPHABET[idx] as char);
+    }
+    out
+}
+
+pub fn decode_base32_std(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in input.chars() {
+        if matches!(ch, ' ' | '-' | '\t' | '\r' | '\n' | '=') {
+            continue;
+        }
+        let val = match ch.to_ascii_uppercase() {
+            'A'..='Z' => (ch.to_ascii_uppercase() as u32) - ('A' as u32),
+            '2'..='7' => (ch as u32) - ('2' as u32) + 26,
+            _ => return Err(format!("Base32 密钥包含无效字符: {ch}")),
+        };
+        buf = (buf << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            out.push(((buf >> (bits - 8)) & 0xFF) as u8);
+            bits -= 8;
+        }
+    }
+    if out.is_empty() {
+        return Err("Base32 密钥不能为空".into());
+    }
+    Ok(out)
+}
+
+/// 纯 Rust RFC 3174 SHA-1 摘要（用于兼容 RFC 6238 TOTP 默认 SHA1 算法）
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (i, &word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        key_block[..20].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = key_block[i] ^ 0x36;
+        opad[i] = key_block[i] ^ 0x5c;
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 20);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 根据裸 Base32 密钥或完整 `otpauth://totp/...` URI 本地离线计算 RFC 6238 动态口令
+pub fn compute_totp(
+    secret_or_uri: &str,
+    timestamp_secs: u64,
+) -> Result<crate::models::TotpCodeResult, String> {
+    let trimmed = secret_or_uri.trim();
+    if trimmed.is_empty() {
+        return Err("TOTP 密钥为空".into());
+    }
+
+    let mut raw_secret = trimmed.to_string();
+    let mut algo = "SHA1".to_string();
+    let mut digits: u32 = 6;
+    let mut period: u64 = 30;
+    let mut issuer: Option<String> = None;
+    let mut account: Option<String> = None;
+
+    if trimmed.to_ascii_lowercase().starts_with("otpauth://") {
+        let rest = &trimmed["otpauth://".len()..];
+        let (kind_and_label, query) = match rest.split_once('?') {
+            Some((l, q)) => (l, q),
+            None => (rest, ""),
+        };
+        let (otp_type, label_raw) = kind_and_label.split_once('/').unwrap_or((kind_and_label, ""));
+        if !otp_type.eq_ignore_ascii_case("totp") {
+            return Err(format!("暂仅支持 TOTP 协议，不支持 {otp_type}"));
+        }
+        let label = percent_decode(label_raw);
+        if let Some((iss, acc)) = label.split_once(':') {
+            if !iss.trim().is_empty() {
+                issuer = Some(iss.trim().to_string());
+            }
+            if !acc.trim().is_empty() {
+                account = Some(acc.trim().to_string());
+            }
+        } else if !label.trim().is_empty() {
+            account = Some(label.trim().to_string());
+        }
+
+        raw_secret.clear();
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = k.to_ascii_lowercase();
+                let val = percent_decode(v);
+                match key.as_str() {
+                    "secret" => raw_secret = val,
+                    "algorithm" => algo = val.to_ascii_uppercase(),
+                    "digits" => {
+                        if let Ok(d) = val.parse::<u32>() {
+                            if d == 6 || d == 7 || d == 8 {
+                                digits = d;
+                            }
+                        }
+                    }
+                    "period" => {
+                        if let Ok(p) = val.parse::<u64>() {
+                            period = p.clamp(5, 300);
+                        }
+                    }
+                    "issuer" => {
+                        if !val.trim().is_empty() {
+                            issuer = Some(val.trim().to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if raw_secret.trim().is_empty() {
+            return Err("otpauth URI 中缺少 secret 参数".into());
+        }
+    }
+
+    let mut secret_bytes = decode_base32_std(&raw_secret)?;
+    let counter = (timestamp_secs / period).to_be_bytes();
+
+    let digest: Vec<u8> = match algo.as_str() {
+        "SHA1" | "HMAC-SHA1" => hmac_sha1(&secret_bytes, &counter).to_vec(),
+        "SHA256" | "HMAC-SHA256" => {
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&secret_bytes)
+                .map_err(|e| format!("TOTP HMAC-SHA256 初始化失败: {e}"))?;
+            mac.update(&counter);
+            mac.finalize().into_bytes().to_vec()
+        }
+        "SHA512" | "HMAC-SHA512" => {
+            let mut mac = <Hmac<sha2::Sha512> as Mac>::new_from_slice(&secret_bytes)
+                .map_err(|e| format!("TOTP HMAC-SHA512 初始化失败: {e}"))?;
+            mac.update(&counter);
+            mac.finalize().into_bytes().to_vec()
+        }
+        other => {
+            zeroize_slice(&mut secret_bytes);
+            return Err(format!("不支持的 TOTP 算法: {other}"));
+        }
+    };
+    zeroize_slice(&mut secret_bytes);
+
+    let offset = (digest[digest.len() - 1] & 0x0F) as usize;
+    let binary = ((digest[offset] as u32 & 0x7F) << 24)
+        | ((digest[offset + 1] as u32) << 16)
+        | ((digest[offset + 2] as u32) << 8)
+        | (digest[offset + 3] as u32);
+    let modulus = 10u32.pow(digits);
+    let code_num = binary % modulus;
+    let code = format!("{:0width$}", code_num, width = digits as usize);
+    let remaining_secs = period - (timestamp_secs % period);
+
+    Ok(crate::models::TotpCodeResult {
+        code,
+        remaining_secs,
+        period,
+        digits,
+        issuer,
+        account,
+    })
+}
+
+// GF(2^8) 有限域乘法（不可约多项式 x^8 + x^4 + x^3 + x + 1, 0x11B）
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut res = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            res ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1B;
+        }
+        b >>= 1;
+    }
+    res
+}
+
+fn gf_inv(a: u8) -> u8 {
+    if a == 0 {
+        return 0;
+    }
+    // a^254 == a^-1 in GF(2^8)
+    let mut acc = 1u8;
+    let mut base = a;
+    let mut exp = 254u8;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = gf_mul(acc, base);
+        }
+        base = gf_mul(base, base);
+        exp >>= 1;
+    }
+    acc
+}
+
+fn gf_eval_poly(coeffs: &[u8], x: u8) -> u8 {
+    let mut y = 0u8;
+    for &c in coeffs.iter().rev() {
+        y = gf_mul(y, x) ^ c;
+    }
+    y
+}
+
+const SHAMIR_SHARD_MAGIC: u8 = 0x53; // 'S'
+
+/// 将 32 字节秘密拆分为 `total` 份 Shamir 门限分片（任意 `threshold` 份即可无损复原）
+pub fn split_secret_shamir(
+    secret: &[u8; KEY_LEN],
+    threshold: u8,
+    total: u8,
+) -> Result<Vec<String>, String> {
+    if threshold < 2 || threshold > 5 {
+        return Err("门限数量需设置在 2 到 5 之间".into());
+    }
+    if total < threshold || total > 6 {
+        return Err("总分片数量需不小于门限且不超过 6".into());
+    }
+
+    // 在待分片明文中附带 6 字节 SHA-256 校验，共 38 字节；加上 3 字节头部与 4 字节分片校验共计 45 字节（360 bit，无 Base32 填充余位）
+    let mut payload = [0u8; KEY_LEN + 6];
+    payload[..KEY_LEN].copy_from_slice(secret);
+    let check = Sha256::digest(secret);
+    payload[KEY_LEN..].copy_from_slice(&check[..6]);
+
+    let mut share_bytes = vec![vec![0u8; KEY_LEN + 6]; total as usize];
+    let mut coeffs = vec![0u8; threshold as usize];
+    let mut rng = rand::thread_rng();
+
+    for (byte_idx, &secret_b) in payload.iter().enumerate() {
+        coeffs[0] = secret_b;
+        rng.fill_bytes(&mut coeffs[1..]);
+        for s_idx in 0..(total as usize) {
+            let x = (s_idx + 1) as u8;
+            share_bytes[s_idx][byte_idx] = gf_eval_poly(&coeffs, x);
+        }
+    }
+    zeroize_slice(&mut coeffs);
+    zeroize_slice(&mut payload);
+
+    let mut out = Vec::with_capacity(total as usize);
+    for (s_idx, y_vec) in share_bytes.iter_mut().enumerate() {
+        let index = (s_idx + 1) as u8;
+        let mut raw = Vec::with_capacity(3 + y_vec.len() + 4);
+        raw.push(SHAMIR_SHARD_MAGIC);
+        raw.push(threshold);
+        raw.push(index);
+        raw.extend_from_slice(y_vec);
+        let tag = Sha256::digest(&raw);
+        raw.extend_from_slice(&tag[..4]);
+        let b32 = encode_base32_std(&raw);
+        zeroize_slice(y_vec);
+        zeroize_slice(&mut raw);
+        let grouped: Vec<String> = b32
+            .as_bytes()
+            .chunks(6)
+            .map(|c| String::from_utf8_lossy(c).to_string())
+            .collect();
+        out.push(format!(
+            "FLSHARD1-{threshold}O{total}-{index}-{}",
+            grouped.join("-")
+        ));
+    }
+    Ok(out)
+}
+
+/// 由不少于门限数量的 Shamir 分片重建 32 字节秘密，并验证单分片校验与整体完整性
+pub fn combine_shards_shamir(shards: &[String]) -> Result<[u8; KEY_LEN], String> {
+    if shards.is_empty() {
+        return Err("请至少提供 2 份恢复分片".into());
+    }
+    struct ParsedShard {
+        threshold: u8,
+        index: u8,
+        y: Vec<u8>,
+    }
+    let mut parsed: Vec<ParsedShard> = Vec::new();
+    let mut seen_indices = std::collections::HashSet::new();
+
+    for (raw_idx, line) in shards.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let body = if let Some(rest) = trimmed.strip_prefix("FLSHARD1-") {
+            // 跳过 "{T}O{N}-{IDX}-" 两段可读头
+            let parts: Vec<&str> = rest.splitn(3, '-').collect();
+            if parts.len() == 3 {
+                parts[2]
+            } else {
+                rest
+            }
+        } else {
+            trimmed
+        };
+        let mut raw = decode_base32_std(body)
+            .map_err(|e| format!("第 {} 份分片格式有误: {e}", raw_idx + 1))?;
+        if raw.len() != 3 + KEY_LEN + 6 + 4 || raw[0] != SHAMIR_SHARD_MAGIC {
+            zeroize_slice(&mut raw);
+            return Err(format!("第 {} 份分片校验结构无效", raw_idx + 1));
+        }
+        let expected_tag = Sha256::digest(&raw[..raw.len() - 4]);
+        if raw[raw.len() - 4..] != expected_tag[..4] {
+            zeroize_slice(&mut raw);
+            return Err(format!("第 {} 份分片字符校验失败，请检查是否抄写有误", raw_idx + 1));
+        }
+        let threshold = raw[1];
+        let index = raw[2];
+        if threshold < 2 || index == 0 {
+            zeroize_slice(&mut raw);
+            return Err(format!("第 {} 份分片参数非法", raw_idx + 1));
+        }
+        if !seen_indices.insert(index) {
+            zeroize_slice(&mut raw);
+            return Err(format!("检测到重复的第 {index} 号分片，请提供互不相同的分片"));
+        }
+        let y = raw[3..3 + KEY_LEN + 6].to_vec();
+        zeroize_slice(&mut raw);
+        parsed.push(ParsedShard { threshold, index, y });
+    }
+
+    if parsed.is_empty() {
+        return Err("未检测到有效恢复分片".into());
+    }
+    let threshold = parsed[0].threshold;
+    if parsed.iter().any(|p| p.threshold != threshold) {
+        return Err("混入了来自不同分片组的参数分片".into());
+    }
+    if parsed.len() < threshold as usize {
+        return Err(format!(
+            "当前仅提供 {} 份有效分片，至少需要凑齐 {} 份才可还原密钥",
+            parsed.len(),
+            threshold
+        ));
+    }
+
+    let chosen = &parsed[..threshold as usize];
+    let mut recovered = [0u8; KEY_LEN + 6];
+    for byte_idx in 0..recovered.len() {
+        let mut acc = 0u8;
+        for (i, si) in chosen.iter().enumerate() {
+            let mut basis = 1u8;
+            for (j, sj) in chosen.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let num = sj.index;
+                let den = si.index ^ sj.index;
+                basis = gf_mul(basis, gf_mul(num, gf_inv(den)));
+            }
+            acc ^= gf_mul(si.y[byte_idx], basis);
+        }
+        recovered[byte_idx] = acc;
+    }
+
+    let mut out = [0u8; KEY_LEN];
+    out.copy_from_slice(&recovered[..KEY_LEN]);
+    let actual_check = Sha256::digest(&out);
+    let ok = actual_check[..6] == recovered[KEY_LEN..];
+    zeroize_slice(&mut recovered);
+    for p in &mut parsed {
+        zeroize_slice(&mut p.y);
+    }
+    if !ok {
+        zeroize_slice(&mut out);
+        return Err("分片未能配对还原出有效主密钥，请确认各分片属于同一保险箱版本".into());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1960,5 +2445,58 @@ mod tests {
         assert!(decrypt_file_to_bytes(&enc_bad_len, &key1).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_totp_rfc6238_and_otpauth_uri() {
+        // RFC 6238 官方测试向量：secret = "12345678901234567890" (Base32 = GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ), t=59 => SHA1 8位 = 94287082
+        let res_raw = compute_totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59).unwrap();
+        assert_eq!(res_raw.code, "287082");
+        assert_eq!(res_raw.remaining_secs, 1);
+
+        let uri = "otpauth://totp/GitHub:alice%40example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA1&digits=8&period=30&issuer=GitHub";
+        let res_uri = compute_totp(uri, 59).unwrap();
+        assert_eq!(res_uri.code, "94287082");
+        assert_eq!(res_uri.issuer.as_deref(), Some("GitHub"));
+        assert_eq!(res_uri.account.as_deref(), Some("alice@example.com"));
+
+        // SHA256 与 SHA512 基本可用性校验
+        assert_eq!(
+            compute_totp(
+                "otpauth://totp/Test:a?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256&digits=6&period=30",
+                1_700_000_000
+            )
+            .unwrap()
+            .code
+            .len(),
+            6
+        );
+        assert!(compute_totp("invalid$secret", 100).is_err());
+    }
+
+    #[test]
+    fn test_shamir_gf256_threshold_secret_sharing() {
+        for x in 1..=255u8 {
+            assert_eq!(gf_mul(x, gf_inv(x)), 1);
+        }
+        let mut secret = [0u8; KEY_LEN];
+        for (i, b) in secret.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) ^ 0xA5) as u8;
+        }
+        let shards = split_secret_shamir(&secret, 2, 3).unwrap();
+        assert_eq!(shards.len(), 3);
+
+        // 单分片不足以恢复
+        assert!(combine_shards_shamir(&shards[0..1]).is_err());
+        // 任意两份均应无损重建
+        assert_eq!(combine_shards_shamir(&[shards[0].clone(), shards[1].clone()]).unwrap(), secret);
+        assert_eq!(combine_shards_shamir(&[shards[0].clone(), shards[2].clone()]).unwrap(), secret);
+        assert_eq!(combine_shards_shamir(&[shards[1].clone(), shards[2].clone()]).unwrap(), secret);
+        // 重复分片与篡改分片均应拦截
+        assert!(combine_shards_shamir(&[shards[0].clone(), shards[0].clone()]).is_err());
+        let mut tampered = shards[0].clone();
+        let last = tampered.pop().unwrap();
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(combine_shards_shamir(&[tampered, shards[1].clone()]).is_err());
     }
 }

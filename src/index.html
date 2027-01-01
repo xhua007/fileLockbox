@@ -2488,6 +2488,81 @@
     border-color: #007AFF;
     background: rgba(18, 20, 24, 0.88);
   }
+
+  /* 2FA TOTP 实时动态口令胶囊与快速取用卡片 */
+  .totp-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 9px;
+    border-radius: 7px;
+    background: rgba(0, 122, 255, 0.10);
+    color: var(--primary);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    border: 0.5px solid rgba(0, 122, 255, 0.25);
+    transition: background 0.15s;
+  }
+  .totp-pill:hover { background: rgba(0, 122, 255, 0.18); }
+  .totp-ttl {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: rgba(0, 122, 255, 0.14);
+  }
+  .totp-ttl.expiring {
+    background: rgba(255, 59, 48, 0.16);
+    color: var(--danger);
+  }
+  .qa-card {
+    border: 0.5px solid var(--border);
+    border-radius: 11px;
+    padding: 10px 12px;
+    background: var(--bg-secondary);
+    margin-bottom: 8px;
+  }
+  .qa-field-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .qa-field-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 0.5px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .qa-field-btn:hover { border-color: var(--primary); background: var(--selected); }
+  .shard-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 0.5px solid var(--border);
+    background: var(--bg-secondary);
+    margin-bottom: 8px;
+  }
+  .shard-code {
+    flex: 1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    word-break: break-all;
+    color: var(--text);
+    user-select: all;
+  }
 </style>
 </head>
 <body>
@@ -2539,6 +2614,7 @@
   <div class="context-menu-item" data-action="strip-exif">抹除 EXIF 隐私</div>
   <div class="context-menu-item" data-action="tags">编辑标签…</div>
   <div class="context-menu-item" data-action="revisions">历史版本快照…</div>
+  <div class="context-menu-item" data-action="reminder">设置到期续期提醒…</div>
   <div class="context-menu-item" data-action="expiration">设置限时自毁…</div>
   <div class="context-menu-sep"></div>
   <div class="context-menu-item" data-action="redact-export">局部打码导出…</div>
@@ -2553,6 +2629,7 @@
 
 <div class="dropdown-menu" id="gearMenu">
   <div class="dropdown-item" data-action="changepw">修改密码…</div>
+  <div class="dropdown-item" data-action="shamir-shards" id="gearShamirItem">恢复密钥门限分片 (2-of-3)…</div>
   <div class="dropdown-item" data-action="duress-settings" id="gearDuressItem">胁迫密码与伪装空间…</div>
   <div class="menu-sep"></div>
   <div class="dropdown-item" data-action="toggle-biometrics" id="gearBiometricsItem">Touch ID 解锁：已开启</div>
@@ -2584,6 +2661,7 @@
   </div>
   <div class="menu-sep"></div>
   <div class="dropdown-item" data-action="health-check">完整性体检与清理…</div>
+  <div class="dropdown-item" data-action="password-health">账号口令安全体检…</div>
   <div class="dropdown-item" data-action="storage-analysis">空间分析与去重清理…</div>
   <div class="dropdown-item" data-action="rebuild-ocr">构建全文与 OCR 检索索引…</div>
   <div class="dropdown-item" data-action="zk-backup">密文增量备份…</div>

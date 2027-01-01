@@ -17,7 +17,8 @@ use tauri_plugin_dialog::DialogExt;
 use crate::models::{
     ActiveEditSession, AuditLogEntry, BackupSyncResult, BackupVerifyResult,
     ClipboardImportResult, CreateVaultResult, CsvImportResult, EntryRevision, OcrReindexResult,
-    RedactRect, VaultCleanupResult, VaultEntry, VaultHealthReport, VaultInfo, VaultStorageAnalysis,
+    PasswordHealthReport, QuickAccessCard, RedactRect, ShamirShardsResult, TotpCodeResult,
+    VaultCleanupResult, VaultEntry, VaultHealthReport, VaultInfo, VaultStorageAnalysis,
     WatchFolderConfigInfo, WatchFolderScanResult,
 };
 use crate::vault::VaultManager;
@@ -476,6 +477,92 @@ fn export_images_as_pdf(
 }
 
 #[tauri::command]
+fn export_pdf_with_watermark(
+    id: String,
+    dest_path: String,
+    text: String,
+    color_mode: String,
+    opacity: f64,
+    tiled: bool,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_pdf_with_watermark(&id, &dest_path, &text, &color_mode, opacity, tiled)
+}
+
+#[tauri::command]
+fn export_id_card_a4_collage(
+    ids: Vec<String>,
+    dest_path: String,
+    watermark_text: Option<String>,
+    color_mode: String,
+    opacity: f64,
+    tiled: bool,
+    output_format: String,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_id_card_a4_collage(
+        &ids,
+        &dest_path,
+        watermark_text,
+        &color_mode,
+        opacity,
+        tiled,
+        &output_format,
+    )
+}
+
+#[tauri::command]
+fn generate_totp_code(
+    secret_or_uri: String,
+    timestamp_secs: Option<u64>,
+) -> Result<TotpCodeResult, String> {
+    let ts = timestamp_secs.unwrap_or_else(|| chrono::Utc::now().timestamp().max(0) as u64);
+    crypto::compute_totp(&secret_or_uri, ts)
+}
+
+#[tauri::command]
+fn compute_entry_totp(
+    id: String,
+    field_index: usize,
+    state: State<VaultState>,
+) -> Result<TotpCodeResult, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.compute_entry_totp(&id, field_index, None)
+}
+
+#[tauri::command]
+fn audit_password_health(state: State<VaultState>) -> Result<PasswordHealthReport, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.audit_password_health()
+}
+
+#[tauri::command]
+fn quick_access_cards(state: State<VaultState>) -> Result<Vec<QuickAccessCard>, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.quick_access_cards()
+}
+
+#[tauri::command]
+fn copy_quick_access_field(
+    id: String,
+    field_index: usize,
+    timeout_secs: Option<u64>,
+    state: State<VaultState>,
+) -> Result<String, String> {
+    let timeout = timeout_secs.unwrap_or(30).clamp(5, 300);
+    let (label, payload) = {
+        let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.copy_quick_access_field_payload(&id, field_index)?
+    };
+    if let Some(txt) = payload.text {
+        copy_sensitive_text(txt, Some(timeout))?;
+    }
+    Ok(label)
+}
+
+#[tauri::command]
 fn import_from_clipboard(
     parent_id: Option<String>,
     state: State<VaultState>,
@@ -911,6 +998,18 @@ fn export_flock_pack(
 }
 
 #[tauri::command]
+fn export_self_decrypting_html(
+    ids: Vec<String>,
+    title: String,
+    password: String,
+    out_path: String,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_self_decrypting_html(&ids, &title, &password, &out_path)
+}
+
+#[tauri::command]
 fn inspect_flock_pack(pack_path: String, password: String) -> Result<pack::FlockManifest, String> {
     pack::inspect_flock_pack(std::path::Path::new(&pack_path), &password)
 }
@@ -1015,6 +1114,43 @@ fn set_entries_expiration(
 ) -> Result<Vec<VaultEntry>, String> {
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
     v.set_entries_expiration(&ids, expires_at)
+}
+
+#[tauri::command]
+fn set_entry_reminder(
+    id: String,
+    remind_at: Option<i64>,
+    days_before: Option<u32>,
+    remind_note: Option<String>,
+    state: State<VaultState>,
+) -> Result<VaultEntry, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_entry_reminder(&id, remind_at, days_before, remind_note)
+}
+
+#[tauri::command]
+fn generate_recovery_shards(
+    threshold: u8,
+    total: u8,
+    state: State<VaultState>,
+) -> Result<ShamirShardsResult, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.generate_recovery_shards(threshold, total)
+}
+
+#[tauri::command]
+async fn recover_password_with_shards(
+    shards: Vec<String>,
+    new_password: String,
+    state: State<'_, VaultState>,
+) -> Result<String, String> {
+    let vault = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vault.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.recover_password_with_shards(shards, &new_password)
+    })
+    .await
+    .map_err(|e| format!("后台任务执行失败: {e}"))?
 }
 
 #[tauri::command]
@@ -1749,6 +1885,7 @@ pub fn run() {
             // 系统托盘常驻与菜单初始化
             let tray_menu = tauri::menu::MenuBuilder::new(app)
                 .text("show", "打开 FileLocker")
+                .text("quick_access", "快速取用账号与动态码…")
                 .text("quick_clipboard", "将剪贴板内容加密存入")
                 .text("quick_note", "快速新建机密便签…")
                 .separator()
@@ -1771,6 +1908,14 @@ pub fn run() {
                                 let _ = w.unminimize();
                                 let _ = w.set_focus();
                             }
+                        }
+                        "quick_access" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
+                            let _ = app.emit("tray-quick-access", ());
                         }
                         "quick_note" => {
                             if let Some(w) = app.get_webview_window("main") {
@@ -1994,6 +2139,25 @@ pub fn run() {
                 }
             });
 
+            // 后台定时与移动硬盘重连增量备份协程（每 60 秒探测一次，若距离上次备份超过 15 分钟且目标目录在线则静默增量同步）
+            let handle_autobk = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(60));
+                let sync_res = {
+                    let state = handle_autobk.state::<VaultState>();
+                    let result = match state.lock() {
+                        Ok(mut v) => v.maybe_run_auto_backup(900).ok().flatten(),
+                        Err(_) => None,
+                    };
+                    result
+                };
+                if let Some(res) = sync_res {
+                    if res.copied_files > 0 || res.pruned_files > 0 {
+                        let _ = handle_autobk.emit("vault-auto-backup-synced", &res);
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2022,6 +2186,13 @@ pub fn run() {
             copy_entry_to_clipboard,
             import_passwords_csv,
             export_images_as_pdf,
+            export_pdf_with_watermark,
+            export_id_card_a4_collage,
+            generate_totp_code,
+            compute_entry_totp,
+            audit_password_health,
+            quick_access_cards,
+            copy_quick_access_field,
             import_from_clipboard,
             add_files,
             create_virtual_folder,
@@ -2091,6 +2262,7 @@ pub fn run() {
             unlock_with_biometrics,
             panic_lock,
             export_flock_pack,
+            export_self_decrypting_html,
             inspect_flock_pack,
             extract_flock_pack_to_dir,
             import_flock_pack,
@@ -2102,6 +2274,9 @@ pub fn run() {
             mount_webdav_drive,
             set_entry_expiration,
             set_entries_expiration,
+            set_entry_reminder,
+            generate_recovery_shards,
+            recover_password_with_shards,
             has_duress_password,
             set_duress_password,
             clear_duress_password,
