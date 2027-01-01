@@ -49,6 +49,9 @@ pub struct VaultEntry {
     /// 轻量版本历史快照（最近修改前的加密副本列表）
     #[serde(default)]
     pub revisions: Vec<EntryRevision>,
+    /// 图片感知哈希（64位 dHash，用于识别重压缩或不同分辨率的视觉相似图片）
+    #[serde(default)]
+    pub image_dhash: Option<u64>,
 }
 
 /// 条目版本历史快照元数据
@@ -307,6 +310,33 @@ pub struct VaultStorageAnalysis {
     pub top_largest: Vec<VaultEntry>,
     pub duplicate_groups: Vec<DuplicateGroup>,
     pub total_duplicate_wasted_bytes: u64,
+    #[serde(default)]
+    pub similar_image_groups: Vec<DuplicateGroup>,
+}
+
+/// 图片局部打码归一化矩形区域 [0.0..=1.0]
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RedactRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// 浏览器/密码管理器 CSV 批量导入结果
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CsvImportResult {
+    pub imported_count: usize,
+    pub skipped_count: usize,
+    pub format_detected: String,
+}
+
+/// 复制库内文件到系统剪贴板的返回负载
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ClipboardPayloadData {
+    pub kind: String, // "image" | "text"
+    pub text: Option<String>,
+    pub image_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

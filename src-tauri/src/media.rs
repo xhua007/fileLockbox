@@ -492,6 +492,7 @@ mod macos_imageio {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
+        fn CGColorSpaceCreateDeviceGray() -> CFTypeRef;
         fn CGColorCreate(space: CFTypeRef, components: *const f64) -> CFTypeRef;
         fn CGBitmapContextCreate(
             data: *mut c_void,
@@ -812,6 +813,168 @@ mod macos_imageio {
             }
         }
         out
+    }
+
+    pub fn compute_dhash(bytes: &[u8]) -> Option<u64> {
+        let cg = decode_oriented_cgimage_from_bytes(bytes)?;
+        let _guard = CfPtr(cg);
+        unsafe {
+            let cs = CfPtr(CGColorSpaceCreateDeviceGray());
+            if cs.0.is_null() {
+                return None;
+            }
+            let mut gray = [0u8; 9 * 8];
+            let ctx = CfPtr(CGBitmapContextCreate(
+                gray.as_mut_ptr() as *mut c_void,
+                9,
+                8,
+                8,
+                9,
+                cs.0,
+                0, // kCGImageAlphaNone
+            ));
+            if ctx.0.is_null() {
+                return None;
+            }
+            CGContextDrawImage(
+                ctx.0,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: 9.0,
+                        height: 8.0,
+                    },
+                },
+                cg,
+            );
+            let mut hash: u64 = 0;
+            for row in 0..8 {
+                for col in 0..8 {
+                    let idx = row * 9 + col;
+                    if gray[idx] > gray[idx + 1] {
+                        hash |= 1u64 << (row * 8 + col);
+                    }
+                }
+            }
+            Some(hash)
+        }
+    }
+
+    pub fn apply_image_redaction(
+        bytes: &[u8],
+        rects: &[crate::models::RedactRect],
+        mode: &str,
+    ) -> Result<Vec<u8>, String> {
+        if rects.is_empty() {
+            return Err("请至少框选一个需要打码遮盖的区域".into());
+        }
+        let cg = decode_oriented_cgimage_from_bytes(bytes)
+            .ok_or_else(|| "无法解码图片数据进行局部打码".to_string())?;
+        let _guard = CfPtr(cg);
+        unsafe {
+            let w = CGImageGetWidth(cg);
+            let h = CGImageGetHeight(cg);
+            if w == 0 || h == 0 {
+                return Err("图片分辨率无效".into());
+            }
+            let cs = CfPtr(CGColorSpaceCreateDeviceRGB());
+            if cs.0.is_null() {
+                return Err("无法创建色彩空间".into());
+            }
+            let mut rgba = vec![0u8; w * h * 4];
+            let ctx = CfPtr(CGBitmapContextCreate(
+                rgba.as_mut_ptr() as *mut c_void,
+                w,
+                h,
+                8,
+                w * 4,
+                cs.0,
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            ));
+            if ctx.0.is_null() {
+                return Err("无法创建位图绘图上下文".into());
+            }
+            CGContextDrawImage(
+                ctx.0,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: w as f64,
+                        height: h as f64,
+                    },
+                },
+                cg,
+            );
+
+            let cell = ((w.min(h) as f64 / 36.0).round() as usize).clamp(8, 28);
+            for r in rects {
+                let x0 = ((r.x.clamp(0.0, 1.0)) * w as f64).floor() as usize;
+                let y0 = ((r.y.clamp(0.0, 1.0)) * h as f64).floor() as usize;
+                let x1 = (((r.x + r.w).clamp(0.0, 1.0)) * w as f64).ceil() as usize;
+                let y1 = (((r.y + r.h).clamp(0.0, 1.0)) * h as f64).ceil() as usize;
+                let rx0 = x0.min(w);
+                let rx1 = x1.min(w);
+                let ry0 = y0.min(h);
+                let ry1 = y1.min(h);
+                if rx1 <= rx0 || ry1 <= ry0 {
+                    continue;
+                }
+
+                if mode == "solid" {
+                    for py in ry0..ry1 {
+                        for px in rx0..rx1 {
+                            let off = (py * w + px) * 4;
+                            rgba[off] = 18;
+                            rgba[off + 1] = 20;
+                            rgba[off + 2] = 24;
+                            rgba[off + 3] = 255;
+                        }
+                    }
+                } else {
+                    let mut by = ry0;
+                    while by < ry1 {
+                        let by_end = (by + cell).min(ry1);
+                        let mut bx = rx0;
+                        while bx < rx1 {
+                            let bx_end = (bx + cell).min(rx1);
+                            let mut sum_r = 0u64;
+                            let mut sum_g = 0u64;
+                            let mut sum_b = 0u64;
+                            let mut cnt = 0u64;
+                            for py in by..by_end {
+                                for px in bx..bx_end {
+                                    let off = (py * w + px) * 4;
+                                    sum_r += rgba[off] as u64;
+                                    sum_g += rgba[off + 1] as u64;
+                                    sum_b += rgba[off + 2] as u64;
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                let avg_r = (sum_r / cnt) as u8;
+                                let avg_g = (sum_g / cnt) as u8;
+                                let avg_b = (sum_b / cnt) as u8;
+                                for py in by..by_end {
+                                    for px in bx..bx_end {
+                                        let off = (py * w + px) * 4;
+                                        rgba[off] = avg_r;
+                                        rgba[off + 1] = avg_g;
+                                        rgba[off + 2] = avg_b;
+                                        rgba[off + 3] = 255;
+                                    }
+                                }
+                            }
+                            bx += cell;
+                        }
+                        by += cell;
+                    }
+                }
+            }
+
+            let out_cg = CfPtr(CGBitmapContextCreateImage(ctx.0));
+            encode_cgimage_to_jpeg(out_cg.0, 0.92)
+                .ok_or_else(|| "打码后图像编码失败".to_string())
+        }
     }
 }
 
@@ -1493,6 +1656,36 @@ fn compact_search_text(raw: &str) -> Option<String> {
     }
 }
 
+/// 计算图片 64 位感知哈希 (dHash)，用于在内存中识别不同压缩/分辨率的视觉相似图片
+pub fn compute_image_dhash(data: &[u8]) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_imageio::compute_dhash(data)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = data;
+        None
+    }
+}
+
+/// 在图片指定归一化区域叠加马赛克或纯黑块遮盖（纯内存处理，输出 JPEG 并自动抹除 EXIF）
+pub fn redact_image_bytes(
+    data: &[u8],
+    rects: &[crate::models::RedactRect],
+    mode: &str,
+) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_imageio::apply_image_redaction(data, rects, mode)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (data, rects, mode);
+        Err("当前平台暂不支持纯内存图片打码".into())
+    }
+}
+
 /// 纯离线提取可供全文/OCR检索的文本摘要（便签与卡片、文本代码、Office、PDF、图片 Vision OCR）
 pub fn extract_searchable_text(ext: &str, data: &[u8], is_note: bool) -> Option<String> {
     if data.is_empty() {
@@ -1565,7 +1758,7 @@ pub fn extract_searchable_text(ext: &str, data: &[u8], is_note: bool) -> Option<
         return compact_search_text(&s);
     }
 
-    if matches!(lower.as_str(), "docx" | "xlsx") {
+    if matches!(lower.as_str(), "docx" | "xlsx" | "pptx") {
         if let Some(txt) = extract_office_preview_text(&lower, data) {
             return compact_search_text(&txt);
         }
@@ -1595,12 +1788,95 @@ pub fn extract_searchable_text(ext: &str, data: &[u8], is_note: bool) -> Option<
     None
 }
 
-/// 纯内存提取 Office 文档 (.docx / .xlsx) 只读文本与表格预览。
+/// 纯内存提取 Office 文档 (.docx / .xlsx / .pptx) 只读文本与表格/幻灯片预览。
 pub fn extract_office_preview_text(ext: &str, data: &[u8]) -> Option<String> {
     match ext.to_ascii_lowercase().as_str() {
         "docx" => extract_docx_text(data),
         "xlsx" => extract_xlsx_text(data),
+        "pptx" => extract_pptx_text(data),
         _ => None,
+    }
+}
+
+fn extract_pptx_text(data: &[u8]) -> Option<String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(data)).ok()?;
+    let mut slides: Vec<(u32, String)> = Vec::new();
+    for idx in 0..archive.len() {
+        if let Ok(f) = archive.by_index(idx) {
+            let name = f.name().to_string();
+            if name.starts_with("ppt/slides/slide") && name.ends_with(".xml") {
+                let num = name
+                    .trim_start_matches("ppt/slides/slide")
+                    .trim_end_matches(".xml")
+                    .parse::<u32>()
+                    .unwrap_or(u32::MAX);
+                slides.push((num, name));
+            }
+        }
+    }
+    slides.sort_by_key(|(num, name)| (*num, name.clone()));
+
+    let mut out = String::new();
+    for (num, path) in slides {
+        let mut f = match archive.by_name(&path) {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let mut xml = String::new();
+        if f.read_to_string(&mut xml).is_err() {
+            continue;
+        }
+        let mut slide_text = String::new();
+        let mut i = 0usize;
+        let bytes = xml.as_bytes();
+        let mut in_t = false;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                let close = match xml[i..].find('>') {
+                    Some(d) => i + d,
+                    None => break,
+                };
+                let tag_raw = &xml[i + 1..close];
+                let tag = tag_raw.trim();
+                let self_close = tag.ends_with('/');
+                let tag_name = tag
+                    .trim_end_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if tag_name == "a:t" && !self_close {
+                    in_t = true;
+                } else if tag_name == "/a:t" {
+                    in_t = false;
+                } else if (tag_name == "/a:p" || tag_name == "a:br")
+                    && !slide_text.is_empty()
+                    && !slide_text.ends_with('\n')
+                {
+                    slide_text.push('\n');
+                }
+                i = close + 1;
+            } else {
+                let next_tag = xml[i..].find('<').map(|d| i + d).unwrap_or(xml.len());
+                if in_t {
+                    slide_text.push_str(&unescape_xml(&xml[i..next_tag]));
+                }
+                i = next_tag;
+            }
+        }
+        if !slide_text.trim().is_empty() {
+            out.push_str(&format!("=== 第 {num} 页幻灯片 ===\n{}\n\n", slide_text.trim()));
+        }
+        if out.len() >= MAX_PREVIEW_TEXT_CHARS {
+            out.push_str("...（演示文稿过长，仅展示前段内容）\n");
+            break;
+        }
+    }
+
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        Some("（PowerPoint 演示文稿无可见文本内容）".to_string())
+    } else {
+        Some(trimmed)
     }
 }
 
@@ -2004,5 +2280,83 @@ mod tests {
         if let Some(ocr_text) = extract_searchable_text("jpg", &wm_jpeg, false) {
             assert!(!ocr_text.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn test_extract_pptx_preview() {
+        let mut pptx_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut pptx_buf);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zw.start_file("ppt/slides/slide10.xml", opts).unwrap();
+            zw.write_all(br#"<p:sld><a:path w="1"/><a:p><a:pPr/><a:r><a:t>Slide Ten Conclusion</a:t></a:r></a:p></p:sld>"#)
+                .unwrap();
+            zw.start_file("ppt/slides/slide2.xml", opts).unwrap();
+            zw.write_all(br#"<p:sld><a:p><a:r><a:t>Slide Two Agenda</a:t></a:r></a:p></p:sld>"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let bytes = pptx_buf.into_inner();
+        let text = extract_office_preview_text("pptx", &bytes).unwrap();
+        let pos2 = text.find("第 2 页幻灯片").unwrap();
+        let pos10 = text.find("第 10 页幻灯片").unwrap();
+        assert!(pos2 < pos10, "PPTX 应按数字页码顺序而非字典序排列");
+        assert!(text.contains("Slide Two Agenda"));
+        assert!(text.contains("Slide Ten Conclusion"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_dhash_and_image_redaction() {
+        // 构造 64x40 BMP：上半部红、下半部蓝 (BMP 为自底向上存储)
+        let w = 64usize;
+        let h = 40usize;
+        let row_stride = w * 3;
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        let file_size: u32 = 54 + (row_stride * h) as u32;
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(h as i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&((row_stride * h) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        for row in 0..h {
+            // BMP 前半数据为底部行 -> 蓝色 (B=240, G=10, R=10); 后半数据为顶部行 -> 红色 (B=10, G=10, R=240)
+            let is_top_visual = row >= h / 2;
+            for col in 0..w {
+                let grad = (col * 2) as u8;
+                if is_top_visual {
+                    bmp.extend_from_slice(&[10, 10, 200u8.saturating_add(grad / 4)]);
+                } else {
+                    bmp.extend_from_slice(&[200u8.saturating_add(grad / 4), 10, 10]);
+                }
+            }
+        }
+
+        let jpeg = transcode_image_to_jpeg(&bmp, 200).unwrap();
+        let h_bmp = compute_image_dhash(&bmp).unwrap();
+        let h_jpg = compute_image_dhash(&jpeg).unwrap();
+        assert!(
+            (h_bmp ^ h_jpg).count_ones() <= 6,
+            "同一图像的 BMP 与重压缩 JPEG dHash 汉明距离应很小，实际 {}",
+            (h_bmp ^ h_jpg).count_ones()
+        );
+
+        let rects = vec![crate::models::RedactRect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 0.5,
+        }];
+        let solid_out = redact_image_bytes(&bmp, &rects, "solid").unwrap();
+        assert!(solid_out.starts_with(&[0xFF, 0xD8]));
+        let mosaic_out = redact_image_bytes(&bmp, &rects, "mosaic").unwrap();
+        assert!(mosaic_out.starts_with(&[0xFF, 0xD8]));
     }
 }

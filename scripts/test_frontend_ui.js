@@ -341,6 +341,20 @@ async function createHarness() {
       idEls.get('contextMenu').appendChild(item);
     }
   }
+  // 提取 #gearMenu 菜单项
+  const gearStart = htmlSource.indexOf('id="gearMenu"');
+  if (gearStart !== -1 && idEls.has('gearMenu')) {
+    const endAdd = htmlSource.indexOf('id="addMenu"', gearStart);
+    const gearSlice = endAdd !== -1 ? htmlSource.slice(gearStart, endAdd) : htmlSource.slice(gearStart, gearStart + 2500);
+    for (const m of gearSlice.matchAll(/<div[^>]*data-action="([^"]+)"[^>]*>/g)) {
+      if (!m[0].includes('dropdown-item')) continue;
+      const idMatch = m[0].match(/id="([^"]+)"/);
+      const item = (idMatch && idEls.get(idMatch[1])) || createElement('div');
+      item.className = 'dropdown-item';
+      item.setAttribute('data-action', m[1]);
+      idEls.get('gearMenu').appendChild(item);
+    }
+  }
 
   let nextTimerId = 1;
   const mockIntersectionObservers = [];
@@ -1313,7 +1327,187 @@ async function runTests() {
     console.log('✅ Test 9: OCR全文搜索、星标/最近、详情备注面板、批量重命名、水印PDF、视频缩略图、ZIP目录预览、版本快照与剪贴板导入全部通过');
   }
 
-  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (9/9 组场景)！');
+  // ---- Test 10: 智能视图、边栏目录树、Cmd+K指令面板、图片局部打码与复制、CSV导入、dHash相似图、双语切换 ----
+  {
+    const h = await createHarness();
+    h.setInvokeHandler(async (cmd, args) => {
+      if (cmd === 'pick_paths') return ['/tmp/chrome_passwords.csv'];
+      if (cmd === 'pick_save_path') return '/tmp/' + ((args && args.defaultName) || 'redacted.jpg');
+      if (cmd === 'import_passwords_csv') {
+        return { imported_count: 3, skipped_count: 0, format_detected: 'Chrome / Edge CSV' };
+      }
+      if (cmd === 'copy_entry_to_clipboard') {
+        return args && args.id === 'ppt1' ? 'text' : 'image';
+      }
+      if (cmd === 'export_redacted_image') return null;
+      if (cmd === 'move_entries_to_folder' || cmd === 'move_to_trash') return null;
+      if (cmd === 'read_entry_preview') {
+        if (args.id === 'img1') {
+          return {
+            kind: 'image',
+            name: 'idcard.png',
+            mime_type: 'image/png',
+            data_base64: 'iVBORw0KGgo=',
+            text_content: null,
+            stream_url: null,
+            archive_entries: null
+          };
+        }
+        return {
+          kind: 'text',
+          name: 'roadmap.pptx',
+          mime_type: 'text/plain',
+          data_base64: null,
+          text_content: 'Slide 1\nQ4 Security Roadmap',
+          stream_url: null,
+          archive_entries: null
+        };
+      }
+      if (cmd === 'analyze_vault_storage') {
+        const all = h.state.entries;
+        return {
+          categories: [{ category: '图片', count: 2, bytes: 8192 }],
+          duplicate_groups: [],
+          similar_image_groups: [{
+            size: 4096,
+            hash: 'dhash:00ff112233445566',
+            entries: [all[2], all[5]]
+          }],
+          top_largest: [all[3]],
+          total_bytes: 15 * 1024 * 1024 + 16384,
+          total_disk_bytes: 15 * 1024 * 1024,
+          total_entries: 6,
+          total_duplicate_wasted_bytes: 0
+        };
+      }
+      return undefined;
+    });
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.viewMode = 'list';
+    s.currentTab = 'files';
+    s.currentFolderId = null;
+
+    h.setEntries([
+      { id: 'vroot', name: '财务目录', kind: 'vdir', size: 0, cipher_path: '', added_at: 1700000001000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'vchild', name: '发票归档', kind: 'vdir', size: 0, cipher_path: '', added_at: 1700000002000, parent_id: 'vroot', is_deleted: false, tags: [] },
+      { id: 'img1', name: 'idcard.png', kind: 'file', size: 4096, cipher_path: 'i1.enc', added_at: 1700000003000, parent_id: null, is_deleted: false, tags: ['证件'] },
+      { id: 'big1', name: '4k_backup.mov', kind: 'file', size: 15 * 1024 * 1024, cipher_path: 'b1.enc', added_at: 1700000004000, parent_id: null, is_deleted: false, tags: [], expires_at: Date.now() + 86400000 },
+      { id: 'ppt1', name: 'roadmap.pptx', kind: 'file', size: 8192, cipher_path: 'p1.enc', added_at: 1700000005000, parent_id: 'vchild', is_deleted: false, tags: [], indexed_text: 'Q4 Security Roadmap' },
+      { id: 'img_sim2', name: 'idcard_shot2.png', kind: 'file', size: 4096, cipher_path: 'i2.enc', added_at: 1700000006000, parent_id: null, is_deleted: false, tags: ['证件'] }
+    ]);
+
+    h.sandbox.render();
+    h.flushTimers();
+
+    // 1. 智能整理视图 (未打标签 / 大文件 / 即将自毁)
+    h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="untagged"]').click();
+    assert.strictEqual(s.filteredEntries.length, 2, '未打标签视图应包含 big1 与 ppt1');
+    h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="large"]').click();
+    assert.strictEqual(s.filteredEntries.length, 1, '大文件视图应仅过滤出 >10MB 的 big1');
+    assert.strictEqual(s.filteredEntries[0].id, 'big1');
+    h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="expiring"]').click();
+    assert.strictEqual(s.filteredEntries[0].id, 'big1', '即将自毁视图应包含设置过 expires_at 的条目');
+
+    // 2. 边栏可折叠虚拟文件夹树 + 拖拽移入
+    h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="all"]').click();
+    const vrootRow = h.doc.querySelector('#sidebar .sidebar-tree-row[data-folder-id="vroot"]');
+    assert(vrootRow, '边栏文件夹树应渲染顶层目录 vroot');
+    assert(!h.doc.querySelector('#sidebar .sidebar-tree-row[data-folder-id="vchild"]'), '未展开时子目录 vchild 应处于折叠隐藏态');
+    vrootRow.querySelector('.sidebar-tree-toggle').click();
+    const vchildRow = h.doc.querySelector('#sidebar .sidebar-tree-row[data-folder-id="vchild"]');
+    assert(vchildRow, '点击展开箭头后应显示子目录 vchild');
+    vchildRow.querySelector('.sidebar-tree-btn').click();
+    assert.strictEqual(s.currentFolderId, 'vchild', '点击边栏目录节点应切换到该文件夹视图');
+    assert.strictEqual(s.filteredEntries[0].id, 'ppt1');
+
+    s.internalDragging = true;
+    const vrootAfter = h.doc.querySelector('#sidebar .sidebar-tree-row[data-folder-id="vroot"]');
+    vrootAfter.dispatchEvent({ type: 'dragover', preventDefault() {} });
+    assert(vrootAfter.classList.contains('drag-target'), '拖拽悬停到边栏文件夹应显示高亮目标样式');
+    vrootAfter.dispatchEvent({
+      type: 'drop',
+      preventDefault() {},
+      stopPropagation() {},
+      dataTransfer: { getData: () => 'big1' }
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'move_entries_to_folder' && c.args.ids[0] === 'big1' && c.args.targetParentId === 'vroot'), '拖拽释放到边栏文件夹应移动文件');
+    s.internalDragging = false;
+
+    // 3. Cmd+K Spotlight 全局指令面板 & CSV 密码批量导入
+    h.doc.dispatchEvent({ type: 'keydown', key: 'k', metaKey: true, target: h.doc.body, preventDefault() {} });
+    assert(h.doc.querySelector('#cmdkModal'), 'Cmd+K 应弹出全局指令面板');
+    const cmdkInput = h.doc.querySelector('#cmdkInput');
+    cmdkInput.value = 'roadmap';
+    cmdkInput.dispatchEvent({ type: 'input', target: cmdkInput });
+    assert(h.doc.querySelector('#cmdkList').textContent.includes('roadmap.pptx'), '指令面板搜索应命中 pptx 条目');
+    cmdkInput.value = 'csv';
+    cmdkInput.dispatchEvent({ type: 'input', target: cmdkInput });
+    const csvCmdItem = h.doc.querySelector('#cmdkList [data-cmdk-id="act-csv"]');
+    assert(csvCmdItem, '指令面板搜索 csv 应匹配导入动作');
+    csvCmdItem.click();
+    assert(h.doc.querySelector('#csvImportModal'), '点击指令面板导入项应弹出 CSV 导入弹窗');
+    h.doc.querySelector('#pickCsvFileBtn').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.doc.querySelector('#csvPickedPathLabel').textContent.includes('chrome_passwords.csv'), '选择 CSV 后应显示文件路径');
+    h.doc.querySelector('#confirmCsvImportBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'import_passwords_csv' && c.args.csvPath === '/tmp/chrome_passwords.csv'), '确认导入应调用 import_passwords_csv');
+
+    // 4. 预览直接复制与交互式局部隐私打码 (mosaic + solid)
+    await h.sandbox.previewOrOpenEntry(s.entries[2]);
+    h.doc.querySelector('#previewCopyBtn').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'copy_entry_to_clipboard' && c.args.id === 'img1' && !c.args.rects), '预览复制应调用 copy_entry_to_clipboard');
+
+    h.doc.querySelector('#previewRedactBtn').click();
+    const redactToolbar = h.doc.querySelector('#redactToolbar');
+    const redactOverlay = h.doc.querySelector('#redactOverlay');
+    assert(redactToolbar.classList.contains('visible'), '点击局部打码应展开打码工具条');
+    redactOverlay.dispatchEvent({ type: 'mousedown', clientX: 40, clientY: 30, preventDefault() {} });
+    redactOverlay.dispatchEvent({ type: 'mousemove', clientX: 160, clientY: 120 });
+    redactOverlay.dispatchEvent({ type: 'mouseup', clientX: 160, clientY: 120 });
+    assert.strictEqual(redactOverlay.querySelectorAll('.redact-rect-box').length, 1, '拖动框选后应在浮层上渲染 1 个打码选区');
+
+    h.doc.querySelector('#redactCopyBtn').click();
+    await new Promise(r => setTimeout(r, 15));
+    const redactCopyCall = h.ipcCalls.find(c => c.cmd === 'copy_entry_to_clipboard' && Array.isArray(c.args.rects) && c.args.rects.length === 1);
+    assert(redactCopyCall && redactCopyCall.args.mode === 'mosaic', '复制打码图应携带选区数组与默认马赛克模式');
+
+    const solidModeBtn = Array.from(redactToolbar.querySelectorAll('button')).find(b => b.textContent === '纯黑遮挡');
+    solidModeBtn.click();
+    h.doc.querySelector('#redactExportBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    const exportRedactCall = h.ipcCalls.find(c => c.cmd === 'export_redacted_image');
+    assert(exportRedactCall && exportRedactCall.args.mode === 'solid' && exportRedactCall.args.rects.length === 1, '切换纯黑遮挡导出应携带 solid 模式和框选矩形');
+    h.sandbox.closeModal();
+
+    // 5. 存储分析相似图片簇展示与一键移入回收站
+    await h.sandbox.showStorageAnalysisModal();
+    const storageText = h.doc.querySelector('#modalOverlay').textContent;
+    assert(storageText.includes('发现 1 组视觉相似图片'), '空间分析弹窗应展示感知哈希相似图分组');
+    h.doc.querySelector('#cleanRedundantBtn').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'move_to_trash' && c.args.ids.includes('img_sim2')), '点击清理冗余应将相似照片移入回收站');
+
+    // 6. 中英文双语界面切换 (#gearMenu toggle-lang)
+    const langMenuBtn = h.doc.querySelector('#gearMenu [data-action="toggle-lang"]');
+    h.doc.dispatchEvent({ type: 'click', target: langMenuBtn, preventDefault() {}, stopPropagation() {} });
+    h.flushTimers();
+    assert.strictEqual(s.lang, 'en', '点击切换语言应更新 state.lang 为 en');
+    assert(h.doc.querySelector('#sidebar').textContent.includes('Smart Views') && h.doc.querySelector('#sidebar').textContent.includes('Folders'), '切换英文后边栏导航应实时翻译为英文');
+    h.doc.dispatchEvent({ type: 'click', target: langMenuBtn, preventDefault() {}, stopPropagation() {} });
+    h.flushTimers();
+    assert.strictEqual(s.lang, 'zh-CN', '再次点击应恢复为简体中文');
+    assert(h.doc.querySelector('#sidebar').textContent.includes('智能整理'), '恢复简体中文后边栏应重新显示中文标签');
+
+    console.log('✅ Test 10: 智能视图、边栏目录树、Cmd+K指令面板、图片局部打码与复制、CSV导入、dHash相似图及双语切换全部通过');
+  }
+
+  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (10/10 组场景)！');
 }
 
 runTests().catch(err => {

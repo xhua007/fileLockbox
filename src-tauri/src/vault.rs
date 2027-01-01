@@ -5,10 +5,10 @@ use crate::keychain;
 use crate::media;
 use crate::models::{
     ActiveEditSession, AppConfig, AuditLogEntry, BackupSyncResult, BackupVerifyResult,
-    ClipboardImportResult, CreateVaultResult, DuplicateGroup, EntryRevision, Keyring,
-    OcrReindexResult, StorageCategoryStat, VaultCleanupResult, VaultEntry, VaultHealthIssue,
-    VaultHealthReport, VaultInfo, VaultProfile, VaultStorageAnalysis, WatchFolderConfigInfo,
-    WatchFolderScanResult,
+    ClipboardImportResult, ClipboardPayloadData, CreateVaultResult, CsvImportResult,
+    DuplicateGroup, EntryRevision, Keyring, OcrReindexResult, RedactRect, StorageCategoryStat,
+    VaultCleanupResult, VaultEntry, VaultHealthIssue, VaultHealthReport, VaultInfo, VaultProfile,
+    VaultStorageAnalysis, WatchFolderConfigInfo, WatchFolderScanResult,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
@@ -1789,6 +1789,7 @@ impl VaultManager {
                 memo: None,
                 indexed_text: None,
                 revisions: Vec::new(),
+                image_dhash: None,
             });
             vid
         };
@@ -1912,6 +1913,7 @@ impl VaultManager {
             thumb_full_path: Option<PathBuf>,
             content_hash: Option<String>,
             indexed_text: Option<String>,
+            image_dhash: Option<u64>,
             size: u64,
             kind: String,
             target_parent_id: Option<String>,
@@ -1951,6 +1953,7 @@ impl VaultManager {
                     let mut thumb_full_out: Option<PathBuf> = None;
                     let mut hash_out: Option<String> = None;
                     let mut indexed_text_out: Option<String> = None;
+                    let mut dhash_out: Option<u64> = None;
 
                     let res = if is_dir {
                         let zip_path = temp_dir.join(format!("zip-{}.tmp", Uuid::new_v4()));
@@ -2012,6 +2015,11 @@ impl VaultManager {
                                 hash_out = Some(crypto::sha256_bytes(final_bytes));
                                 indexed_text_out =
                                     media::extract_searchable_text(&ext, final_bytes, false);
+                                dhash_out = if is_thumb_img {
+                                    media::compute_image_dhash(final_bytes)
+                                } else {
+                                    None
+                                };
 
                                 if is_thumb_img {
                                     if let Some(thumb_jpeg) = media::generate_image_thumbnail_jpeg(final_bytes, 320) {
@@ -2128,6 +2136,7 @@ impl VaultManager {
                                 thumb_full_path: thumb_full_out,
                                 content_hash: hash_out,
                                 indexed_text: indexed_text_out,
+                                image_dhash: dhash_out,
                                 size,
                                 kind,
                                 target_parent_id,
@@ -2197,6 +2206,7 @@ impl VaultManager {
                 memo: None,
                 indexed_text: item.indexed_text,
                 revisions: Vec::new(),
+                image_dhash: item.image_dhash,
             };
             added.push(entry);
         }
@@ -2330,7 +2340,7 @@ impl VaultManager {
             "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico"
         );
         let is_transcode_image = matches!(ext, "heic" | "heif" | "tif" | "tiff");
-        let is_office = matches!(ext, "docx" | "xlsx");
+        let is_office = matches!(ext, "docx" | "xlsx" | "pptx");
         let is_text = matches!(
             ext,
             "txt"
@@ -3008,6 +3018,7 @@ impl VaultManager {
             memo: None,
             indexed_text: None,
             revisions: Vec::new(),
+            image_dhash: None,
         };
         self.entries.push(entry.clone());
         self.save_index()?;
@@ -3430,6 +3441,7 @@ impl VaultManager {
             memo: None,
             indexed_text: Some(note_text.to_string()),
             revisions: Vec::new(),
+            image_dhash: None,
         }];
 
         let decoy_anchor = format!("{}__decoy", self.current_vault_id);
@@ -3828,6 +3840,7 @@ impl VaultManager {
             memo: None,
             indexed_text,
             revisions: Vec::new(),
+            image_dhash: None,
         };
         self.entries.push(entry);
         self.save_index()?;
@@ -3918,6 +3931,7 @@ impl VaultManager {
                 memo: None,
                 indexed_text: media::extract_searchable_text("note", note_bytes, true),
                 revisions: Vec::new(),
+                image_dhash: None,
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -5038,6 +5052,29 @@ impl VaultManager {
                     }
                 }
             }
+            if self.entries[pos].image_dhash.is_none() && Self::category_for_entry(&self.entries[pos]) == "图片" {
+                let mut computed_dhash = None;
+                if let Some(ref tp) = self.entries[pos].thumb_path {
+                    let tp_path = self.data_dir.join(tp);
+                    if tp_path.is_file() {
+                        if let Ok(tb) = crypto::decrypt_file_to_bytes(&tp_path, &mk) {
+                            computed_dhash = media::compute_image_dhash(&tb);
+                        }
+                    }
+                }
+                if computed_dhash.is_none() && self.entries[pos].size <= 25 * 1024 * 1024 {
+                    let bp = self.data_dir.join(&self.entries[pos].cipher_path);
+                    if bp.is_file() {
+                        if let Ok(raw) = crypto::decrypt_file_to_bytes(&bp, &mk) {
+                            computed_dhash = media::compute_image_dhash(&raw);
+                        }
+                    }
+                }
+                if let Some(dh) = computed_dhash {
+                    self.entries[pos].image_dhash = Some(dh);
+                    hash_updated = true;
+                }
+            }
         }
         if hash_updated {
             let _ = self.save_index();
@@ -5108,6 +5145,53 @@ impl VaultManager {
         }
         duplicate_groups.sort_by(|a, b| b.wasted_bytes.cmp(&a.wasted_bytes));
 
+        // 视觉相似图片查重（基于 64 位 dHash 汉明距离 <= 6，过滤已落入精确相同字节分组的组）
+        let img_candidates: Vec<(usize, u64)> = active
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| e.image_dhash.map(|dh| (idx, dh)))
+            .collect();
+        let mut visited_img = vec![false; img_candidates.len()];
+        let mut similar_image_groups = Vec::new();
+        for i in 0..img_candidates.len() {
+            if visited_img[i] {
+                continue;
+            }
+            visited_img[i] = true;
+            let base_dh = img_candidates[i].1;
+            let mut cluster = vec![active[img_candidates[i].0].clone()];
+            for j in (i + 1)..img_candidates.len() {
+                if visited_img[j] {
+                    continue;
+                }
+                if (base_dh ^ img_candidates[j].1).count_ones() <= 6 {
+                    visited_img[j] = true;
+                    cluster.push(active[img_candidates[j].0].clone());
+                }
+            }
+            if cluster.len() >= 2 {
+                // 若该组完全等于同一个 (size, content_hash)，已由 duplicate_groups 呈现，跳过以免重复展示
+                let all_exact_same = cluster.windows(2).all(|w| {
+                    w[0].size == w[1].size
+                        && w[0].content_hash.is_some()
+                        && w[0].content_hash == w[1].content_hash
+                });
+                if !all_exact_same {
+                    cluster.sort_by(|a, b| b.size.cmp(&a.size));
+                    let total_grp_size: u64 = cluster.iter().map(|e| e.size).sum();
+                    let keep_size = cluster[0].size;
+                    let wasted = total_grp_size.saturating_sub(keep_size);
+                    similar_image_groups.push(DuplicateGroup {
+                        hash: format!("dhash:{base_dh:016x}"),
+                        size: keep_size,
+                        wasted_bytes: wasted,
+                        entries: cluster,
+                    });
+                }
+            }
+        }
+        similar_image_groups.sort_by(|a, b| b.wasted_bytes.cmp(&a.wasted_bytes));
+
         Ok(VaultStorageAnalysis {
             total_entries: active.len(),
             total_bytes,
@@ -5116,6 +5200,7 @@ impl VaultManager {
             top_largest,
             duplicate_groups,
             total_duplicate_wasted_bytes,
+            similar_image_groups,
         })
     }
 
@@ -6526,6 +6611,7 @@ impl VaultManager {
                 memo: None,
                 indexed_text,
                 revisions: Vec::new(),
+                image_dhash: media::compute_image_dhash(&final_bytes),
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -6562,6 +6648,298 @@ impl VaultManager {
         }
 
         Err("当前系统剪贴板中没有可导入的图片或文字内容".into())
+    }
+
+    /// 导出局部分块马赛克或黑块遮盖后的图片（纯内存处理，不更改保险箱原图并自然移除 EXIF）
+    pub fn export_redacted_image(
+        &mut self,
+        id: &str,
+        dest_path: &str,
+        rects: &[RedactRect],
+        mode: &str,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if self.entries[pos].kind != "file" {
+            return Err("仅支持对图片条目进行局部打码导出".into());
+        }
+        let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+        let raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let out_bytes = media::redact_image_bytes(&raw, rects, mode)?;
+        atomic_write(Path::new(dest_path), &out_bytes)?;
+        self.entries[pos].last_accessed_at = Some(Utc::now().timestamp_millis());
+        let name = self.entries[pos].name.clone();
+        let _ = self.save_index();
+        self.append_audit_log(
+            "export",
+            "info",
+            format!("已安全导出局部打码图片「{}」（{} 个遮盖区域）", name, rects.len()),
+        );
+        Ok(())
+    }
+
+    /// 提取指定条目的明文文本或原图/打码图字节，供系统剪贴板 30s 防窥复制使用（0 落盘）
+    pub fn copy_entry_to_clipboard_payload(
+        &mut self,
+        id: &str,
+        rects: Option<&[RedactRect]>,
+        mode: Option<&str>,
+    ) -> Result<ClipboardPayloadData, String> {
+        let mk = self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let entry = self.entries[pos].clone();
+        if entry.kind == "vdir" || entry.kind == "folder" || entry.cipher_path.is_empty() {
+            return Err("文件夹不支持直接复制到剪贴板".into());
+        }
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        if entry.size > 40 * 1024 * 1024 {
+            return Err("文件超过 40 MB，不建议直接复制进系统剪贴板，请使用导出功能".into());
+        }
+        let raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        self.entries[pos].last_accessed_at = Some(Utc::now().timestamp_millis());
+        let _ = self.save_index();
+
+        if entry.kind == "note" {
+            let txt = String::from_utf8_lossy(&raw).to_string();
+            return Ok(ClipboardPayloadData {
+                kind: "text".into(),
+                text: Some(txt),
+                image_bytes: None,
+            });
+        }
+
+        let ext = Path::new(&entry.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+        ) {
+            let img_out = if let Some(r) = rects.filter(|x| !x.is_empty()) {
+                media::redact_image_bytes(&raw, r, mode.unwrap_or("mosaic"))?
+            } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+                raw
+            } else {
+                media::transcode_image_to_jpeg(&raw, 4096).unwrap_or(raw)
+            };
+            return Ok(ClipboardPayloadData {
+                kind: "image".into(),
+                text: None,
+                image_bytes: Some(img_out),
+            });
+        }
+
+        if matches!(ext.as_str(), "docx" | "xlsx" | "pptx") {
+            let txt = media::extract_office_preview_text(&ext, &raw)
+                .ok_or_else(|| "无法提取文档正文".to_string())?;
+            return Ok(ClipboardPayloadData {
+                kind: "text".into(),
+                text: Some(txt),
+                image_bytes: None,
+            });
+        }
+
+        if is_searchable_doc_ext(&ext) && ext != "pdf" {
+            let txt = String::from_utf8_lossy(&raw).to_string();
+            return Ok(ClipboardPayloadData {
+                kind: "text".into(),
+                text: Some(txt),
+                image_bytes: None,
+            });
+        }
+
+        Err("当前文件类型不支持直接复制到剪贴板，请使用导出功能".into())
+    }
+
+    /// 从 Chrome / Safari / 1Password / Bitwarden 导出的标准 CSV 批量导入账号密码并转为加密结构化卡片
+    pub fn import_passwords_csv(
+        &mut self,
+        csv_path: &str,
+        parent_id: Option<String>,
+        clean_source: bool,
+    ) -> Result<CsvImportResult, String> {
+        let mk = self.require_unlocked()?;
+        if let Some(ref pid) = parent_id {
+            if !self
+                .entries
+                .iter()
+                .any(|e| e.id == *pid && e.kind == "vdir" && !e.is_deleted)
+            {
+                return Err("目标虚拟文件夹不存在".into());
+            }
+        }
+        let p = PathBuf::from(csv_path.trim());
+        if !p.is_file() {
+            return Err("请选择有效的 CSV 文件路径".into());
+        }
+        let raw_bytes = fs::read(&p).map_err(|e| format!("读取 CSV 文件失败: {e}"))?;
+        let raw_str = String::from_utf8(raw_bytes)
+            .map_err(|_| "CSV 文件非 UTF-8 编码，请先转换为 UTF-8 格式".to_string())?;
+        let content = raw_str.trim_start_matches('\u{FEFF}');
+        let records = parse_csv_records(content);
+        if records.len() < 2 {
+            return Err("CSV 文件为空或缺少数据行".into());
+        }
+
+        let headers: Vec<String> = records[0]
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .collect();
+        let find_col = |candidates: &[&str]| -> Option<usize> {
+            headers.iter().position(|h| candidates.iter().any(|c| h == c))
+        };
+
+        let col_name = find_col(&["name", "title", "名称", "标题", "网站名称"]);
+        let col_url = find_col(&["url", "login_uri", "website", "uri", "网址", "地址"]);
+        let col_user = find_col(&["username", "login_username", "user", "account", "账号", "用户名", "邮箱"]);
+        let col_pass = find_col(&["password", "login_password", "pwd", "pass", "密码"]);
+        let col_note = find_col(&["note", "notes", "comment", "备注", "说明"]);
+        let col_totp = find_col(&["login_totp", "totp", "otp", "otpauth", "二次验证"]);
+
+        if col_pass.is_none() && col_user.is_none() {
+            return Err("未在 CSV 表头中识别到账号/密码字段（支持 Chrome、Safari、Bitwarden、1Password 标准 CSV）".into());
+        }
+
+        let format_detected = if headers.iter().any(|h| h == "login_username") {
+            "Bitwarden CSV"
+        } else if headers.iter().any(|h| h == "title") && headers.iter().any(|h| h == "website" || h == "url") {
+            "1Password / Safari CSV"
+        } else {
+            "Chrome / 通用密码 CSV"
+        }
+        .to_string();
+
+        create_private_dir(&self.data_dir).map_err(|e| format!("创建 data 目录失败: {e}"))?;
+        let mut imported_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut existing_names: HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_deleted && e.parent_id == parent_id)
+            .map(|e| e.name.clone())
+            .collect();
+
+        for row in records.iter().skip(1) {
+            let get_cell = |col: Option<usize>| -> String {
+                col.and_then(|i| row.get(i))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let raw_name = get_cell(col_name);
+            let url = get_cell(col_url);
+            let user = get_cell(col_user);
+            let pass = get_cell(col_pass);
+            let note = get_cell(col_note);
+            let totp = get_cell(col_totp);
+
+            if raw_name.is_empty() && url.is_empty() && user.is_empty() && pass.is_empty() {
+                skipped_count += 1;
+                continue;
+            }
+
+            let base_title = if !raw_name.is_empty() {
+                raw_name
+            } else if !url.is_empty() {
+                url.trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .unwrap_or("导入账号")
+                    .to_string()
+            } else {
+                user.clone()
+            };
+            let safe_title = base_title.replace(['/', '\\', '\0'], "_");
+            let mut candidate_name = format!("{safe_title}.note");
+            let mut suffix_num = 2usize;
+            while existing_names.contains(&candidate_name) {
+                candidate_name = format!("{safe_title} ({suffix_num}).note");
+                suffix_num += 1;
+            }
+            existing_names.insert(candidate_name.clone());
+
+            let mut fields = vec![
+                serde_json::json!({ "label": "网站 / 平台", "value": if url.is_empty() { safe_title.clone() } else { url.clone() }, "secret": false }),
+                serde_json::json!({ "label": "登录账号", "value": user, "secret": false }),
+                serde_json::json!({ "label": "登录密码", "value": pass, "secret": true }),
+            ];
+            if !totp.is_empty() {
+                fields.push(serde_json::json!({ "label": "TOTP 密钥", "value": totp, "secret": true }));
+            }
+            fields.push(serde_json::json!({ "label": "备注说明", "value": note, "secret": false }));
+
+            let card_json = serde_json::json!({
+                "__fl_card_v1": true,
+                "template": "account",
+                "fields": fields,
+            });
+            let json_bytes = serde_json::to_vec(&card_json)
+                .map_err(|e| format!("序列化密码卡片失败: {e}"))?;
+
+            let new_id = Uuid::new_v4().to_string();
+            let blob_name = format!("{new_id}.bin");
+            let blob_path = self.data_dir.join(&blob_name);
+            crypto::encrypt_bytes_to_file_smart(&json_bytes, &blob_path, &mk, true)?;
+
+            let indexed_text = media::extract_searchable_text("note", &json_bytes, true);
+            self.entries.push(VaultEntry {
+                id: new_id,
+                name: candidate_name,
+                size: json_bytes.len() as u64,
+                added_at: Utc::now().timestamp_millis(),
+                kind: "note".into(),
+                original_path: Some(csv_path.to_string()),
+                cipher_path: blob_name,
+                is_deleted: false,
+                deleted_at: None,
+                tags: vec!["密码导入".into()],
+                expires_at: None,
+                parent_id: parent_id.clone(),
+                thumb_path: None,
+                content_hash: Some(crypto::sha256_bytes(&json_bytes)),
+                is_starred: false,
+                last_accessed_at: None,
+                memo: if url.is_empty() { None } else { Some(url) },
+                indexed_text,
+                revisions: Vec::new(),
+                image_dhash: None,
+            });
+            imported_count += 1;
+        }
+
+        if imported_count > 0 {
+            self.save_index()?;
+            self.append_audit_log(
+                "csv_import",
+                "info",
+                format!("通过「{format_detected}」批量导入 {imported_count} 张加密账号卡片"),
+            );
+        }
+
+        if clean_source && imported_count > 0 {
+            if self.shred_source {
+                let _ = best_effort_erase_file(&p);
+            } else {
+                let _ = vfs::move_to_trash(&p);
+            }
+        }
+
+        Ok(CsvImportResult {
+            imported_count,
+            skipped_count,
+            format_detected,
+        })
     }
 
     /// 从零知识增量备份镜像目录（`FileLocker_Backup_<id>` 或包含单个备份目录的父目录）恢复为一个独立的新保险箱
@@ -6778,8 +7156,56 @@ fn is_searchable_doc_ext(ext: &str) -> bool {
             | "sql"
             | "docx"
             | "xlsx"
+            | "pptx"
             | "pdf"
     )
+}
+
+fn parse_csv_records(input: &str) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = input.chars().peekable();
+    let mut in_quotes = false;
+
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    field.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else {
+            match c {
+                '"' if field.is_empty() => in_quotes = true,
+                ',' => {
+                    row.push(std::mem::take(&mut field));
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                _ => field.push(c),
+            }
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -7032,6 +7458,7 @@ mod tests {
             memo: None,
             indexed_text: None,
             revisions: Vec::new(),
+            image_dhash: None,
         });
         vm.save_index().unwrap();
 
@@ -7104,6 +7531,7 @@ mod tests {
             memo: None,
             indexed_text: None,
             revisions: Vec::new(),
+            image_dhash: None,
         });
         vm.save_index().unwrap();
 
@@ -7129,6 +7557,7 @@ mod tests {
             memo: None,
             indexed_text: None,
             revisions: Vec::new(),
+            image_dhash: None,
         });
         vm.save_index().unwrap();
 
@@ -9045,6 +9474,109 @@ mod tests {
         )
         .unwrap();
         assert!(fs::read(&pdf_out).unwrap().starts_with(b"%PDF-1.4"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_csv_password_import_and_clipboard_export() {
+        let base = std::env::temp_dir().join(format!("fl_csv_clip_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+        vm.set_shred_source(true).unwrap();
+
+        let csv_path = base.join("chrome_passwords.csv");
+        fs::write(
+            &csv_path,
+            "\u{FEFF}name,url,username,password,note\nGitHub,https://github.com,alice@dev.io,Gh#2027!,\"line1\n\"\"quoted\"\"\"\nBank,https://bank.local,bob,Bank#9988,主卡\n",
+        )
+        .unwrap();
+
+        let res = vm
+            .import_passwords_csv(&csv_path.to_string_lossy(), None, true)
+            .unwrap();
+        assert_eq!(res.imported_count, 2);
+        assert!(!csv_path.exists(), "导入并启用 shred_source 后应物理粉碎明文 CSV");
+
+        let gh = vm.entries.iter().find(|e| e.name == "GitHub.note").unwrap().clone();
+        assert!(gh.tags.contains(&"密码导入".to_string()));
+        assert!(gh.indexed_text.as_deref().unwrap_or("").contains("alice@dev.io"));
+
+        let payload = vm
+            .copy_entry_to_clipboard_payload(&gh.id, None, None)
+            .unwrap();
+        assert_eq!(payload.kind, "text");
+        assert!(payload.text.unwrap().contains("Gh#2027!"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_similar_image_dhash_and_redaction_export() {
+        let base = std::env::temp_dir().join(format!("fl_dhash_red_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+        vm.set_shred_source(true).unwrap();
+
+        let w = 64usize;
+        let h = 40usize;
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        let file_size: u32 = 54 + (w * 3 * h) as u32;
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(w as i32).to_le_bytes());
+        bmp.extend_from_slice(&(h as i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&((w * 3 * h) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        for row in 0..h {
+            for col in 0..w {
+                bmp.extend_from_slice(&[((row * 4 + col) % 255) as u8, 80, (col * 3) as u8]);
+            }
+        }
+        let jpeg = media::transcode_image_to_jpeg(&bmp, 200).unwrap();
+        let p_bmp = base.join("shot_orig.bmp");
+        let p_jpg = base.join("shot_compressed.jpg");
+        fs::write(&p_bmp, &bmp).unwrap();
+        fs::write(&p_jpg, &jpeg).unwrap();
+
+        let added = vm
+            .add_files(vec![
+                p_bmp.to_string_lossy().to_string(),
+                p_jpg.to_string_lossy().to_string(),
+            ])
+            .unwrap();
+        let analysis = vm.analyze_vault_storage().unwrap();
+        assert!(
+            !analysis.similar_image_groups.is_empty(),
+            "BMP 与重压缩 JPEG 视觉相似应被感知哈希 dHash 聚类"
+        );
+
+        let red_out = base.join("redacted.jpg");
+        vm.export_redacted_image(
+            &added[0].id,
+            &red_out.to_string_lossy(),
+            &[RedactRect { x: 0.1, y: 0.1, w: 0.4, h: 0.4 }],
+            "mosaic",
+        )
+        .unwrap();
+        assert!(fs::read(&red_out).unwrap().starts_with(&[0xFF, 0xD8]));
+
+        let clip_img = vm
+            .copy_entry_to_clipboard_payload(
+                &added[0].id,
+                Some(&[RedactRect { x: 0.0, y: 0.0, w: 0.5, h: 0.5 }]),
+                Some("solid"),
+            )
+            .unwrap();
+        assert_eq!(clip_img.kind, "image");
+        assert!(clip_img.image_bytes.unwrap().starts_with(&[0xFF, 0xD8]));
 
         let _ = fs::remove_dir_all(&base);
     }
