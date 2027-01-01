@@ -34,6 +34,32 @@ pub struct VaultEntry {
     /// 明文内容 SHA-256 十六进制指纹（随加密索引一起保存，用于快速重复内容检测）
     #[serde(default)]
     pub content_hash: Option<String>,
+    /// 是否星标收藏（置顶快速直达）
+    #[serde(default)]
+    pub is_starred: bool,
+    /// 最近一次查看 / 预览 / 打开 / 导出时间戳（unix ms）
+    #[serde(default)]
+    pub last_accessed_at: Option<i64>,
+    /// 条目自定义备注说明（支持文件、文件夹与便签）
+    #[serde(default)]
+    pub memo: Option<String>,
+    /// 本地离线提取的可检索正文与 OCR 文本摘要（随 index.enc 一起 AES-GCM 加密存盘）
+    #[serde(default)]
+    pub indexed_text: Option<String>,
+    /// 轻量版本历史快照（最近修改前的加密副本列表）
+    #[serde(default)]
+    pub revisions: Vec<EntryRevision>,
+}
+
+/// 条目版本历史快照元数据
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct EntryRevision {
+    pub rev_id: String,
+    pub cipher_path: String,
+    pub size: u64,
+    pub saved_at: i64,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// 落盘的 keyring：保存用「密码」和「恢复码」分别包装后的主密钥。
@@ -194,6 +220,33 @@ pub struct EntryPreviewData {
     /// 本地回环一次性流式解密预览 URL（用于大视频/音频/PDF 拖拽播放，0 落盘）
     #[serde(default)]
     pub stream_url: Option<String>,
+    /// 压缩包（.zip / 文件夹包）只读目录树预览项
+    #[serde(default)]
+    pub archive_entries: Option<Vec<ZipArchiveEntryInfo>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ZipArchiveEntryInfo {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub compressed_size: u64,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub modified: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct OcrReindexResult {
+    pub processed: usize,
+    pub updated: usize,
+    pub skipped: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ClipboardImportResult {
+    pub kind: String,
+    pub entry: VaultEntry,
 }
 
 /// 完整性体检中的单条异常记录

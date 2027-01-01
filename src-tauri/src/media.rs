@@ -4,8 +4,10 @@
 //! 3. Office（.docx / .xlsx）ZIP+XML 纯内存只读文本与表格预览提取
 
 use std::io::{Cursor, Read};
+use std::path::Path;
 
 const MAX_PREVIEW_TEXT_CHARS: usize = 200_000;
+const MAX_INDEXED_TEXT_CHARS: usize = 8_000;
 
 /// 判断扩展名是否支持无损剥离图片 EXIF / 隐私元数据
 pub fn is_exif_strippable_ext(ext: &str) -> bool {
@@ -182,7 +184,7 @@ mod macos_imageio {
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
 
-        fn CFRelease(cf: CFTypeRef);
+        pub fn CFRelease(cf: CFTypeRef);
         fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: isize) -> CFDataRef;
         fn CFDataCreateMutable(allocator: CFAllocatorRef, capacity: isize) -> CFMutableDataRef;
         fn CFDataGetLength(the_data: CFDataRef) -> isize;
@@ -301,7 +303,7 @@ mod macos_imageio {
                 ));
                 CGImageSourceCreateThumbnailAtIndex(src.0, 0, opts.0)
             } else {
-                // 全尺寸或限边解码（比如 HEIC -> JPEG 预览）
+                // 全尺寸或限边解码（比如 HEIC -> JPEG 预览）并遵循 EXIF 方向变换
                 let full = CfPtr(CGImageSourceCreateImageAtIndex(src.0, 0, ptr::null()));
                 if full.0.is_null() {
                     return None;
@@ -309,12 +311,12 @@ mod macos_imageio {
                 let w = CGImageGetWidth(full.0);
                 let h = CGImageGetHeight(full.0);
                 let longest = w.max(h) as u32;
-                if longest > max_pixel && max_pixel > 0 {
-                    let max_px_val = max_pixel as i32;
+                if max_pixel > 0 && longest > 0 {
+                    let target_px = longest.min(max_pixel) as i32;
                     let cf_max_px = CfPtr(CFNumberCreate(
                         kCFAllocatorDefault,
                         K_CF_NUMBER_SINT32_TYPE,
-                        &max_px_val as *const i32 as *const c_void,
+                        &target_px as *const i32 as *const c_void,
                     ));
                     let keys = [
                         kCGImageSourceThumbnailMaxPixelSize as *const c_void,
@@ -340,67 +342,1257 @@ mod macos_imageio {
             if cg_img.0.is_null() {
                 return None;
             }
+            encode_cgimage_to_jpeg(cg_img.0, quality)
+        }
+    }
 
-            let out_data = CfPtr(CFDataCreateMutable(kCFAllocatorDefault, 0) as CFTypeRef);
-            if out_data.0.is_null() {
-                return None;
-            }
-            let jpeg_uti = b"public.jpeg";
-            let cf_uti = CfPtr(CFStringCreateWithBytes(
+    pub fn decode_oriented_cgimage_from_bytes(bytes: &[u8]) -> Option<CGImageRef> {
+        if bytes.is_empty() {
+            return None;
+        }
+        unsafe {
+            let cf_in = CfPtr(CFDataCreate(
                 kCFAllocatorDefault,
-                jpeg_uti.as_ptr(),
-                jpeg_uti.len() as isize,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
+                bytes.as_ptr(),
+                bytes.len() as isize,
             ));
-            if cf_uti.0.is_null() {
+            if cf_in.0.is_null() {
                 return None;
             }
-
-            let dest = CfPtr(CGImageDestinationCreateWithData(
-                out_data.0 as CFMutableDataRef,
-                cf_uti.0,
-                1,
-                ptr::null(),
-            ) as CFTypeRef);
-            if dest.0.is_null() {
+            let src = CfPtr(CGImageSourceCreateWithData(cf_in.0, ptr::null()));
+            if src.0.is_null() {
                 return None;
             }
-
-            let q = quality.clamp(0.1, 1.0);
-            let cf_q = CfPtr(CFNumberCreate(
+            let raw = CfPtr(CGImageSourceCreateImageAtIndex(src.0, 0, ptr::null()));
+            if raw.0.is_null() {
+                return None;
+            }
+            let w = CGImageGetWidth(raw.0);
+            let h = CGImageGetHeight(raw.0);
+            let max_px = (w.max(h) as i32).clamp(1, 4096);
+            let cf_max_px = CfPtr(CFNumberCreate(
                 kCFAllocatorDefault,
-                K_CF_NUMBER_FLOAT64_TYPE,
-                &q as *const f64 as *const c_void,
+                K_CF_NUMBER_SINT32_TYPE,
+                &max_px as *const i32 as *const c_void,
             ));
-            let prop_keys = [kCGImageDestinationLossyCompressionQuality as *const c_void];
-            let prop_vals = [cf_q.0];
-            let props = CfPtr(CFDictionaryCreate(
+            let t_keys = [
+                kCGImageSourceThumbnailMaxPixelSize as *const c_void,
+                kCGImageSourceCreateThumbnailFromImageAlways as *const c_void,
+                kCGImageSourceCreateThumbnailWithTransform as *const c_void,
+            ];
+            let t_vals = [cf_max_px.0, kCFBooleanTrue, kCFBooleanTrue];
+            let t_opts = CfPtr(CFDictionaryCreate(
                 kCFAllocatorDefault,
-                prop_keys.as_ptr(),
-                prop_vals.as_ptr(),
-                1,
+                t_keys.as_ptr(),
+                t_vals.as_ptr(),
+                3,
                 &kCFTypeDictionaryKeyCallBacks,
                 &kCFTypeDictionaryValueCallBacks,
             ));
-
-            CGImageDestinationAddImage(dest.0 as CGImageDestinationRef, cg_img.0, props.0);
-            if CGImageDestinationFinalize(dest.0 as CGImageDestinationRef) == 0 {
-                return None;
+            let oriented = CGImageSourceCreateThumbnailAtIndex(src.0, 0, t_opts.0);
+            if !oriented.is_null() {
+                Some(oriented)
+            } else {
+                Some(std::mem::ManuallyDrop::new(raw).0)
             }
-
-            let len = CFDataGetLength(out_data.0);
-            if len <= 0 {
-                return None;
-            }
-            let ptr = CFDataGetBytePtr(out_data.0);
-            if ptr.is_null() {
-                return None;
-            }
-            let slice = std::slice::from_raw_parts(ptr, len as usize);
-            Some(slice.to_vec())
         }
     }
+
+    pub unsafe fn encode_cgimage_to_jpeg(cg_img: CGImageRef, quality: f64) -> Option<Vec<u8>> {
+        if cg_img.is_null() {
+            return None;
+        }
+        let out_data = CfPtr(CFDataCreateMutable(kCFAllocatorDefault, 0) as CFTypeRef);
+        if out_data.0.is_null() {
+            return None;
+        }
+        let jpeg_uti = b"public.jpeg";
+        let cf_uti = CfPtr(CFStringCreateWithBytes(
+            kCFAllocatorDefault,
+            jpeg_uti.as_ptr(),
+            jpeg_uti.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        ));
+        if cf_uti.0.is_null() {
+            return None;
+        }
+        let dest = CfPtr(CGImageDestinationCreateWithData(
+            out_data.0 as CFMutableDataRef,
+            cf_uti.0,
+            1,
+            ptr::null(),
+        ) as CFTypeRef);
+        if dest.0.is_null() {
+            return None;
+        }
+        let q = quality.clamp(0.1, 1.0);
+        let cf_q = CfPtr(CFNumberCreate(
+            kCFAllocatorDefault,
+            K_CF_NUMBER_FLOAT64_TYPE,
+            &q as *const f64 as *const c_void,
+        ));
+        let prop_keys = [kCGImageDestinationLossyCompressionQuality as *const c_void];
+        let prop_vals = [cf_q.0];
+        let props = CfPtr(CFDictionaryCreate(
+            kCFAllocatorDefault,
+            prop_keys.as_ptr(),
+            prop_vals.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        ));
+        CGImageDestinationAddImage(dest.0 as CGImageDestinationRef, cg_img, props.0);
+        if CGImageDestinationFinalize(dest.0 as CGImageDestinationRef) == 0 {
+            return None;
+        }
+        let len = CFDataGetLength(out_data.0);
+        if len <= 0 {
+            return None;
+        }
+        let p = CFDataGetBytePtr(out_data.0);
+        if p.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(p, len as usize).to_vec())
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGAffineTransform {
+        a: f64,
+        b: f64,
+        c: f64,
+        d: f64,
+        tx: f64,
+        ty: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
+        fn CGColorCreate(space: CFTypeRef, components: *const f64) -> CFTypeRef;
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: CFTypeRef,
+            bitmap_info: u32,
+        ) -> CFTypeRef;
+        fn CGBitmapContextCreateImage(context: CFTypeRef) -> CGImageRef;
+        fn CGContextDrawImage(context: CFTypeRef, rect: CGRect, image: CGImageRef);
+        fn CGContextSaveGState(context: CFTypeRef);
+        fn CGContextRestoreGState(context: CFTypeRef);
+        fn CGContextTranslateCTM(context: CFTypeRef, tx: f64, ty: f64);
+        fn CGContextRotateCTM(context: CFTypeRef, angle: f64);
+        fn CGContextConcatCTM(context: CFTypeRef, transform: CGAffineTransform);
+        fn CGContextSetTextPosition(context: CFTypeRef, x: f64, y: f64);
+        fn CGContextSetRGBFillColor(context: CFTypeRef, r: f64, g: f64, b: f64, a: f64);
+        fn CGContextFillRect(context: CFTypeRef, rect: CGRect);
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: *const c_void,
+        ) -> CFTypeRef;
+        fn CGPDFDocumentCreateWithProvider(provider: CFTypeRef) -> CFTypeRef;
+        fn CGPDFDocumentGetNumberOfPages(doc: CFTypeRef) -> usize;
+        fn CGPDFDocumentGetPage(doc: CFTypeRef, page_number: usize) -> CFTypeRef;
+        fn CGPDFPageGetBoxRect(page: CFTypeRef, box_type: i32) -> CGRect;
+        fn CGPDFPageGetDrawingTransform(
+            page: CFTypeRef,
+            box_type: i32,
+            rect: CGRect,
+            rotate: i32,
+            preserve_aspect_ratio: bool,
+        ) -> CGAffineTransform;
+        fn CGContextDrawPDFPage(context: CFTypeRef, page: CFTypeRef);
+    }
+
+    #[link(name = "CoreText", kind = "framework")]
+    extern "C" {
+        static kCTFontAttributeName: CFStringRef;
+        static kCTForegroundColorAttributeName: CFStringRef;
+
+        fn CTFontCreateWithName(name: CFStringRef, size: f64, matrix: *const c_void) -> CFTypeRef;
+        fn CTLineCreateWithAttributedString(attr_str: CFTypeRef) -> CFTypeRef;
+        fn CTLineGetBoundsWithOptions(line: CFTypeRef, options: usize) -> CGRect;
+        fn CTLineDraw(line: CFTypeRef, context: CFTypeRef);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFAttributedStringCreate(
+            alloc: CFAllocatorRef,
+            str_: CFStringRef,
+            attributes: CFDictionaryRef,
+        ) -> CFTypeRef;
+    }
+
+    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+
+    pub fn draw_text_watermark(
+        bytes: &[u8],
+        text: &str,
+        color_mode: &str,
+        opacity: f64,
+        tiled: bool,
+    ) -> Result<Vec<u8>, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("水印文字不能为空".into());
+        }
+        unsafe {
+            let cf_in = CfPtr(CFDataCreate(
+                kCFAllocatorDefault,
+                bytes.as_ptr(),
+                bytes.len() as isize,
+            ));
+            if cf_in.0.is_null() {
+                return Err("无法读取图片数据".into());
+            }
+            let src = CfPtr(CGImageSourceCreateWithData(cf_in.0, ptr::null()));
+            if src.0.is_null() {
+                return Err("不支持的图片格式".into());
+            }
+            let raw_full = CfPtr(CGImageSourceCreateImageAtIndex(src.0, 0, ptr::null()));
+            if raw_full.0.is_null() {
+                return Err("无法解码图片像素".into());
+            }
+            let raw_w = CGImageGetWidth(raw_full.0);
+            let raw_h = CGImageGetHeight(raw_full.0);
+            let max_px = (raw_w.max(raw_h) as i32).clamp(1, 4096);
+            let cf_max_px = CfPtr(CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_SINT32_TYPE,
+                &max_px as *const i32 as *const c_void,
+            ));
+            let t_keys = [
+                kCGImageSourceThumbnailMaxPixelSize as *const c_void,
+                kCGImageSourceCreateThumbnailFromImageAlways as *const c_void,
+                kCGImageSourceCreateThumbnailWithTransform as *const c_void,
+            ];
+            let t_vals = [cf_max_px.0, kCFBooleanTrue, kCFBooleanTrue];
+            let t_opts = CfPtr(CFDictionaryCreate(
+                kCFAllocatorDefault,
+                t_keys.as_ptr(),
+                t_vals.as_ptr(),
+                3,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            ));
+            let oriented = CfPtr(CGImageSourceCreateThumbnailAtIndex(src.0, 0, t_opts.0));
+            let base_img = if !oriented.0.is_null() {
+                oriented.0
+            } else {
+                raw_full.0
+            };
+
+            let w = CGImageGetWidth(base_img);
+            let h = CGImageGetHeight(base_img);
+            if w == 0 || h == 0 {
+                return Err("图片尺寸无效".into());
+            }
+            let cs = CfPtr(CGColorSpaceCreateDeviceRGB());
+            if cs.0.is_null() {
+                return Err("无法创建色彩空间".into());
+            }
+            let ctx = CfPtr(CGBitmapContextCreate(
+                ptr::null_mut(),
+                w,
+                h,
+                8,
+                w * 4,
+                cs.0,
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            ));
+            if ctx.0.is_null() {
+                return Err("无法创建绘图上下文".into());
+            }
+
+            let full_rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            };
+            CGContextDrawImage(ctx.0, full_rect, base_img);
+
+            let min_side = (w.min(h) as f64).max(120.0);
+            let font_size = if tiled {
+                (min_side / 18.0).clamp(16.0, 68.0)
+            } else {
+                (min_side / 10.5).clamp(24.0, 110.0)
+            };
+
+            let font_name_bytes = b"PingFangSC-Semibold";
+            let cf_font_name = CfPtr(CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                font_name_bytes.as_ptr(),
+                font_name_bytes.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            ));
+            let ct_font = CfPtr(CTFontCreateWithName(cf_font_name.0, font_size, ptr::null()));
+            if ct_font.0.is_null() {
+                return Err("无法加载系统字体".into());
+            }
+
+            let alpha = opacity.clamp(0.12, 0.90);
+            let rgba: [f64; 4] = match color_mode {
+                "crimson" => [0.78, 0.10, 0.12, alpha],
+                "white" => [1.0, 1.0, 1.0, alpha],
+                _ => [0.16, 0.18, 0.22, alpha],
+            };
+            let fg_color = CfPtr(CGColorCreate(cs.0, rgba.as_ptr()));
+            let cf_text = CfPtr(CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                trimmed.as_ptr(),
+                trimmed.len() as isize,
+                K_CF_STRING_ENCODING_UTF8,
+                0,
+            ));
+            let attr_keys = [
+                kCTFontAttributeName as *const c_void,
+                kCTForegroundColorAttributeName as *const c_void,
+            ];
+            let attr_vals = [ct_font.0, fg_color.0];
+            let attrs = CfPtr(CFDictionaryCreate(
+                kCFAllocatorDefault,
+                attr_keys.as_ptr(),
+                attr_vals.as_ptr(),
+                2,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            ));
+            let attr_str = CfPtr(CFAttributedStringCreate(kCFAllocatorDefault, cf_text.0, attrs.0));
+            let ct_line = CfPtr(CTLineCreateWithAttributedString(attr_str.0));
+            if ct_line.0.is_null() {
+                return Err("无法排印水印文字".into());
+            }
+
+            let bounds = CTLineGetBoundsWithOptions(ct_line.0, 0);
+            let line_w = bounds.size.width.max(40.0);
+            let line_h = bounds.size.height.max(font_size);
+            let angle = -28.0_f64.to_radians();
+
+            if tiled {
+                let step_x = (line_w * 1.45).max(font_size * 4.0);
+                let step_y = (line_h * 3.8).max(font_size * 4.2);
+                let wf = w as f64;
+                let hf = h as f64;
+                let mut row_idx = 0i32;
+                let mut y = -hf * 0.25;
+                while y <= hf * 1.25 {
+                    let stagger = if row_idx % 2 == 1 { step_x * 0.5 } else { 0.0 };
+                    let mut x = -wf * 0.25 + stagger;
+                    while x <= wf * 1.25 {
+                        CGContextSaveGState(ctx.0);
+                        CGContextTranslateCTM(ctx.0, x, y);
+                        CGContextRotateCTM(ctx.0, angle);
+                        CGContextSetTextPosition(ctx.0, -line_w * 0.5, -line_h * 0.35);
+                        CTLineDraw(ct_line.0, ctx.0);
+                        CGContextRestoreGState(ctx.0);
+                        x += step_x;
+                    }
+                    row_idx += 1;
+                    y += step_y;
+                }
+            } else {
+                CGContextSaveGState(ctx.0);
+                CGContextTranslateCTM(ctx.0, w as f64 * 0.5, h as f64 * 0.5);
+                CGContextRotateCTM(ctx.0, angle);
+                CGContextSetTextPosition(ctx.0, -line_w * 0.5, -line_h * 0.35);
+                CTLineDraw(ct_line.0, ctx.0);
+                CGContextRestoreGState(ctx.0);
+            }
+
+            let out_cg = CfPtr(CGBitmapContextCreateImage(ctx.0));
+            encode_cgimage_to_jpeg(out_cg.0, 0.92)
+                .ok_or_else(|| "导出水印 JPEG 编码失败".to_string())
+        }
+    }
+
+    pub fn render_pdf_pages_as_jpegs(pdf_bytes: &[u8], max_pages: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if pdf_bytes.is_empty() || max_pages == 0 {
+            return out;
+        }
+        unsafe {
+            let provider = CfPtr(CGDataProviderCreateWithData(
+                ptr::null_mut(),
+                pdf_bytes.as_ptr() as *const c_void,
+                pdf_bytes.len(),
+                ptr::null(),
+            ));
+            if provider.0.is_null() {
+                return out;
+            }
+            let doc = CfPtr(CGPDFDocumentCreateWithProvider(provider.0));
+            if doc.0.is_null() {
+                return out;
+            }
+            let total = CGPDFDocumentGetNumberOfPages(doc.0);
+            let count = total.min(max_pages);
+            let cs = CfPtr(CGColorSpaceCreateDeviceRGB());
+            if cs.0.is_null() {
+                return out;
+            }
+            for idx in 1..=count {
+                let page = CGPDFDocumentGetPage(doc.0, idx);
+                if page.is_null() {
+                    continue;
+                }
+                let media_box = CGPDFPageGetBoxRect(page, 1); // CropBox
+                let box_rect = if media_box.size.width > 1.0 && media_box.size.height > 1.0 {
+                    media_box
+                } else {
+                    CGPDFPageGetBoxRect(page, 0) // MediaBox
+                };
+                if box_rect.size.width <= 1.0 || box_rect.size.height <= 1.0 {
+                    continue;
+                }
+                let scale = (1500.0 / box_rect.size.width.max(box_rect.size.height)).clamp(1.0, 2.5);
+                let px_w = ((box_rect.size.width * scale).round() as usize).clamp(16, 2600);
+                let px_h = ((box_rect.size.height * scale).round() as usize).clamp(16, 2600);
+                let ctx = CfPtr(CGBitmapContextCreate(
+                    ptr::null_mut(),
+                    px_w,
+                    px_h,
+                    8,
+                    px_w * 4,
+                    cs.0,
+                    K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+                ));
+                if ctx.0.is_null() {
+                    continue;
+                }
+                let target_rect = CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: px_w as f64,
+                        height: px_h as f64,
+                    },
+                };
+                CGContextSetRGBFillColor(ctx.0, 1.0, 1.0, 1.0, 1.0);
+                CGContextFillRect(ctx.0, target_rect);
+                let xform = CGPDFPageGetDrawingTransform(page, 0, target_rect, 0, true);
+                CGContextSaveGState(ctx.0);
+                CGContextConcatCTM(ctx.0, xform);
+                CGContextDrawPDFPage(ctx.0, page);
+                CGContextRestoreGState(ctx.0);
+                let cg_img = CfPtr(CGBitmapContextCreateImage(ctx.0));
+                if let Some(jpeg) = encode_cgimage_to_jpeg(cg_img.0, 0.85) {
+                    out.push(jpeg);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+mod macos_native_media {
+    use objc::{msg_send, sel, sel_impl};
+    use std::ffi::{c_void, CStr};
+    use std::path::Path;
+    use std::ptr;
+    use std::sync::Once;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CGSizeObjC {
+        width: f64,
+        height: f64,
+    }
+
+    unsafe impl objc::Encode for CGSizeObjC {
+        fn encode() -> objc::Encoding {
+            unsafe { objc::Encoding::from_str("{CGSize=dd}") }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct CMTime {
+        value: i64,
+        timescale: i32,
+        flags: u32,
+        epoch: i64,
+    }
+
+    unsafe impl objc::Encode for CMTime {
+        fn encode() -> objc::Encoding {
+            unsafe { objc::Encoding::from_str("{?=qiIq}") }
+        }
+    }
+
+    #[link(name = "CoreMedia", kind = "framework")]
+    extern "C" {
+        fn CMTimeMakeWithSeconds(seconds: f64, preferred_timescale: i32) -> CMTime;
+    }
+
+    static VISION_ONCE: Once = Once::new();
+    static PDFKIT_ONCE: Once = Once::new();
+    static AV_ONCE: Once = Once::new();
+
+    fn load_vision() {
+        VISION_ONCE.call_once(|| unsafe {
+            let p = b"/System/Library/Frameworks/Vision.framework/Vision\0";
+            libc::dlopen(p.as_ptr() as *const _, libc::RTLD_LAZY);
+        });
+    }
+
+    fn load_pdfkit() {
+        PDFKIT_ONCE.call_once(|| unsafe {
+            let p1 = b"/System/Library/Frameworks/PDFKit.framework/PDFKit\0";
+            if libc::dlopen(p1.as_ptr() as *const _, libc::RTLD_LAZY).is_null() {
+                let p2 = b"/System/Library/Frameworks/Quartz.framework/Frameworks/PDFKit.framework/PDFKit\0";
+                libc::dlopen(p2.as_ptr() as *const _, libc::RTLD_LAZY);
+            }
+        });
+    }
+
+    fn load_avfoundation() {
+        AV_ONCE.call_once(|| unsafe {
+            let p = b"/System/Library/Frameworks/AVFoundation.framework/AVFoundation\0";
+            libc::dlopen(p.as_ptr() as *const _, libc::RTLD_LAZY);
+        });
+    }
+
+    unsafe fn nsstring_from_str(s: &str) -> *mut objc::runtime::Object {
+        let cls = objc::runtime::Class::get("NSString").unwrap();
+        let bytes = s.as_bytes();
+        let obj: *mut objc::runtime::Object = msg_send![cls, alloc];
+        msg_send![
+            obj,
+            initWithBytes: bytes.as_ptr()
+            length: bytes.len()
+            encoding: 4usize // NSUTF8StringEncoding
+        ]
+    }
+
+    pub fn recognize_text_from_image_bytes(bytes: &[u8]) -> Option<String> {
+        if bytes.is_empty() {
+            return None;
+        }
+        load_vision();
+        let cls_handler = objc::runtime::Class::get("VNImageRequestHandler")?;
+        let cls_req = objc::runtime::Class::get("VNRecognizeTextRequest")?;
+        let cls_data = objc::runtime::Class::get("NSData")?;
+        let cls_arr = objc::runtime::Class::get("NSArray")?;
+        let cls_dict = objc::runtime::Class::get("NSDictionary")?;
+        let cg_opt = super::macos_imageio::decode_oriented_cgimage_from_bytes(bytes);
+
+        objc::rc::autoreleasepool(|| unsafe {
+            let empty_dict: *mut objc::runtime::Object = msg_send![cls_dict, dictionary];
+            let handler: *mut objc::runtime::Object = msg_send![cls_handler, alloc];
+            let handler: *mut objc::runtime::Object = if let Some(cg) = cg_opt {
+                msg_send![handler, initWithCGImage: cg options: empty_dict]
+            } else {
+                let ns_data: *mut objc::runtime::Object =
+                    msg_send![cls_data, dataWithBytes: bytes.as_ptr() length: bytes.len()];
+                if ns_data.is_null() {
+                    if let Some(cg) = cg_opt {
+                        super::macos_imageio::CFRelease(cg);
+                    }
+                    return None;
+                }
+                msg_send![handler, initWithData: ns_data options: empty_dict]
+            };
+            if let Some(cg) = cg_opt {
+                super::macos_imageio::CFRelease(cg);
+            }
+            if handler.is_null() {
+                return None;
+            }
+
+            let req: *mut objc::runtime::Object = msg_send![cls_req, alloc];
+            let req: *mut objc::runtime::Object = msg_send![req, init];
+            if req.is_null() {
+                let _: () = msg_send![handler, release];
+                return None;
+            }
+
+            let _: () = msg_send![req, setRecognitionLevel: 0isize];
+            let _: () = msg_send![req, setUsesLanguageCorrection: true];
+            let cpu_sel = sel!(setUsesCPUOnly:);
+            let supports_cpu: bool = msg_send![req, respondsToSelector: cpu_sel];
+            if supports_cpu {
+                let _: () = msg_send![req, setUsesCPUOnly: true];
+            }
+
+            let l1 = nsstring_from_str("zh-Hans");
+            let l2 = nsstring_from_str("en-US");
+            if !l1.is_null() && !l2.is_null() {
+                let langs_ptrs = [l1, l2];
+                let langs: *mut objc::runtime::Object =
+                    msg_send![cls_arr, arrayWithObjects: langs_ptrs.as_ptr() count: 2usize];
+                let _: () = msg_send![req, setRecognitionLanguages: langs];
+                let _: () = msg_send![l1, release];
+                let _: () = msg_send![l2, release];
+            }
+
+            let reqs_arr: *mut objc::runtime::Object = msg_send![cls_arr, arrayWithObject: req];
+            let mut err: *mut objc::runtime::Object = ptr::null_mut();
+            let ok: bool = msg_send![handler, performRequests: reqs_arr error: &mut err];
+
+            let mut out = String::new();
+            if ok {
+                let results: *mut objc::runtime::Object = msg_send![req, results];
+                if !results.is_null() {
+                    let count: usize = msg_send![results, count];
+                    for idx in 0..count {
+                        let obs: *mut objc::runtime::Object = msg_send![results, objectAtIndex: idx];
+                        let top: *mut objc::runtime::Object = msg_send![obs, topCandidates: 1usize];
+                        let top_cnt: usize = msg_send![top, count];
+                        if top_cnt > 0 {
+                            let cand: *mut objc::runtime::Object = msg_send![top, objectAtIndex: 0usize];
+                            let s_obj: *mut objc::runtime::Object = msg_send![cand, string];
+                            let cstr: *const libc::c_char = msg_send![s_obj, UTF8String];
+                            if !cstr.is_null() {
+                                let part = CStr::from_ptr(cstr).to_string_lossy();
+                                let t = part.trim();
+                                if !t.is_empty() {
+                                    if !out.is_empty() {
+                                        out.push('\n');
+                                    }
+                                    out.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _: () = msg_send![req, release];
+            let _: () = msg_send![handler, release];
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        })
+    }
+
+    pub fn extract_pdf_text_bytes(pdf_bytes: &[u8]) -> Option<String> {
+        if pdf_bytes.is_empty() {
+            return None;
+        }
+        load_pdfkit();
+        let cls_doc = objc::runtime::Class::get("PDFDocument");
+        let cls_data = objc::runtime::Class::get("NSData");
+        let mut extracted = String::new();
+
+        if let (Some(c_doc), Some(c_data)) = (cls_doc, cls_data) {
+            objc::rc::autoreleasepool(|| unsafe {
+                let ns_data: *mut objc::runtime::Object =
+                    msg_send![c_data, dataWithBytes: pdf_bytes.as_ptr() length: pdf_bytes.len()];
+                if !ns_data.is_null() {
+                    let doc: *mut objc::runtime::Object = msg_send![c_doc, alloc];
+                    let doc: *mut objc::runtime::Object = msg_send![doc, initWithData: ns_data];
+                    if !doc.is_null() {
+                        let s_obj: *mut objc::runtime::Object = msg_send![doc, string];
+                        if !s_obj.is_null() {
+                            let cstr: *const libc::c_char = msg_send![s_obj, UTF8String];
+                            if !cstr.is_null() {
+                                extracted = CStr::from_ptr(cstr).to_string_lossy().trim().to_string();
+                            }
+                        }
+                        let _: () = msg_send![doc, release];
+                    }
+                }
+            });
+        }
+
+        if !extracted.is_empty() {
+            return Some(extracted);
+        }
+
+        // 扫描件 PDF：离线渲染前 3 页通过 Vision OCR 识别
+        let page_jpegs = super::macos_imageio::render_pdf_pages_as_jpegs(pdf_bytes, 3);
+        let mut ocr_out = String::new();
+        for jpg in page_jpegs {
+            if let Some(txt) = recognize_text_from_image_bytes(&jpg) {
+                if !ocr_out.is_empty() {
+                    ocr_out.push('\n');
+                }
+                ocr_out.push_str(&txt);
+            }
+        }
+        if ocr_out.is_empty() {
+            None
+        } else {
+            Some(ocr_out)
+        }
+    }
+
+    pub fn generate_video_thumbnail_jpeg(path: &Path, max_pixel: u32) -> Option<Vec<u8>> {
+        if !path.is_file() {
+            return None;
+        }
+        load_avfoundation();
+        let cls_url = objc::runtime::Class::get("NSURL")?;
+        let cls_asset = objc::runtime::Class::get("AVURLAsset")?;
+        let cls_gen = objc::runtime::Class::get("AVAssetImageGenerator")?;
+        let path_str = path.to_str()?;
+
+        objc::rc::autoreleasepool(|| unsafe {
+            let ns_path = nsstring_from_str(path_str);
+            if ns_path.is_null() {
+                return None;
+            }
+            let url: *mut objc::runtime::Object = msg_send![cls_url, fileURLWithPath: ns_path];
+            let _: () = msg_send![ns_path, release];
+            if url.is_null() {
+                return None;
+            }
+            let nil_ptr: *mut objc::runtime::Object = ptr::null_mut();
+            let asset: *mut objc::runtime::Object =
+                msg_send![cls_asset, URLAssetWithURL: url options: nil_ptr];
+            if asset.is_null() {
+                return None;
+            }
+            let gen: *mut objc::runtime::Object =
+                msg_send![cls_gen, assetImageGeneratorWithAsset: asset];
+            if gen.is_null() {
+                return None;
+            }
+            let _: () = msg_send![gen, setAppliesPreferredTrackTransform: true];
+            let max_px = max_pixel.clamp(64, 1024) as f64;
+            let _: () = msg_send![gen, setMaximumSize: CGSizeObjC { width: max_px, height: max_px }];
+
+            #[link(name = "CoreFoundation", kind = "framework")]
+            extern "C" {
+                fn CFRelease(cf: *const c_void);
+            }
+
+            for sec in [0.5_f64, 0.0_f64] {
+                let req_time = CMTimeMakeWithSeconds(sec, 600);
+                let mut err: *mut objc::runtime::Object = ptr::null_mut();
+                let cg_img: *const c_void = msg_send![
+                    gen,
+                    copyCGImageAtTime: req_time
+                    actualTime: ptr::null_mut::<CMTime>()
+                    error: &mut err
+                ];
+                if !cg_img.is_null() {
+                    let res = super::macos_imageio::encode_cgimage_to_jpeg(cg_img, 0.78);
+                    CFRelease(cg_img);
+                    if res.is_some() {
+                        return res;
+                    }
+                }
+            }
+            None
+        })
+    }
+}
+
+/// 生成视频首帧/关键帧 JPEG 缩略图（macOS 通过 AVFoundation 提取，0 临时视频落盘）
+pub fn generate_video_thumbnail_jpeg(path: &Path, max_pixel: u32) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_native_media::generate_video_thumbnail_jpeg(path, max_pixel)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, max_pixel);
+        None
+    }
+}
+
+/// 在图片上绘制斜向铺满或居中半透明防盗用文字水印（纯内存处理，输出 JPEG 并自动剥离 EXIF）
+pub fn watermark_image_bytes(
+    data: &[u8],
+    text: &str,
+    color_mode: &str,
+    opacity: f64,
+    tiled: bool,
+) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_imageio::draw_text_watermark(data, text, color_mode, opacity, tiled)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (data, text, color_mode, opacity, tiled);
+        Err("当前平台暂不支持纯内存图片水印渲染".into())
+    }
+}
+
+/// 纯内存解析 JPEG 宽高与颜色通道数 (SOF0/SOF1/SOF2)
+fn parse_jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32, u8)> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 3 < jpeg.len() {
+        while pos < jpeg.len() && jpeg[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos + 1 < jpeg.len() && jpeg[pos + 1] == 0xFF {
+            pos += 1;
+        }
+        if pos + 1 >= jpeg.len() {
+            break;
+        }
+        let marker = jpeg[pos + 1];
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8) {
+            pos += 2;
+            continue;
+        }
+        if pos + 4 > jpeg.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+        if seg_len < 2 || pos + 2 + seg_len > jpeg.len() {
+            break;
+        }
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2 | 0xC3) && pos + 9 < jpeg.len() {
+            let h = u16::from_be_bytes([jpeg[pos + 5], jpeg[pos + 6]]) as u32;
+            let w = u16::from_be_bytes([jpeg[pos + 7], jpeg[pos + 8]]) as u32;
+            let comps = jpeg[pos + 9];
+            if w > 0 && h > 0 && matches!(comps, 1 | 3 | 4) {
+                return Some((w, h, comps));
+            }
+        }
+        pos += 2 + seg_len;
+    }
+    None
+}
+
+/// 纯 Rust 将多张图片（支持可选防盗用水印）直接拼合或分页编码为标准 PDF 1.4 字节流（零磁盘临时文件）
+pub fn images_to_pdf_bytes(
+    images: &[Vec<u8>],
+    watermark_text: Option<&str>,
+    color_mode: &str,
+    opacity: f64,
+    tiled_watermark: bool,
+    merge_two_per_page: bool,
+) -> Result<Vec<u8>, String> {
+    if images.is_empty() {
+        return Err("请至少选择一张图片生成 PDF".into());
+    }
+    let wm = watermark_text.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    struct PreparedImg {
+        jpeg: Vec<u8>,
+        w: u32,
+        h: u32,
+        comps: u8,
+    }
+    let mut prepared = Vec::with_capacity(images.len());
+    for (idx, raw) in images.iter().enumerate() {
+        let processed = if let Some(text) = wm {
+            watermark_image_bytes(raw, text, color_mode, opacity, tiled_watermark)?
+        } else if let Some(j) = transcode_image_to_jpeg(raw, 2400) {
+            j
+        } else if parse_jpeg_dimensions(raw).is_some() {
+            raw.clone()
+        } else {
+            return Err(format!("第 {} 张图片格式不受支持，无法转为 PDF", idx + 1));
+        };
+        let (w, h, comps) = parse_jpeg_dimensions(&processed)
+            .ok_or_else(|| format!("第 {} 张图片解析分辨率失败", idx + 1))?;
+        prepared.push(PreparedImg {
+            jpeg: processed,
+            w,
+            h,
+            comps,
+        });
+    }
+
+    // 组织 PDF 页面分组：要么每页 1 图（自适应横竖 A4），要么 2 图竖向拼合一页 A4（适合身份证/证件正反面）
+    let mut page_groups: Vec<Vec<usize>> = Vec::new();
+    if merge_two_per_page {
+        for chunk in (0..prepared.len()).collect::<Vec<_>>().chunks(2) {
+            page_groups.push(chunk.to_vec());
+        }
+    } else {
+        for i in 0..prepared.len() {
+            page_groups.push(vec![i]);
+        }
+    }
+
+    // PDF 对象编号分配：
+    // 1: Catalog
+    // 2: Pages
+    // 每个页面占 2 个对象 (Page, ContentStream)，随后每张图片占 1 个 Image XObject
+    let page_count = page_groups.len();
+    let img_base_id = 3 + page_count * 2;
+    let total_objs = img_base_id + prepared.len();
+
+    let mut pdf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut offsets: Vec<usize> = vec![0; total_objs];
+
+    let page_ids_str: String = (0..page_count)
+        .map(|pi| format!("{} 0 R", 3 + pi * 2))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    // Obj 1: Catalog
+    offsets[0] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    // Obj 2: Pages
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(
+        format!("2 0 obj\n<< /Type /Pages /Kids [ {page_ids_str} ] /Count {page_count} >>\nendobj\n")
+            .as_bytes(),
+    );
+
+    // Page & Content objects
+    for (pi, group) in page_groups.iter().enumerate() {
+        let page_obj_id = 3 + pi * 2;
+        let content_obj_id = page_obj_id + 1;
+
+        let (page_w, page_h) = if !merge_two_per_page && group.len() == 1 {
+            let im = &prepared[group[0]];
+            if im.w > im.h {
+                (841.89_f64, 595.28_f64)
+            } else {
+                (595.28_f64, 841.89_f64)
+            }
+        } else {
+            (595.28_f64, 841.89_f64)
+        };
+
+        let mut xobj_entries = Vec::new();
+        let mut stream_cmd = String::new();
+        let margin = 28.0_f64;
+
+        if group.len() == 1 {
+            let idx = group[0];
+            let im = &prepared[idx];
+            let avail_w = page_w - margin * 2.0;
+            let avail_h = page_h - margin * 2.0;
+            let scale = (avail_w / im.w as f64).min(avail_h / im.h as f64);
+            let draw_w = im.w as f64 * scale;
+            let draw_h = im.h as f64 * scale;
+            let x = (page_w - draw_w) * 0.5;
+            let y = (page_h - draw_h) * 0.5;
+            xobj_entries.push(format!("/Im{idx} {} 0 R", img_base_id + idx));
+            stream_cmd.push_str(&format!(
+                "q {draw_w:.2} 0 0 {draw_h:.2} {x:.2} {y:.2} cm /Im{idx} Do Q\n"
+            ));
+        } else {
+            // 双图上下拼版（A4 竖向分两栏）
+            let slot_h = (page_h - margin * 3.0) * 0.5;
+            let avail_w = page_w - margin * 2.0;
+            for (slot_i, &idx) in group.iter().enumerate() {
+                let im = &prepared[idx];
+                let scale = (avail_w / im.w as f64).min(slot_h / im.h as f64);
+                let draw_w = im.w as f64 * scale;
+                let draw_h = im.h as f64 * scale;
+                let x = (page_w - draw_w) * 0.5;
+                let slot_bottom = if slot_i == 0 {
+                    margin * 2.0 + slot_h
+                } else {
+                    margin
+                };
+                let y = slot_bottom + (slot_h - draw_h) * 0.5;
+                xobj_entries.push(format!("/Im{idx} {} 0 R", img_base_id + idx));
+                stream_cmd.push_str(&format!(
+                    "q {draw_w:.2} 0 0 {draw_h:.2} {x:.2} {y:.2} cm /Im{idx} Do Q\n"
+                ));
+            }
+        }
+
+        offsets[page_obj_id - 1] = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "{page_obj_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2} {page_h:.2}] /Resources << /XObject << {} >> >> /Contents {content_obj_id} 0 R >>\nendobj\n",
+                xobj_entries.join(" ")
+            )
+            .as_bytes(),
+        );
+
+        let stream_bytes = stream_cmd.as_bytes();
+        offsets[content_obj_id - 1] = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "{content_obj_id} 0 obj\n<< /Length {} >>\nstream\n",
+                stream_bytes.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(stream_bytes);
+        pdf.extend_from_slice(b"endstream\nendobj\n");
+    }
+
+    // Image XObjects
+    for (idx, im) in prepared.iter().enumerate() {
+        let obj_id = img_base_id + idx;
+        let cs_name = match im.comps {
+            1 => "/DeviceGray",
+            4 => "/DeviceCMYK",
+            _ => "/DeviceRGB",
+        };
+        offsets[obj_id - 1] = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "{obj_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace {cs_name} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                im.w,
+                im.h,
+                im.jpeg.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&im.jpeg);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", total_objs + 1).as_bytes());
+    for off in &offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            total_objs + 1
+        )
+        .as_bytes(),
+    );
+    Ok(pdf)
+}
+
+/// 纯内存列出 `.zip` 压缩包（含库内打包文件夹）的只读目录树列表
+pub fn inspect_zip_archive(data: &[u8]) -> Result<Vec<crate::models::ZipArchiveEntryInfo>, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(data))
+        .map_err(|e| format!("无法解析压缩包目录结构: {e}"))?;
+    let total = archive.len().min(2000);
+    let mut items = Vec::with_capacity(total);
+    for idx in 0..total {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
+        let raw_path = entry.name().to_string();
+        let trimmed_path = raw_path.trim_end_matches('/');
+        if trimmed_path.is_empty() {
+            continue;
+        }
+        let is_dir = entry.is_dir();
+        let name = trimmed_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(trimmed_path)
+            .to_string();
+        let modified = entry.last_modified().map(|dt| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute()
+            )
+        });
+        items.push(crate::models::ZipArchiveEntryInfo {
+            path: raw_path,
+            name,
+            size: entry.size(),
+            compressed_size: entry.compressed_size(),
+            is_dir,
+            modified,
+        });
+    }
+    items.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.path.cmp(&b.path),
+    });
+    Ok(items)
+}
+
+/// 从内存 `.zip` 字节流中安全提取单个成员文件字节（防御 Zip-Slip 与内存爆炸）
+pub fn extract_zip_member(data: &[u8], member_path: &str) -> Result<Vec<u8>, String> {
+    if member_path.contains("..") || member_path.starts_with('/') {
+        return Err("非法压缩包路径".into());
+    }
+    let mut archive =
+        zip::ZipArchive::new(Cursor::new(data)).map_err(|e| format!("无法解析压缩包: {e}"))?;
+    let mut file = archive
+        .by_name(member_path)
+        .map_err(|_| "未在压缩包中找到该文件".to_string())?;
+    if file.is_dir() {
+        return Err("所选条目是目录而非文件".into());
+    }
+    if file.size() > 256 * 1024 * 1024 {
+        return Err("单文件解压体积超过 256 MB 限制，请完整导出后再解压".into());
+    }
+    let mut buf = Vec::with_capacity((file.size() as usize).min(4 * 1024 * 1024));
+    let mut limited = (&mut file).take(256 * 1024 * 1024 + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取压缩成员失败: {e}"))?;
+    if buf.len() > 256 * 1024 * 1024 {
+        return Err("压缩包成员实际大小超出安全上限".into());
+    }
+    Ok(buf)
+}
+
+fn compact_search_text(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    let mut char_count = 0usize;
+    for ch in raw.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                char_count += 1;
+            }
+            prev_ws = true;
+        } else {
+            out.push(ch);
+            char_count += 1;
+            prev_ws = false;
+        }
+        if char_count >= MAX_INDEXED_TEXT_CHARS {
+            break;
+        }
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// 纯离线提取可供全文/OCR检索的文本摘要（便签与卡片、文本代码、Office、PDF、图片 Vision OCR）
+pub fn extract_searchable_text(ext: &str, data: &[u8], is_note: bool) -> Option<String> {
+    if data.is_empty() {
+        return None;
+    }
+    if is_note {
+        if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(data) {
+            if json_val
+                .get("__fl_card_v1")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                let mut parts = Vec::new();
+                if let Some(fields) = json_val.get("fields").and_then(|f| f.as_array()) {
+                    for f in fields {
+                        if let Some(lbl) = f.get("label").and_then(|v| v.as_str()) {
+                            if !lbl.trim().is_empty() {
+                                parts.push(lbl.trim().to_string());
+                            }
+                        }
+                        if let Some(val) = f.get("value").and_then(|v| v.as_str()) {
+                            if !val.trim().is_empty() {
+                                parts.push(val.trim().to_string());
+                            }
+                        }
+                    }
+                }
+                return compact_search_text(&parts.join(" "));
+            }
+        }
+        let s = String::from_utf8_lossy(&data[..data.len().min(256 * 1024)]);
+        return compact_search_text(&s);
+    }
+
+    let lower = ext.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "rs"
+            | "py"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "xml"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+    ) {
+        let s = String::from_utf8_lossy(&data[..data.len().min(256 * 1024)]);
+        return compact_search_text(&s);
+    }
+
+    if matches!(lower.as_str(), "docx" | "xlsx") {
+        if let Some(txt) = extract_office_preview_text(&lower, data) {
+            return compact_search_text(&txt);
+        }
+        return None;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if lower == "pdf" && data.len() <= 30 * 1024 * 1024 {
+            if let Some(txt) = macos_native_media::extract_pdf_text_bytes(data) {
+                return compact_search_text(&txt);
+            }
+            return None;
+        }
+        if matches!(
+            lower.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+        ) && data.len() <= 40 * 1024 * 1024
+        {
+            if let Some(txt) = macos_native_media::recognize_text_from_image_bytes(data) {
+                return compact_search_text(&txt);
+            }
+            return None;
+        }
+    }
+
+    None
 }
 
 /// 纯内存提取 Office 文档 (.docx / .xlsx) 只读文本与表格预览。
@@ -719,5 +1911,98 @@ mod tests {
 
         let jpeg = generate_image_thumbnail_jpeg(&bmp, 320).expect("macOS ImageIO 缩略图应生成成功");
         assert!(jpeg.starts_with(&[0xFF, 0xD8]), "输出应为有效 JPEG 头");
+    }
+
+    #[test]
+    fn test_zip_archive_inspect_and_extract() {
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zw.add_directory("docs/", opts).unwrap();
+            zw.start_file("docs/secret.txt", opts).unwrap();
+            zw.write_all(b"ARCHIVE_INNER_SECRET_2027").unwrap();
+            zw.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+        let list = inspect_zip_archive(&zip_bytes).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_dir);
+        assert_eq!(list[1].path, "docs/secret.txt");
+
+        let member = extract_zip_member(&zip_bytes, "docs/secret.txt").unwrap();
+        assert_eq!(member, b"ARCHIVE_INNER_SECRET_2027");
+        assert!(extract_zip_member(&zip_bytes, "../evil").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_watermark_pdf_and_ocr() {
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        let row_stride = 640 * 3; // 640px width -> divisible by 4
+        let file_size: u32 = 54 + (row_stride * 240) as u32;
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&640i32.to_le_bytes());
+        bmp.extend_from_slice(&240i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&((row_stride * 240) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        bmp.extend(std::iter::repeat(255u8).take(row_stride * 240)); // white canvas
+
+        let plain_jpeg = transcode_image_to_jpeg(&bmp, 2400).unwrap_or_default();
+        let wm_jpeg = watermark_image_bytes(&bmp, "FILELOCKER 2027", "slate", 0.85, false).unwrap();
+        assert!(wm_jpeg.starts_with(&[0xFF, 0xD8]));
+        assert_ne!(wm_jpeg, plain_jpeg, "加水印后的图像像素应发生可见变化");
+
+        let pdf_single = images_to_pdf_bytes(
+            &[wm_jpeg.clone(), wm_jpeg.clone()],
+            None,
+            "slate",
+            0.35,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(pdf_single.starts_with(b"%PDF-1.4"));
+        assert!(String::from_utf8_lossy(&pdf_single).contains("/Filter /DCTDecode"));
+
+        // 测试 PDFKit 文本 PDF 纯内存提取（精确计算 xref 偏移量避免 stderr 警告）
+        let mut text_pdf = Vec::from(&b"%PDF-1.4\n"[..]);
+        let objs: [&[u8]; 5] = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+            b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            b"5 0 obj << /Length 44 >>\nstream\nBT /F1 14 Tf 20 100 Td (PDFSearchKeyword) Tj ET\nendstream\nendobj\n",
+        ];
+        let mut offs = Vec::new();
+        for o in &objs {
+            offs.push(text_pdf.len());
+            text_pdf.extend_from_slice(o);
+        }
+        let xref_pos = text_pdf.len();
+        text_pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+        for off in offs {
+            text_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        text_pdf.extend_from_slice(
+            format!("trailer << /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n").as_bytes(),
+        );
+        let pdf_txt = extract_searchable_text("pdf", &text_pdf, false).unwrap_or_default();
+        assert!(
+            pdf_txt.contains("PDFSearchKeyword"),
+            "PDFKit 应从 PDF 字节流中提取文本: {pdf_txt:?}"
+        );
+
+        // Vision OCR 在部分沙盒终端下可能因 IOSurface 权限受限而静默回退 None，不得崩溃
+        if let Some(ocr_text) = extract_searchable_text("jpg", &wm_jpeg, false) {
+            assert!(!ocr_text.trim().is_empty());
+        }
     }
 }

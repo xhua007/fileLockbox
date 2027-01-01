@@ -5,9 +5,10 @@ use crate::keychain;
 use crate::media;
 use crate::models::{
     ActiveEditSession, AppConfig, AuditLogEntry, BackupSyncResult, BackupVerifyResult,
-    CreateVaultResult, DuplicateGroup, Keyring, StorageCategoryStat, VaultCleanupResult,
-    VaultEntry, VaultHealthIssue, VaultHealthReport, VaultInfo, VaultProfile,
-    VaultStorageAnalysis, WatchFolderConfigInfo, WatchFolderScanResult,
+    ClipboardImportResult, CreateVaultResult, DuplicateGroup, EntryRevision, Keyring,
+    OcrReindexResult, StorageCategoryStat, VaultCleanupResult, VaultEntry, VaultHealthIssue,
+    VaultHealthReport, VaultInfo, VaultProfile, VaultStorageAnalysis, WatchFolderConfigInfo,
+    WatchFolderScanResult,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
@@ -1783,6 +1784,11 @@ impl VaultManager {
                 parent_id: parent_id.clone(),
                 thumb_path: None,
                 content_hash: None,
+                is_starred: false,
+                last_accessed_at: None,
+                memo: None,
+                indexed_text: None,
+                revisions: Vec::new(),
             });
             vid
         };
@@ -1905,6 +1911,7 @@ impl VaultManager {
             thumb_name: Option<String>,
             thumb_full_path: Option<PathBuf>,
             content_hash: Option<String>,
+            indexed_text: Option<String>,
             size: u64,
             kind: String,
             target_parent_id: Option<String>,
@@ -1943,6 +1950,7 @@ impl VaultManager {
                     let mut thumb_name_out: Option<String> = None;
                     let mut thumb_full_out: Option<PathBuf> = None;
                     let mut hash_out: Option<String> = None;
+                    let mut indexed_text_out: Option<String> = None;
 
                     let res = if is_dir {
                         let zip_path = temp_dir.join(format!("zip-{}.tmp", Uuid::new_v4()));
@@ -2002,6 +2010,8 @@ impl VaultManager {
                                 };
                                 let final_bytes = cleaned.as_deref().unwrap_or(&raw_bytes);
                                 hash_out = Some(crypto::sha256_bytes(final_bytes));
+                                indexed_text_out =
+                                    media::extract_searchable_text(&ext, final_bytes, false);
 
                                 if is_thumb_img {
                                     if let Some(thumb_jpeg) = media::generate_image_thumbnail_jpeg(final_bytes, 320) {
@@ -2061,6 +2071,21 @@ impl VaultManager {
                                 .map(|s| ("file".to_string(), s))
                             }
                         } else {
+                            if is_video_thumb_ext(&ext) {
+                                if let Some(vthumb) = media::generate_video_thumbnail_jpeg(&p, 320) {
+                                    let tn = format!("{}.thumb.bin", Uuid::new_v4());
+                                    let tp = data_dir.join(&tn);
+                                    if crypto::encrypt_bytes_to_file(&vthumb, &tp, &mk_bytes).is_ok() {
+                                        thumb_name_out = Some(tn);
+                                        thumb_full_out = Some(tp);
+                                    }
+                                }
+                            } else if is_searchable_doc_ext(&ext) && src_len <= 30 * 1024 * 1024 {
+                                if let Ok(raw_doc) = fs::read(&p) {
+                                    indexed_text_out =
+                                        media::extract_searchable_text(&ext, &raw_doc, false);
+                                }
+                            }
                             hash_out = crypto::sha256_file(&p).ok();
                             crypto::encrypt_file_stream_smart_with_progress(
                                 &p,
@@ -2102,6 +2127,7 @@ impl VaultManager {
                                 thumb_name: thumb_name_out,
                                 thumb_full_path: thumb_full_out,
                                 content_hash: hash_out,
+                                indexed_text: indexed_text_out,
                                 size,
                                 kind,
                                 target_parent_id,
@@ -2166,6 +2192,11 @@ impl VaultManager {
                 parent_id: item.target_parent_id,
                 thumb_path: item.thumb_name,
                 content_hash: item.content_hash,
+                is_starred: false,
+                last_accessed_at: None,
+                memo: None,
+                indexed_text: item.indexed_text,
+                revisions: Vec::new(),
             };
             added.push(entry);
         }
@@ -2258,7 +2289,7 @@ impl VaultManager {
         let mk = self.require_unlocked()?;
         let blob_path = self.data_dir.join(&entry.cipher_path);
 
-        if entry.kind == "folder" || entry.kind == "vdir" {
+        if entry.kind == "vdir" {
             return Ok(crate::models::EntryPreviewData {
                 id: entry.id,
                 name: entry.name,
@@ -2268,6 +2299,7 @@ impl VaultManager {
                 text_content: None,
                 size: entry.size,
                 stream_url: None,
+                archive_entries: None,
             });
         }
 
@@ -2283,6 +2315,7 @@ impl VaultManager {
                 text_content: Some(text),
                 size: entry.size,
                 stream_url: None,
+                archive_entries: None,
             });
         }
 
@@ -2362,6 +2395,7 @@ impl VaultManager {
                 text_content: None,
                 size: entry.size,
                 stream_url: None,
+                archive_entries: None,
             });
         }
 
@@ -2377,6 +2411,7 @@ impl VaultManager {
                     text_content: None,
                     size: entry.size,
                     stream_url: None,
+                    archive_entries: None,
                 });
             }
         }
@@ -2393,6 +2428,7 @@ impl VaultManager {
                     text_content: Some(text),
                     size: entry.size,
                     stream_url: None,
+                    archive_entries: None,
                 });
             }
         }
@@ -2409,6 +2445,7 @@ impl VaultManager {
                 text_content: Some(text),
                 size: entry.size,
                 stream_url: None,
+                archive_entries: None,
             });
         }
 
@@ -2423,6 +2460,7 @@ impl VaultManager {
                     text_content: None,
                     size: entry.size,
                     stream_url: None,
+                    archive_entries: None,
                 });
             }
             if entry.size <= max_media_size {
@@ -2437,6 +2475,7 @@ impl VaultManager {
                     text_content: None,
                     size: entry.size,
                     stream_url: None,
+                    archive_entries: None,
                 });
             }
         }
@@ -2460,6 +2499,7 @@ impl VaultManager {
                     text_content: None,
                     size: entry.size,
                     stream_url: None,
+                    archive_entries: None,
                 });
             }
             if entry.size <= max_media_size {
@@ -2473,6 +2513,7 @@ impl VaultManager {
                     text_content: None,
                     size: entry.size,
                     stream_url: None,
+                    archive_entries: None,
                 });
             }
         }
@@ -2493,6 +2534,7 @@ impl VaultManager {
                     text_content: None,
                     size: entry.size,
                     stream_url: None,
+                    archive_entries: None,
                 });
             }
             if entry.size <= max_media_size {
@@ -2506,8 +2548,40 @@ impl VaultManager {
                     text_content: None,
                     size: entry.size,
                     stream_url: None,
+                    archive_entries: None,
                 });
             }
+        }
+
+        if (entry.kind == "folder" || ext == "zip") && entry.size <= 80 * 1024 * 1024 {
+            let data = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+            if let Ok(archive_list) = media::inspect_zip_archive(&data) {
+                return Ok(crate::models::EntryPreviewData {
+                    id: entry.id,
+                    name: entry.name,
+                    kind: "archive".to_string(),
+                    mime_type: "application/zip".to_string(),
+                    data_base64: None,
+                    text_content: None,
+                    size: entry.size,
+                    stream_url: None,
+                    archive_entries: Some(archive_list),
+                });
+            }
+        }
+
+        if entry.kind == "folder" {
+            return Ok(crate::models::EntryPreviewData {
+                id: entry.id,
+                name: entry.name,
+                kind: "folder".to_string(),
+                mime_type: "application/x-directory".to_string(),
+                data_base64: None,
+                text_content: None,
+                size: entry.size,
+                stream_url: None,
+                archive_entries: None,
+            });
         }
 
         Ok(crate::models::EntryPreviewData {
@@ -2519,7 +2593,30 @@ impl VaultManager {
             text_content: None,
             size: entry.size,
             stream_url: None,
+            archive_entries: None,
         })
+    }
+
+    /// 从加密 `.zip` 或打包文件夹中纯内存提取单个成员文件导出至目标路径（不整包落盘解压）
+    pub fn extract_archive_member_to_path(
+        &mut self,
+        id: &str,
+        member_path: &str,
+        dest_path: &str,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+        let archive_bytes = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let member_bytes = media::extract_zip_member(&archive_bytes, member_path)?;
+        atomic_write(Path::new(dest_path), &member_bytes)?;
+        self.entries[pos].last_accessed_at = Some(Utc::now().timestamp_millis());
+        let _ = self.save_index();
+        Ok(())
     }
 
     /// 读取图片缩略图（优先使用独立加密的 `.thumb.bin`；若旧条目尚未生成，则纯内存惰性生成并落盘密文缩略图）
@@ -2906,6 +3003,11 @@ impl VaultManager {
             parent_id,
             thumb_path: None,
             content_hash: None,
+            is_starred: false,
+            last_accessed_at: None,
+            memo: None,
+            indexed_text: None,
+            revisions: Vec::new(),
         };
         self.entries.push(entry.clone());
         self.save_index()?;
@@ -3323,6 +3425,11 @@ impl VaultManager {
             parent_id: None,
             thumb_path: None,
             content_hash: None,
+            is_starred: false,
+            last_accessed_at: None,
+            memo: None,
+            indexed_text: Some(note_text.to_string()),
+            revisions: Vec::new(),
         }];
 
         let decoy_anchor = format!("{}__decoy", self.current_vault_id);
@@ -3671,6 +3778,14 @@ impl VaultManager {
                 let compress = crypto::should_compress_path(Path::new(trimmed));
                 crypto::encrypt_bytes_to_file_smart(data, &blob_path, &mk, compress)?;
                 self.entries[pos].size = data.len() as u64;
+                self.entries[pos].content_hash = Some(crypto::sha256_bytes(data));
+                let ext = Path::new(trimmed)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if is_searchable_doc_ext(ext) {
+                    self.entries[pos].indexed_text = media::extract_searchable_text(ext, data, false);
+                }
                 self.save_index()?;
                 return Ok(());
             }
@@ -3683,6 +3798,15 @@ impl VaultManager {
         let blob_path = self.data_dir.join(&blob_name);
         let compress = crypto::should_compress_path(Path::new(trimmed));
         crypto::encrypt_bytes_to_file_smart(data, &blob_path, &mk, compress)?;
+        let ext = Path::new(trimmed)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let indexed_text = if is_searchable_doc_ext(ext) {
+            media::extract_searchable_text(ext, data, false)
+        } else {
+            None
+        };
 
         let entry = VaultEntry {
             id: new_id,
@@ -3699,6 +3823,11 @@ impl VaultManager {
             parent_id: None,
             thumb_path: None,
             content_hash: Some(crypto::sha256_bytes(data)),
+            is_starred: false,
+            last_accessed_at: None,
+            memo: None,
+            indexed_text,
+            revisions: Vec::new(),
         };
         self.entries.push(entry);
         self.save_index()?;
@@ -3740,12 +3869,16 @@ impl VaultManager {
                 .position(|e| e.id == target_id)
                 .ok_or_else(|| "便签不存在".to_string())?;
 
+            self.snapshot_entry_revision_at(pos, Some("便签保存前自动快照".into()), 0);
+
             let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
             crypto::encrypt_bytes_to_file_smart(note_bytes, &blob_path, &mk, true)?;
 
             let entry = &mut self.entries[pos];
             entry.name = format!("{display_title}.note");
             entry.size = note_size;
+            entry.content_hash = Some(crypto::sha256_bytes(note_bytes));
+            entry.indexed_text = media::extract_searchable_text("note", note_bytes, true);
             let updated = entry.clone();
             self.save_index()?;
             Ok(updated)
@@ -3780,6 +3913,11 @@ impl VaultManager {
                 parent_id,
                 thumb_path: None,
                 content_hash: Some(crypto::sha256_bytes(note_bytes)),
+                is_starred: false,
+                last_accessed_at: None,
+                memo: None,
+                indexed_text: media::extract_searchable_text("note", note_bytes, true),
+                revisions: Vec::new(),
             };
             self.entries.push(entry.clone());
             self.save_index()?;
@@ -3811,6 +3949,11 @@ impl VaultManager {
             if let Some(ref tp) = entry.thumb_path {
                 if !tp.is_empty() {
                     let _ = best_effort_erase_file(&self.data_dir.join(tp));
+                }
+            }
+            for rev in &entry.revisions {
+                if !rev.cipher_path.is_empty() {
+                    let _ = best_effort_erase_file(&self.data_dir.join(&rev.cipher_path));
                 }
             }
             let _ = self.finish_entry_edit(id);
@@ -4363,6 +4506,11 @@ impl VaultManager {
                             |_, _| {},
                         ) {
                             Ok(_) => {
+                                self.snapshot_entry_revision_at(
+                                    pos,
+                                    Some("原地编辑自动同步前快照".into()),
+                                    30_000,
+                                );
                                 if let Err(e) = atomic_replace(&temp_blob, &blob_path) {
                                     eprintln!("原地编辑原子替换密文失败: {e}");
                                     let _ = fs::remove_file(&temp_blob);
@@ -4371,6 +4519,18 @@ impl VaultManager {
 
                                 self.entries[pos].size = cur_size;
                                 self.entries[pos].added_at = Utc::now().timestamp_millis();
+                                self.entries[pos].content_hash =
+                                    crypto::sha256_file(&temp_path).ok();
+                                let sync_ext = temp_path
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("");
+                                if is_searchable_doc_ext(sync_ext) && cur_size <= 20 * 1024 * 1024 {
+                                    if let Ok(raw_b) = fs::read(&temp_path) {
+                                        self.entries[pos].indexed_text =
+                                            media::extract_searchable_text(sync_ext, &raw_b, false);
+                                    }
+                                }
 
                                 if let Some(tracking) = self.active_edits.get_mut(&id) {
                                     tracking.last_mtime = cur_mtime;
@@ -4432,11 +4592,27 @@ impl VaultManager {
                             )
                             .is_ok()
                             {
+                                self.snapshot_entry_revision_at(
+                                    pos,
+                                    Some("结束编辑保存前快照".into()),
+                                    30_000,
+                                );
                                 if atomic_replace(&temp_blob, &blob_path).is_ok() {
                                     self.entries[pos].size = cur_size;
                                     self.entries[pos].added_at = Utc::now().timestamp_millis();
                                     self.entries[pos].content_hash =
                                         crypto::sha256_file(&tracking.temp_path).ok();
+                                    let fin_ext = tracking
+                                        .temp_path
+                                        .extension()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("");
+                                    if is_searchable_doc_ext(fin_ext) && cur_size <= 20 * 1024 * 1024 {
+                                        if let Ok(raw_b) = fs::read(&tracking.temp_path) {
+                                            self.entries[pos].indexed_text =
+                                                media::extract_searchable_text(fin_ext, &raw_b, false);
+                                        }
+                                    }
                                     if let Some(old_tp) = self.entries[pos].thumb_path.take() {
                                         let _ = best_effort_erase_file(&self.data_dir.join(old_tp));
                                     }
@@ -4598,6 +4774,11 @@ impl VaultManager {
                 continue;
             }
             referenced_files.insert(entry.cipher_path.clone());
+            for rev in &entry.revisions {
+                if !rev.cipher_path.is_empty() {
+                    referenced_files.insert(rev.cipher_path.clone());
+                }
+            }
             if let Some(ref tp) = entry.thumb_path {
                 if !tp.is_empty() {
                     referenced_files.insert(tp.clone());
@@ -4702,6 +4883,11 @@ impl VaultManager {
             if let Some(ref tp) = e.thumb_path {
                 if !tp.is_empty() {
                     referenced_files.insert(tp.clone());
+                }
+            }
+            for rev in &e.revisions {
+                if !rev.cipher_path.is_empty() {
+                    referenced_files.insert(rev.cipher_path.clone());
                 }
             }
         }
@@ -5118,10 +5304,29 @@ impl VaultManager {
                 };
 
                 let mut cloned = e.clone();
-                cloned.id = new_id;
+                cloned.id = new_id.clone();
                 cloned.parent_id = new_parent;
                 cloned.cipher_path = new_blob_name;
                 cloned.thumb_path = new_thumb_name;
+                let mut moved_revs = Vec::new();
+                for rev in &e.revisions {
+                    let src_rev = self.data_dir.join(&rev.cipher_path);
+                    if src_rev.is_file() {
+                        let new_rev_id = Uuid::new_v4().to_string();
+                        let new_rev_blob = format!("rev_{new_rev_id}.bin");
+                        let dst_rev = target_vm.data_dir.join(&new_rev_blob);
+                        if crypto::reencrypt_file_stream(&src_rev, &src_mk, &dst_rev, &target_mk)
+                            .is_ok()
+                        {
+                            created_files.push(dst_rev);
+                            let mut rev_cloned = rev.clone();
+                            rev_cloned.rev_id = new_rev_id;
+                            rev_cloned.cipher_path = new_rev_blob;
+                            moved_revs.push(rev_cloned);
+                        }
+                    }
+                }
+                cloned.revisions = moved_revs;
                 migrated_entries.push(cloned);
             }
             Ok(())
@@ -5455,6 +5660,11 @@ impl VaultManager {
                     } else if let Err(e) = crypto::verify_encrypted_file_integrity(&tpath, &mk) {
                         corrupted_thumbs += 1;
                         errors.push(format!("密文缩略图损坏「{}」({tp}): {e}", entry.name));
+                    }
+                }
+                for rev in &entry.revisions {
+                    if !rev.cipher_path.is_empty() {
+                        expected_files.insert(rev.cipher_path.clone());
                     }
                 }
             }
@@ -5795,6 +6005,565 @@ impl VaultManager {
         })
     }
 
+    fn snapshot_entry_revision_at(
+        &mut self,
+        pos: usize,
+        note: Option<String>,
+        min_interval_ms: i64,
+    ) {
+        if pos >= self.entries.len() || self.entries[pos].cipher_path.is_empty() {
+            return;
+        }
+        let now = Utc::now().timestamp_millis();
+        if min_interval_ms > 0 {
+            if let Some(latest) = self.entries[pos].revisions.first() {
+                if now.saturating_sub(latest.saved_at) < min_interval_ms {
+                    return;
+                }
+            }
+        }
+        let src_blob = self.data_dir.join(&self.entries[pos].cipher_path);
+        if !src_blob.is_file() {
+            return;
+        }
+        let rev_id = Uuid::new_v4().to_string();
+        let rev_blob = format!("rev_{rev_id}.bin");
+        let dst_blob = self.data_dir.join(&rev_blob);
+        if fs::copy(&src_blob, &dst_blob).is_err() {
+            return;
+        }
+        let rev = EntryRevision {
+            rev_id,
+            cipher_path: rev_blob,
+            size: self.entries[pos].size,
+            saved_at: now,
+            note,
+        };
+        let revs = &mut self.entries[pos].revisions;
+        revs.insert(0, rev);
+        while revs.len() > 5 {
+            if let Some(old) = revs.pop() {
+                if !old.cipher_path.is_empty() {
+                    let _ = best_effort_erase_file(&self.data_dir.join(old.cipher_path));
+                }
+            }
+        }
+    }
+
+    /// 列出指定条目的历史加密版本快照
+    pub fn list_entry_revisions(&self, id: &str) -> Result<Vec<EntryRevision>, String> {
+        self.require_unlocked()?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        Ok(entry.revisions.clone())
+    }
+
+    /// 从指定的加密历史版本恢复文件内容（先保存当前状态为可逆快照，再原子替换）
+    pub fn restore_entry_revision(&mut self, id: &str, rev_id: &str) -> Result<VaultEntry, String> {
+        let mk = self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let rev = self.entries[pos]
+            .revisions
+            .iter()
+            .find(|r| r.rev_id == rev_id)
+            .cloned()
+            .ok_or_else(|| "指定的历史快照不存在".to_string())?;
+        let src_rev_path = self.data_dir.join(&rev.cipher_path);
+        if !src_rev_path.is_file() {
+            return Err("历史快照密文文件已丢失".into());
+        }
+
+        let restored_plain = crypto::decrypt_file_to_bytes(&src_rev_path, &mk)?;
+        let temp_blob = self.temp_dir.join(format!("{}.rev_restore.tmp", Uuid::new_v4()));
+        fs::copy(&src_rev_path, &temp_blob)
+            .map_err(|e| format!("复制历史快照密文失败: {e}"))?;
+
+        self.snapshot_entry_revision_at(pos, Some("恢复版本前自动备份".into()), 0);
+        let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+        if let Err(e) = atomic_replace(&temp_blob, &blob_path) {
+            let _ = fs::remove_file(&temp_blob);
+            return Err(format!("替换版本密文失败: {e}"));
+        }
+
+        let is_note = self.entries[pos].kind == "note";
+        let ext = Path::new(&self.entries[pos].name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        self.entries[pos].size = restored_plain.len() as u64;
+        self.entries[pos].content_hash = Some(crypto::sha256_bytes(&restored_plain));
+        if is_note || is_searchable_doc_ext(&ext) {
+            self.entries[pos].indexed_text =
+                media::extract_searchable_text(&ext, &restored_plain, is_note);
+        }
+        let updated = self.entries[pos].clone();
+        self.save_index()?;
+        Ok(updated)
+    }
+
+    /// 删除单条历史版本快照并安全粉碎其密文文件
+    pub fn delete_entry_revision(&mut self, id: &str, rev_id: &str) -> Result<VaultEntry, String> {
+        self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if let Some(ridx) = self.entries[pos]
+            .revisions
+            .iter()
+            .position(|r| r.rev_id == rev_id)
+        {
+            let old = self.entries[pos].revisions.remove(ridx);
+            if !old.cipher_path.is_empty() {
+                let _ = best_effort_erase_file(&self.data_dir.join(old.cipher_path));
+            }
+            self.save_index()?;
+        }
+        Ok(self.entries[pos].clone())
+    }
+
+    /// 批量设置星标置顶状态
+    pub fn set_entries_starred(
+        &mut self,
+        ids: &[String],
+        starred: bool,
+    ) -> Result<Vec<VaultEntry>, String> {
+        self.require_unlocked()?;
+        let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        if id_set.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut updated = Vec::new();
+        for entry in &mut self.entries {
+            if !entry.is_deleted && id_set.contains(entry.id.as_str()) {
+                entry.is_starred = starred;
+                updated.push(entry.clone());
+            }
+        }
+        if !updated.is_empty() {
+            self.save_index()?;
+        }
+        Ok(updated)
+    }
+
+    /// 记录条目最近访问时间（30 秒节流刷盘）
+    pub fn record_entry_access(&mut self, id: &str) {
+        if !self.is_unlocked {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|e| e.id == id && !e.is_deleted) {
+            let now = Utc::now().timestamp_millis();
+            let prev = self.entries[pos].last_accessed_at;
+            self.entries[pos].last_accessed_at = Some(now);
+            let should_save = prev.map(|t| now.saturating_sub(t) >= 30_000).unwrap_or(true);
+            if should_save {
+                let _ = self.save_index();
+            }
+        }
+    }
+
+    /// 设置或清空条目自定义长备注
+    pub fn set_entry_memo(&mut self, id: &str, memo: Option<String>) -> Result<VaultEntry, String> {
+        self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let cleaned = memo
+            .map(|s| s.trim().chars().take(4000).collect::<String>())
+            .filter(|s| !s.is_empty());
+        self.entries[pos].memo = cleaned;
+        let updated = self.entries[pos].clone();
+        self.save_index()?;
+        Ok(updated)
+    }
+
+    /// 规则批量重命名（查找替换 `replace`、前后缀 `affix`、序号模板 `template`，原子冲突校验）
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_rename_entries(
+        &mut self,
+        ids: &[String],
+        mode: &str,
+        prefix: &str,
+        suffix: &str,
+        find_text: &str,
+        replace_text: &str,
+        start_number: u32,
+        pad_width: u32,
+        ext_case: &str,
+    ) -> Result<Vec<VaultEntry>, String> {
+        self.require_unlocked()?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut planned: Vec<(usize, String)> = Vec::new();
+        let mut renamed_positions: HashSet<usize> = HashSet::new();
+        let mut seq_idx: u32 = 0;
+
+        for id in ids {
+            let pos = match self
+                .entries
+                .iter()
+                .position(|e| e.id == *id && !e.is_deleted)
+            {
+                Some(p) => p,
+                None => continue,
+            };
+            if !renamed_positions.insert(pos) {
+                continue;
+            }
+            let entry = &self.entries[pos];
+            let (stem, raw_ext) = if entry.kind == "vdir" {
+                (entry.name.clone(), String::new())
+            } else if entry.kind == "note" && entry.name.ends_with(".note") {
+                (
+                    entry.name.trim_end_matches(".note").to_string(),
+                    ".note".to_string(),
+                )
+            } else if let Some(dot) = entry.name.rfind('.') {
+                if dot > 0 {
+                    (entry.name[..dot].to_string(), entry.name[dot..].to_string())
+                } else {
+                    (entry.name.clone(), String::new())
+                }
+            } else {
+                (entry.name.clone(), String::new())
+            };
+
+            let final_ext = if entry.kind == "vdir" || (entry.kind == "note" && raw_ext == ".note") {
+                raw_ext
+            } else {
+                match ext_case {
+                    "lower" => raw_ext.to_ascii_lowercase(),
+                    "upper" => raw_ext.to_ascii_uppercase(),
+                    _ => raw_ext,
+                }
+            };
+
+            let raw_new_stem = match mode {
+                "replace" => {
+                    if find_text.is_empty() {
+                        stem
+                    } else {
+                        stem.replace(find_text, replace_text)
+                    }
+                }
+                "affix" => format!("{prefix}{stem}{suffix}"),
+                _ => {
+                    let width = pad_width.clamp(1, 6) as usize;
+                    let num = start_number.saturating_add(seq_idx);
+                    format!("{prefix}{num:0width$}{suffix}")
+                }
+            };
+            seq_idx = seq_idx.saturating_add(1);
+
+            let sanitized_stem = raw_new_stem
+                .replace(['/', '\\', '\0'], "_")
+                .trim()
+                .to_string();
+            let candidate = format!("{sanitized_stem}{final_ext}");
+            if sanitized_stem.is_empty() || candidate.is_empty() {
+                return Err(format!("批量重命名后「{}」名称为空，请检查规则", entry.name));
+            }
+            planned.push((pos, candidate));
+        }
+
+        for (i, &(pos_i, ref name_i)) in planned.iter().enumerate() {
+            let pid_i = &self.entries[pos_i].parent_id;
+            for (j, &(pos_j, ref name_j)) in planned.iter().enumerate() {
+                if i != j && &self.entries[pos_j].parent_id == pid_i && name_i == name_j {
+                    return Err(format!("批量重命名产生重复名称「{name_i}」，请开启递增编号或修改前缀"));
+                }
+            }
+            for (other_pos, other) in self.entries.iter().enumerate() {
+                if !renamed_positions.contains(&other_pos)
+                    && !other.is_deleted
+                    && &other.parent_id == pid_i
+                    && &other.name == name_i
+                {
+                    return Err(format!("同级目录中已存在条目「{name_i}」"));
+                }
+            }
+        }
+
+        let mut updated = Vec::with_capacity(planned.len());
+        for (pos, new_name) in planned {
+            self.entries[pos].name = new_name;
+            updated.push(self.entries[pos].clone());
+        }
+        if !updated.is_empty() {
+            self.save_index()?;
+        }
+        Ok(updated)
+    }
+
+    /// 为库内尚未提取文本摘要/图片OCR的历史条目补充建立全文检索索引（100% 离线，密文存盘）
+    pub fn rebuild_search_index(&mut self) -> Result<OcrReindexResult, String> {
+        let mk = self.require_unlocked()?;
+        let mut processed = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+
+        for pos in 0..self.entries.len() {
+            if self.entries[pos].is_deleted
+                || self.entries[pos].kind == "vdir"
+                || self.entries[pos].kind == "folder"
+                || self.entries[pos].cipher_path.is_empty()
+            {
+                continue;
+            }
+            if self.entries[pos].indexed_text.is_some() {
+                skipped += 1;
+                continue;
+            }
+            let is_note = self.entries[pos].kind == "note";
+            let ext = Path::new(&self.entries[pos].name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_img_or_pdf = matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "heif" | "pdf"
+            );
+            if !is_note && !is_searchable_doc_ext(&ext) && !is_img_or_pdf {
+                skipped += 1;
+                continue;
+            }
+            if self.entries[pos].size > 35 * 1024 * 1024 {
+                skipped += 1;
+                continue;
+            }
+            processed += 1;
+            let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+            if let Ok(plain) = crypto::decrypt_file_to_bytes(&blob_path, &mk) {
+                if let Some(txt) = media::extract_searchable_text(&ext, &plain, is_note) {
+                    self.entries[pos].indexed_text = Some(txt);
+                    updated += 1;
+                }
+            }
+        }
+
+        if updated > 0 {
+            self.save_index()?;
+        }
+        Ok(OcrReindexResult {
+            processed,
+            updated,
+            skipped,
+        })
+    }
+
+    /// 导出单张图片并纯内存叠加防盗用文字水印（不修改保险箱内原件）
+    pub fn export_image_with_watermark(
+        &mut self,
+        id: &str,
+        dest_path: &str,
+        text: &str,
+        color_mode: &str,
+        opacity: f64,
+        tiled: bool,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.id == id && !e.is_deleted)
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if self.entries[pos].kind != "file" {
+            return Err("仅支持对图片条目加水印导出".into());
+        }
+        let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+        let raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let out_bytes = media::watermark_image_bytes(&raw, text, color_mode, opacity, tiled)?;
+        atomic_write(Path::new(dest_path), &out_bytes)?;
+        self.entries[pos].last_accessed_at = Some(Utc::now().timestamp_millis());
+        let name = self.entries[pos].name.clone();
+        let _ = self.save_index();
+        self.append_audit_log(
+            "export",
+            "info",
+            format!("已加水印安全导出图片「{}」（水印: {}）", name, text.trim()),
+        );
+        Ok(())
+    }
+
+    /// 将多张选中图片（支持可选防盗用水印与两图合页 A4 拼版）直接合成为 PDF 文件导出
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_images_as_pdf(
+        &mut self,
+        ids: &[String],
+        dest_path: &str,
+        watermark_text: Option<String>,
+        color_mode: &str,
+        opacity: f64,
+        tiled_watermark: bool,
+        merge_two_per_page: bool,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        if ids.is_empty() {
+            return Err("请至少选择一张图片".into());
+        }
+        let mut raw_images = Vec::with_capacity(ids.len());
+        let mut touched_positions = Vec::new();
+        for id in ids {
+            let pos = self
+                .entries
+                .iter()
+                .position(|e| e.id == *id && !e.is_deleted)
+                .ok_or_else(|| format!("未找到条目: {id}"))?;
+            let ext = Path::new(&self.entries[pos].name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if self.entries[pos].kind != "file"
+                || !matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+                )
+            {
+                return Err(format!("「{}」不是支持合成 PDF 的图片格式", self.entries[pos].name));
+            }
+            let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+            raw_images.push(crypto::decrypt_file_to_bytes(&blob_path, &mk)?);
+            touched_positions.push(pos);
+        }
+
+        let pdf_bytes = media::images_to_pdf_bytes(
+            &raw_images,
+            watermark_text.as_deref(),
+            color_mode,
+            opacity,
+            tiled_watermark,
+            merge_two_per_page,
+        )?;
+        atomic_write(Path::new(dest_path), &pdf_bytes)?;
+        let now = Utc::now().timestamp_millis();
+        for pos in touched_positions {
+            self.entries[pos].last_accessed_at = Some(now);
+        }
+        let _ = self.save_index();
+        self.append_audit_log(
+            "export",
+            "info",
+            format!("已将 {} 张图片合成 PDF 导出至「{}」", raw_images.len(), dest_path),
+        );
+        Ok(())
+    }
+
+    /// 将剪贴板传入的图片字节或纯文本直接加密存入保险箱（0 临时明文落盘）
+    pub fn import_clipboard_payload(
+        &mut self,
+        image_bytes: Option<Vec<u8>>,
+        text: Option<String>,
+        parent_id: Option<String>,
+    ) -> Result<ClipboardImportResult, String> {
+        let mk = self.require_unlocked()?;
+        if let Some(ref pid) = parent_id {
+            if !self
+                .entries
+                .iter()
+                .any(|e| e.id == *pid && e.kind == "vdir" && !e.is_deleted)
+            {
+                return Err("目标虚拟文件夹不存在".into());
+            }
+        }
+        let stamp = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+
+        if let Some(raw_img) = image_bytes {
+            if raw_img.is_empty() {
+                return Err("剪贴板图片内容为空".into());
+            }
+            create_private_dir(&self.data_dir).map_err(|e| format!("创建 data 目录失败: {e}"))?;
+            let ext = if raw_img.starts_with(&[0xFF, 0xD8]) { "jpg" } else { "png" };
+            let final_bytes = if self.get_strip_exif_on_import() && media::is_exif_strippable_ext(ext) {
+                media::strip_image_metadata_bytes(ext, &raw_img).unwrap_or(raw_img)
+            } else {
+                raw_img
+            };
+            let new_id = Uuid::new_v4().to_string();
+            let blob_name = format!("{new_id}.bin");
+            let blob_path = self.data_dir.join(&blob_name);
+            crypto::encrypt_bytes_to_file_smart(&final_bytes, &blob_path, &mk, false)?;
+
+            let mut thumb_path = None;
+            if let Some(thumb_jpeg) = media::generate_image_thumbnail_jpeg(&final_bytes, 320) {
+                let tn = format!("{new_id}.thumb.bin");
+                if crypto::encrypt_bytes_to_file(&thumb_jpeg, &self.data_dir.join(&tn), &mk).is_ok() {
+                    thumb_path = Some(tn);
+                }
+            }
+            let indexed_text = media::extract_searchable_text(ext, &final_bytes, false);
+            let entry = VaultEntry {
+                id: new_id,
+                name: format!("剪贴板图片_{stamp}.{ext}"),
+                size: final_bytes.len() as u64,
+                added_at: Utc::now().timestamp_millis(),
+                kind: "file".into(),
+                original_path: None,
+                cipher_path: blob_name,
+                is_deleted: false,
+                deleted_at: None,
+                tags: vec!["剪贴板".into()],
+                expires_at: None,
+                parent_id,
+                thumb_path,
+                content_hash: Some(crypto::sha256_bytes(&final_bytes)),
+                is_starred: false,
+                last_accessed_at: None,
+                memo: None,
+                indexed_text,
+                revisions: Vec::new(),
+            };
+            self.entries.push(entry.clone());
+            self.save_index()?;
+            return Ok(ClipboardImportResult {
+                kind: "image".into(),
+                entry,
+            });
+        }
+
+        if let Some(raw_text) = text {
+            let trimmed = raw_text.trim();
+            if trimmed.is_empty() {
+                return Err("剪贴板文本为空".into());
+            }
+            let first_line = trimmed
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("剪贴板速记")
+                .trim()
+                .chars()
+                .take(18)
+                .collect::<String>();
+            let title = format!("{first_line}_{stamp}");
+            let mut entry = self.save_note_in_folder(None, &title, &raw_text, parent_id)?;
+            entry.tags.push("剪贴板".into());
+            if let Some(pos) = self.entries.iter().position(|e| e.id == entry.id) {
+                self.entries[pos].tags = entry.tags.clone();
+                let _ = self.save_index();
+            }
+            return Ok(ClipboardImportResult {
+                kind: "note".into(),
+                entry,
+            });
+        }
+
+        Err("当前系统剪贴板中没有可导入的图片或文字内容".into())
+    }
+
     /// 从零知识增量备份镜像目录（`FileLocker_Backup_<id>` 或包含单个备份目录的父目录）恢复为一个独立的新保险箱
     pub fn restore_zero_knowledge_backup(&mut self, source_dir: &str) -> Result<VaultInfo, String> {
         let raw_dir = PathBuf::from(source_dir.trim());
@@ -5968,6 +6737,49 @@ fn zip_directory_to_file(dir: &Path, dest: &Path) -> Result<(), String> {
     use std::io::Write;
     writer.flush().map_err(|e| format!("刷新 zip 失败: {e}"))?;
     Ok(())
+}
+
+fn is_video_thumb_ext(ext: &str) -> bool {
+    matches!(ext, "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi")
+}
+
+fn is_searchable_doc_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt"
+            | "md"
+            | "markdown"
+            | "json"
+            | "js"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "rs"
+            | "py"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "xml"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "ini"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+            | "docx"
+            | "xlsx"
+            | "pdf"
+    )
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -6215,6 +7027,11 @@ mod tests {
             parent_id: None,
             thumb_path: None,
             content_hash: None,
+            is_starred: false,
+            last_accessed_at: None,
+            memo: None,
+            indexed_text: None,
+            revisions: Vec::new(),
         });
         vm.save_index().unwrap();
 
@@ -6282,6 +7099,11 @@ mod tests {
             parent_id: None,
             thumb_path: None,
             content_hash: None,
+            is_starred: false,
+            last_accessed_at: None,
+            memo: None,
+            indexed_text: None,
+            revisions: Vec::new(),
         });
         vm.save_index().unwrap();
 
@@ -6302,6 +7124,11 @@ mod tests {
             parent_id: None,
             thumb_path: None,
             content_hash: None,
+            is_starred: false,
+            last_accessed_at: None,
+            memo: None,
+            indexed_text: None,
+            revisions: Vec::new(),
         });
         vm.save_index().unwrap();
 
@@ -8020,6 +8847,205 @@ mod tests {
         assert_eq!(plain, b"WATCH_FOLDER_SECRET_TEXT_GROWN");
 
         let _ = fs::remove_dir_all(&watch_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_starred_recents_memo_and_batch_rename() {
+        let base = std::env::temp_dir().join(format!("fl_meta_ops_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+
+        let f1 = vm.save_note(None, "A_old", "content one").unwrap();
+        let f2 = vm.save_note(None, "B_old", "content two").unwrap();
+
+        let starred = vm.set_entries_starred(&[f1.id.clone()], true).unwrap();
+        assert_eq!(starred.len(), 1);
+        assert!(starred[0].is_starred);
+
+        vm.record_entry_access(&f2.id);
+        let f2_refreshed = vm.entries.iter().find(|e| e.id == f2.id).unwrap();
+        assert!(f2_refreshed.last_accessed_at.is_some());
+
+        let memo_updated = vm
+            .set_entry_memo(&f1.id, Some("报销原件，已通过审批".into()))
+            .unwrap();
+        assert_eq!(memo_updated.memo.as_deref(), Some("报销原件，已通过审批"));
+
+        let renamed = vm
+            .batch_rename_entries(
+                &[f1.id.clone(), f2.id.clone()],
+                "template",
+                "发票_",
+                "_归档",
+                "",
+                "",
+                1,
+                3,
+                "keep",
+            )
+            .unwrap();
+        assert_eq!(renamed[0].name, "发票_001_归档.note");
+        assert_eq!(renamed[1].name, "发票_002_归档.note");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_archive_preview_and_member_extract() {
+        let base = std::env::temp_dir().join(format!("fl_zip_prev_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+        vm.set_shred_source(true).unwrap();
+
+        let zip_path = base.join("bundle.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
+            zw.start_file("sub/contract.txt", opts).unwrap();
+            zw.write_all(b"INNER_CONTRACT_VALUE").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let added = vm
+            .add_files(vec![zip_path.to_string_lossy().to_string()])
+            .unwrap();
+        let prev = vm.read_entry_preview(&added[0].id).unwrap();
+        assert_eq!(prev.kind, "archive");
+        let list = prev.archive_entries.unwrap();
+        assert!(list.iter().any(|e| e.path == "sub/contract.txt"));
+
+        let out_member = base.join("extracted_contract.txt");
+        vm.extract_archive_member_to_path(
+            &added[0].id,
+            "sub/contract.txt",
+            &out_member.to_string_lossy(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&out_member).unwrap(), b"INNER_CONTRACT_VALUE");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_entry_revisions_snapshot_restore_and_audit() {
+        let base = std::env::temp_dir().join(format!("fl_revs_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+
+        let note = vm.save_note(None, "周报", "Version 1 Body").unwrap();
+        let _ = vm
+            .save_note(Some(note.id.clone()), "周报", "Version 2 Mistake")
+            .unwrap();
+
+        let revs = vm.list_entry_revisions(&note.id).unwrap();
+        assert_eq!(revs.len(), 1);
+
+        let health = vm.audit_vault_integrity().unwrap();
+        assert!(health.orphan_files.is_empty());
+
+        let restored = vm
+            .restore_entry_revision(&note.id, &revs[0].rev_id)
+            .unwrap();
+        assert_eq!(vm.read_note(&restored.id).unwrap(), "Version 1 Body");
+        assert_eq!(restored.revisions.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fulltext_search_index_and_clipboard_import() {
+        let base = std::env::temp_dir().join(format!("fl_search_clip_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+
+        let imported = vm
+            .import_clipboard_payload(None, Some("招商银行尾号 8899 账户凭证".into()), None)
+            .unwrap();
+        assert_eq!(imported.kind, "note");
+        assert!(imported
+            .entry
+            .indexed_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("招商银行"));
+
+        let mut legacy = vm.save_note(None, "历史合同", "2027 采购协议甲方签名").unwrap();
+        vm.entries
+            .iter_mut()
+            .find(|e| e.id == legacy.id)
+            .unwrap()
+            .indexed_text = None;
+        let idx_res = vm.rebuild_search_index().unwrap();
+        assert_eq!(idx_res.updated, 1);
+        legacy = vm.entries.iter().find(|e| e.id == legacy.id).unwrap().clone();
+        assert!(legacy.indexed_text.unwrap().contains("采购协议"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_watermark_and_pdf_export_pipeline() {
+        let base = std::env::temp_dir().join(format!("fl_wm_pdf_{}", Uuid::new_v4()));
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongPass!2026", false).unwrap();
+        vm.set_shred_source(true).unwrap();
+
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        let row_stride = 160 * 3;
+        let file_size: u32 = 54 + (row_stride * 100) as u32;
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&160i32.to_le_bytes());
+        bmp.extend_from_slice(&100i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&((row_stride * 100) as u32).to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 16]);
+        bmp.extend(std::iter::repeat(250u8).take(row_stride * 100));
+
+        let img1 = base.join("id_front.bmp");
+        let img2 = base.join("id_back.bmp");
+        fs::write(&img1, &bmp).unwrap();
+        fs::write(&img2, &bmp).unwrap();
+        let added = vm
+            .add_files(vec![
+                img1.to_string_lossy().to_string(),
+                img2.to_string_lossy().to_string(),
+            ])
+            .unwrap();
+
+        let wm_out = base.join("watermarked.jpg");
+        vm.export_image_with_watermark(
+            &added[0].id,
+            &wm_out.to_string_lossy(),
+            "仅供办理入职使用",
+            "crimson",
+            0.35,
+            true,
+        )
+        .unwrap();
+        assert!(fs::read(&wm_out).unwrap().starts_with(&[0xFF, 0xD8]));
+
+        let pdf_out = base.join("id_merged.pdf");
+        vm.export_images_as_pdf(
+            &[added[0].id.clone(), added[1].id.clone()],
+            &pdf_out.to_string_lossy(),
+            Some("仅限办理租房".into()),
+            "slate",
+            0.3,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(fs::read(&pdf_out).unwrap().starts_with(b"%PDF-1.4"));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

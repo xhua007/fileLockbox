@@ -44,11 +44,13 @@ const state = {
   activeEdits: new Set(),
   pickingFile: false,
   currentTab: 'files', // 'files' | 'trash'
-  filterType: 'all', // 'all' | 'note' | 'image' | 'document' | 'media' | 'other'
+  filterType: 'all', // 'all' | 'starred' | 'recents' | 'note' | 'image' | 'document' | 'media' | 'other'
   filterTag: '',
   trashRetentionDays: 30,
   webdavRunning: false,
   viewMode: localStorage.getItem('filelocker_view_mode') === 'grid' ? 'grid' : 'list',
+  inspectorOpen: localStorage.getItem('filelocker_inspector') === 'true',
+  pendingTrayAction: null,
   currentFolderId: null,
   thumbCache: new Map(), // 纯内存缩略图缓存（锁屏瞬间彻底清零，绝不落盘）
   internalDragging: false,
@@ -130,7 +132,12 @@ const SF_ICON_PATHS = {
   chart: '<path d="M5 19V11M12 19V5M19 19v-8"/>',
   cloud: '<path d="M7 18h10.2a3.8 3.8 0 0 0 .6-7.5A5.5 5.5 0 0 0 7.2 8.8 4.2 4.2 0 0 0 7 18z"/>',
   close: '<path d="M18 6L6 18M6 6l12 12"/>',
-  refresh: '<path d="M20 11a8 8 0 0 0-14-4.5M4 4.5v4h4"/><path d="M4 13a8 8 0 0 0 14 4.5M20 19.5v-4h-4"/>'
+  refresh: '<path d="M20 11a8 8 0 0 0-14-4.5M4 4.5v4h4"/><path d="M4 13a8 8 0 0 0 14 4.5M20 19.5v-4h-4"/>',
+  star: '<polygon points="12 3.2 14.8 8.9 21 9.8 16.5 14.2 17.6 20.4 12 17.4 6.4 20.4 7.5 14.2 3 9.8 9.2 8.9 12 3.2"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 16v-4.5M12 8.2h.01"/>',
+  history: '<path d="M3.8 12a8.2 8.2 0 1 0 2.3-5.7"/><path d="M3.8 4.2v3.6h3.6"/><path d="M12 7.8v4.5l3 1.8"/>',
+  stamp: '<rect x="4" y="4" width="16" height="16" rx="2.5"/><path d="M7.5 14.5l9-5M8.5 9.5h.01M15.5 14.5h.01"/>',
+  play: '<circle cx="12" cy="12" r="8.5"/><polygon points="10.2 8.5 16.2 12 10.2 15.5 10.2 8.5" fill="currentColor" stroke="none"/>'
 };
 
 function sfIcon(name, size = 16, strokeWidth = 1.7) {
@@ -1151,6 +1158,13 @@ function enterMain() {
       state.biometricsAvailable = await invoke('is_biometrics_available').catch(() => false);
       state.biometricsEnabled = await invoke('get_biometrics_enabled').catch(() => true);
       render();
+      if (state.pendingTrayAction === 'quick-note') {
+        state.pendingTrayAction = null;
+        openNoteModal();
+      } else if (state.pendingTrayAction === 'quick-clipboard') {
+        state.pendingTrayAction = null;
+        await importFromClipboardAction();
+      }
     } catch (e) { console.warn(e); }
   })();
   render();
@@ -1186,8 +1200,12 @@ function renderMain() {
 
   const activeFilesCount = activeEntries.filter(e => e.kind !== 'vdir' && e.kind !== 'folder').length;
   const activeFoldersCount = activeEntries.filter(e => e.kind === 'vdir').length;
+  const starredCount = activeEntries.filter(e => !!e.is_starred).length;
+  const recentsCount = Math.min(50, activeEntries.filter(e => e.kind !== 'vdir' && e.kind !== 'folder' && (e.last_accessed_at || e.added_at)).length);
   const categoryDefs = [
     ['all', 'files', '全部文件', activeFilesCount],
+    ['starred', 'star', '星标收藏', starredCount],
+    ['recents', 'clock', '最近访问', recentsCount],
     ['note', 'note', '机密便签', activeEntries.filter(e => matchesFilterType(e, 'note')).length],
     ['image', 'photo', '图片', activeEntries.filter(e => matchesFilterType(e, 'image')).length],
     ['document', 'doc', '文档', activeEntries.filter(e => matchesFilterType(e, 'document')).length],
@@ -1301,7 +1319,7 @@ function renderMain() {
 
   const searchInput = el('input', {
     type: 'text', class: 'search-input',
-    placeholder: '搜索文件…', value: state.searchQuery
+    placeholder: '搜索文件名、正文或 OCR 文字…', value: state.searchQuery
   });
   let searchTimer = null;
   searchInput.addEventListener('input', e => {
@@ -1404,6 +1422,17 @@ function renderMain() {
     html: sfIcon('drive', 16, 1.8),
     onclick: showWebDavModal
   });
+  const inspectorBtn = el('button', {
+    id: 'inspectorBtn',
+    class: 'icon-btn' + (state.inspectorOpen ? ' active' : ''),
+    title: '显示/隐藏详情与备注面板 (⌘I)',
+    html: sfIcon('info', 16, 1.8),
+    onclick: () => {
+      state.inspectorOpen = !state.inspectorOpen;
+      localStorage.setItem('filelocker_inspector', state.inspectorOpen ? 'true' : 'false');
+      render();
+    }
+  });
   const gearBtn = el('button', {
     id: 'gearBtn',
     class: 'icon-btn',
@@ -1432,6 +1461,7 @@ function renderMain() {
   ]);
   rightItems.push(
     multiBtn,
+    inspectorBtn,
     webdavBtn,
     gearBtn,
     el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }),
@@ -1458,9 +1488,15 @@ function renderMain() {
       }, '取消选择')
     );
   } else {
-    actionBar.append(
+    const selectedEntries = state.entries.filter(e => state.selectedIds.has(e.id));
+    const selectedImageIds = selectedEntries.filter(isSupportedImageEntry).map(e => e.id);
+    const actionNodes = [
       el('span', {}, `已选 ${selectedCount} 项`),
       el('div', { class: 'action-bar-spacer' }),
+      el('button', {
+        class: 'btn btn-outline',
+        onclick: () => toggleStarEntries(Array.from(state.selectedIds))
+      }, selectedEntries.every(e => e.is_starred) ? '取消星标' : '星标'),
       el('button', {
         class: 'btn btn-outline',
         onclick: () => showMoveFolderModal(Array.from(state.selectedIds))
@@ -1471,12 +1507,24 @@ function renderMain() {
       }, '跨库迁移…'),
       el('button', {
         class: 'btn btn-outline',
+        onclick: () => showBatchRenameModal(Array.from(state.selectedIds))
+      }, '批量重命名…'),
+      el('button', {
+        class: 'btn btn-outline',
         onclick: () => showBulkTagsModal(Array.from(state.selectedIds))
       }, '批量标签…'),
       el('button', {
         class: 'btn btn-outline',
         onclick: () => showBulkExpirationModal(Array.from(state.selectedIds))
-      }, '设自毁…'),
+      }, '设自毁…')
+    ];
+    if (selectedImageIds.length > 0) {
+      actionNodes.push(el('button', {
+        class: 'btn btn-outline',
+        onclick: () => showBatchPdfExportModal(selectedImageIds)
+      }, '合成 PDF…'));
+    }
+    actionNodes.push(
       el('button', { class: 'btn btn-danger', onclick: moveSelectedToTrash }, '移入回收站'),
       el('button', {
         class: 'btn btn-outline',
@@ -1488,6 +1536,7 @@ function renderMain() {
         onclick: () => { state.selectedIds.clear(); render(); }
       }, '取消选择')
     );
+    actionBar.append(...actionNodes);
   }
 
   const listContainer = el('div', { class: 'list-container', id: 'listContainer' });
@@ -1591,10 +1640,18 @@ function renderMain() {
     });
   }
 
-  mainWorkspace.append(topbar, filterBar, breadcrumbBar, listContainer, actionBar, statusBar);
+  const inspectorPane = el('aside', {
+    class: 'inspector-pane',
+    id: 'inspectorPane',
+    style: (state.inspectorOpen && !isTrash) ? '' : 'display:none;'
+  });
+  const workspaceBody = el('div', { class: 'workspace-body' }, [listContainer, inspectorPane]);
+
+  mainWorkspace.append(topbar, filterBar, breadcrumbBar, workspaceBody, actionBar, statusBar);
   wrapper.append(sidebar, mainWorkspace);
 
   updateCountLabel();
+  updateInspectorPane(inspectorPane);
   setTimeout(() => renderListInto(listContainer), 0);
   return wrapper;
 }
@@ -1635,8 +1692,16 @@ function openVirtualFolder(folderId) {
   render();
 }
 
+function isSupportedImageEntry(entry) {
+  if (!entry || entry.kind !== 'file' || entry.is_deleted) return false;
+  const ext = (entry.name || '').split('.').pop().toLowerCase();
+  return ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'heic', 'heif'].includes(ext);
+}
+
 function matchesFilterType(entry, filterType) {
   if (!filterType || filterType === 'all') return true;
+  if (filterType === 'starred') return !!entry.is_starred;
+  if (filterType === 'recents') return entry.kind !== 'vdir' && entry.kind !== 'folder';
   if (entry.kind === 'vdir' || entry.kind === 'folder') return false;
   const cat = getCategory(entry);
   if (filterType === 'note') return entry.kind === 'note' || cat === '便签';
@@ -1676,15 +1741,28 @@ function applyFilterAndSort() {
       if (e.name.toLowerCase().includes(q)) return true;
       if (getCategory(e).toLowerCase().includes(q)) return true;
       if (Array.isArray(e.tags) && e.tags.some(t => t.toLowerCase().includes(q))) return true;
+      if (e.memo && e.memo.toLowerCase().includes(q)) return true;
+      if (e.indexed_text && e.indexed_text.toLowerCase().includes(q)) return true;
       if (e.original_path && e.original_path.toLowerCase().includes(q)) return true;
       return false;
     });
   }
+
+  if (!isTrash && state.filterType === 'recents') {
+    list.sort((a, b) => (b.last_accessed_at || b.added_at || 0) - (a.last_accessed_at || a.added_at || 0));
+    state.filteredEntries = list.slice(0, 50);
+    return;
+  }
+
   list.sort((a, b) => {
-    // 虚拟文件夹始终优先置顶显示
+    // 虚拟文件夹优先置顶；随后置顶星标收藏条目
     const aDir = a.kind === 'vdir' ? 0 : (a.kind === 'folder' ? 1 : 2);
     const bDir = b.kind === 'vdir' ? 0 : (b.kind === 'folder' ? 1 : 2);
     if (aDir !== bDir) return aDir - bDir;
+
+    const aStar = a.is_starred ? 0 : 1;
+    const bStar = b.is_starred ? 0 : 1;
+    if (aStar !== bStar) return aStar - bStar;
 
     let cmp = 0;
     if (state.sortBy === 'category') {
@@ -1923,7 +2001,7 @@ function renderGridCard(entry, observer, thumbQueue) {
   if (isVdir) {
     const childCount = countFolderChildren(entry.id);
     thumbArea.appendChild(el('div', { class: 'grid-folder-badge' }, `${childCount} 项`));
-  } else if (category === '图片' && entry.size <= 40 * 1024 * 1024) {
+  } else if ((category === '图片' || category === '视频') && entry.size <= 40 * 1024 * 1024) {
     const img = el('img', { alt: entry.name, style: 'opacity:0;position:absolute;inset:0;' });
     thumbArea.appendChild(img);
     const cached = state.thumbCache.get(entry.id);
@@ -1937,6 +2015,12 @@ function renderGridCard(entry, observer, thumbQueue) {
     } else if (Array.isArray(thumbQueue)) {
       thumbQueue.push({ entry, img, fallback: fallbackIcon });
     }
+    if (category === '视频') {
+      thumbArea.appendChild(el('div', { class: 'grid-video-badge', html: sfIcon('play', 11) + '<span>视频</span>' }));
+    }
+  }
+  if (entry.is_starred) {
+    thumbArea.appendChild(el('div', { class: 'grid-star-badge', title: '已星标收藏', html: sfIcon('star', 11, 2) }));
   }
 
   const metaText = isVdir
@@ -1960,6 +2044,7 @@ function renderGridCard(entry, observer, thumbQueue) {
       state.selectedIds.add(entry.id);
       $$('.grid-card').forEach(el => el.classList.toggle('selected', el.dataset.id === entry.id));
       updateCountLabel();
+      updateInspectorPane();
     }
   });
   card.addEventListener('dblclick', () => {
@@ -2017,6 +2102,9 @@ function renderFileItem(entry) {
   const isEditing = state.activeEdits && state.activeEdits.has(entry.id);
   const displayName = isNote ? entry.name.replace(/\.note$/, '') : entry.name;
   const nameChildren = [displayName];
+  if (entry.is_starred) {
+    nameChildren.push(el('span', { class: 'star-pill', style: 'margin-left:6px;', title: '已星标置顶', html: sfIcon('star', 13, 2) }));
+  }
   if (isEditing) {
     nameChildren.push(el('span', { class: 'badge-editing' }, '正在编辑'));
   }
@@ -2043,10 +2131,23 @@ function renderFileItem(entry) {
       nameChildren.push(el('span', { class: 'tag-chip' }, `#${tag}`));
     }
   }
-  row.appendChild(el('div', { class: 'file-info' }, [
+  const qSearch = state.searchQuery.trim().toLowerCase();
+  let snippetNode = null;
+  if (qSearch && !entry.name.toLowerCase().includes(qSearch)) {
+    const matchText = [entry.memo, entry.indexed_text].find(s => s && s.toLowerCase().includes(qSearch));
+    if (matchText) {
+      const hitIdx = matchText.toLowerCase().indexOf(qSearch);
+      const start = Math.max(0, hitIdx - 14);
+      const snippet = (start > 0 ? '…' : '') + matchText.slice(start, start + 64).replace(/\s+/g, ' ');
+      snippetNode = el('div', { class: 'search-snippet', title: matchText }, `匹配正文: ${snippet}`);
+    }
+  }
+  const infoChildren = [
     el('div', { class: 'file-name', title: entry.name }, nameChildren),
     el('div', { class: 'file-meta', title: formatDate(isTrash && entry.deleted_at ? entry.deleted_at : entry.added_at) }, meta)
-  ]));
+  ];
+  if (snippetNode) infoChildren.push(snippetNode);
+  row.appendChild(el('div', { class: 'file-info' }, infoChildren));
 
   const actions = el('div', { class: 'file-actions' });
   const mkBtn = (iconOrLabel, title, handler, danger, extraClass) => {
@@ -2077,6 +2178,7 @@ function renderFileItem(entry) {
       }
       mkBtn(sfIcon('pencil', 14), '重命名', () => showRenameModal(entry));
     }
+    mkBtn(sfIcon('star', 14), entry.is_starred ? '取消星标收藏' : '星标收藏', () => toggleStarEntries([entry.id], !entry.is_starred));
     mkBtn(sfIcon('move', 14), '移动到文件夹', () => showMoveFolderModal([entry.id]));
     mkBtn(sfIcon('tag', 14), '编辑标签', () => showTagsModal(entry));
     mkBtn(sfIcon('clock', 14), '设置限时自毁', () => showExpirationModal(entry));
@@ -2095,6 +2197,7 @@ function renderFileItem(entry) {
       state.selectedIds.add(entry.id);
       $$('.file-item').forEach(el => el.classList.toggle('selected', el.dataset.id === entry.id));
       updateCountLabel();
+      updateInspectorPane();
     }
   });
   row.addEventListener('dblclick', e => {
@@ -2344,9 +2447,6 @@ async function previewOrOpenEntry(entry) {
     render();
     return;
   }
-  if (entry.kind === 'folder') {
-    return openEntry(entry.id);
-  }
   try {
     const previewData = await invoke('read_entry_preview', { id: entry.id });
     if (previewData.kind === 'unsupported' || previewData.kind === 'folder') {
@@ -2565,6 +2665,59 @@ function showPreviewModal(initialPreviewData, initialEntry) {
     } else if (previewData.kind === 'video') {
       const src = previewData.stream_url || `data:${previewData.mime_type};base64,${previewData.data_base64}`;
       bodyEl.appendChild(el('video', { class: 'preview-video', controls: true, autoplay: false, src }));
+    } else if (previewData.kind === 'archive') {
+      const items = Array.isArray(previewData.archive_entries) ? previewData.archive_entries : [];
+      const wrap = el('div', { style: 'width:100%;height:100%;display:flex;flex-direction:column;gap:8px;overflow:hidden;' });
+      wrap.appendChild(el('div', { style: 'font-size:12px;color:var(--text-secondary);display:flex;justify-content:space-between;' }, [
+        el('span', {}, `压缩包目录只读预览（共 ${items.length} 项，纯内存解析不整包解压）`),
+        el('span', {}, `归档体积 ${formatSize(entry.size)}`)
+      ]));
+      const scrollTbl = el('div', { style: 'flex:1;overflow:auto;border:0.5px solid var(--border);border-radius:8px;background:var(--bg);' });
+      const tbl = el('table', { class: 'archive-table' });
+      tbl.appendChild(el('thead', {}, el('tr', {}, [
+        el('th', {}, '内部路径 / 文件名'),
+        el('th', {}, '原始大小'),
+        el('th', {}, '压缩大小'),
+        el('th', {}, '修改时间'),
+        el('th', { style: 'width:84px;text-align:right;' }, '按需提取')
+      ])));
+      const tbody = el('tbody');
+      if (items.length === 0) {
+        tbody.appendChild(el('tr', {}, el('td', { colspan: '5', style: 'text-align:center;color:var(--text-secondary);padding:24px;' }, '此压缩包为空')));
+      } else {
+        for (const item of items) {
+          const actionCell = el('td', { style: 'text-align:right;' });
+          if (!item.is_dir) {
+            actionCell.appendChild(el('button', {
+              class: 'btn btn-outline',
+              style: 'width:auto;padding:3px 9px;font-size:11.5px;',
+              onclick: async () => {
+                try {
+                  const destPath = await invoke('pick_save_path', { defaultName: item.name });
+                  if (!destPath) return;
+                  await invoke('extract_archive_member', { id: currentEntry.id, memberPath: item.path, destPath });
+                  showToast(`已从压缩包安全提取「${item.name}」`);
+                } catch (err) {
+                  showError('提取成员失败: ' + err);
+                }
+              }
+            }, '提取…'));
+          } else {
+            actionCell.appendChild(el('span', { style: 'font-size:11px;color:var(--text-secondary);' }, '目录'));
+          }
+          tbody.appendChild(el('tr', {}, [
+            el('td', { title: item.path, style: 'font-family:monospace;font-size:12px;' }, item.is_dir ? `[目录] ${item.path}` : item.path),
+            el('td', { style: 'font-variant-numeric:tabular-nums;' }, item.is_dir ? '-' : formatSize(item.size)),
+            el('td', { style: 'font-variant-numeric:tabular-nums;' }, item.is_dir ? '-' : formatSize(item.compressed_size)),
+            el('td', { style: 'color:var(--text-secondary);font-variant-numeric:tabular-nums;' }, item.modified || '-'),
+            actionCell
+          ]));
+        }
+      }
+      tbl.appendChild(tbody);
+      scrollTbl.appendChild(tbl);
+      wrap.appendChild(scrollTbl);
+      bodyEl.appendChild(wrap);
     } else {
       bodyEl.appendChild(el('div', {
         style: 'color: var(--text-secondary); text-align: center; display:flex; flex-direction:column; align-items:center; gap:10px;'
@@ -4303,16 +4456,22 @@ function showContextMenu(x, y) {
   const isFolder = !!(target && target.kind === 'folder');
   const ext = target && target.name ? target.name.split('.').pop().toLowerCase() : '';
   const isExifPhoto = !!(target && target.kind === 'file' && ['jpg', 'jpeg', 'png'].includes(ext));
+  const isImg = isSupportedImageEntry(target);
   menu.querySelectorAll('.context-menu-item').forEach(el => {
     const act = el.dataset.action;
+    if (act === 'star') {
+      el.textContent = target && target.is_starred ? '取消星标收藏' : '星标收藏';
+    }
     if (isTrash) {
       el.style.display = (act === 'restore' || act === 'delete') ? '' : 'none';
     } else if (isVdir) {
-      el.style.display = ['preview', 'edit', 'open', 'restore', 'strip-exif'].includes(act) ? 'none' : '';
+      el.style.display = ['preview', 'edit', 'open', 'restore', 'strip-exif', 'revisions', 'watermark', 'export-pdf'].includes(act) ? 'none' : '';
     } else if (isFolder) {
-      el.style.display = ['preview', 'edit', 'restore', 'strip-exif'].includes(act) ? 'none' : '';
+      el.style.display = ['edit', 'restore', 'strip-exif', 'revisions', 'watermark', 'export-pdf'].includes(act) ? 'none' : '';
     } else if (act === 'strip-exif') {
       el.style.display = isExifPhoto ? '' : 'none';
+    } else if (act === 'watermark' || act === 'export-pdf') {
+      el.style.display = isImg ? '' : 'none';
     } else {
       el.style.display = '';
     }
@@ -4479,12 +4638,23 @@ document.addEventListener('click', e => {
       else openEntryForEdit(entry);
     }
     else if (action === 'open') openEntry(id);
+    else if (action === 'star') toggleStarEntries([entry.id], !entry.is_starred);
+    else if (action === 'inspector') {
+      state.selectedIds.clear();
+      state.selectedIds.add(entry.id);
+      state.inspectorOpen = true;
+      localStorage.setItem('filelocker_inspector', 'true');
+      render();
+    }
     else if (action === 'rename') showRenameModal(entry);
     else if (action === 'move') showMoveFolderModal([entry.id]);
     else if (action === 'cross-move') showCrossVaultMoveModal([entry.id]);
     else if (action === 'strip-exif') stripEntryExifAction(entry);
     else if (action === 'tags') showTagsModal(entry);
+    else if (action === 'revisions') showRevisionsModal(entry);
     else if (action === 'expiration') showExpirationModal(entry);
+    else if (action === 'watermark') showWatermarkExportModal(entry);
+    else if (action === 'export-pdf') showBatchPdfExportModal([entry.id]);
     else if (action === 'export-pack') showExportFlockPackModal([entry.id], entry.name);
     else if (action === 'export') exportEntry(entry);
     else if (action === 'restore') {
@@ -4507,6 +4677,7 @@ document.addEventListener('click', e => {
     else if (act === 'add-files') chooseAndAdd(false);
     else if (act === 'add-folders') chooseAndAdd(true);
     else if (act === 'add-note') openNoteModal();
+    else if (act === 'paste-clipboard') importFromClipboardAction();
     else if (act === 'import-pack') pickAndOpenFlockPack();
     return;
   }
@@ -4593,6 +4764,7 @@ document.addEventListener('click', e => {
     }
     else if (action === 'health-check') { hideGearMenu(); showHealthCheckModal(); }
     else if (action === 'storage-analysis') { hideGearMenu(); showStorageAnalysisModal(); }
+    else if (action === 'rebuild-ocr') { hideGearMenu(); rebuildSearchIndexAction(); }
     else if (action === 'zk-backup') { hideGearMenu(); showZeroKnowledgeBackupModal(); }
     else if (action === 'watch-folder') { hideGearMenu(); showWatchFolderModal(); }
     else if (action === 'audit-logs') { hideGearMenu(); showAuditLogsModal(); }
@@ -5671,7 +5843,552 @@ async function init() {
   initAutoLockListener();
   initAutoSaveListener();
   initWatchFolderListener();
+  initTrayActionListeners();
   initOperationProgressListener();
+}
+
+async function toggleStarEntries(ids, forceState = null) {
+  if (!ids || ids.length === 0) return;
+  try {
+    const selected = state.entries.filter(e => ids.includes(e.id));
+    const nextStarred = forceState !== null ? !!forceState : !selected.every(e => !!e.is_starred);
+    await invoke('set_entries_starred', { ids, starred: nextStarred });
+    state.entries = await invoke('list_entries');
+    showToast(nextStarred ? `已星标收藏 ${ids.length} 项` : `已取消 ${ids.length} 项星标`);
+    render();
+  } catch (e) { showError('星标操作失败: ' + e); }
+}
+
+function updateInspectorPane(targetPane = null) {
+  const pane = targetPane || $('#inspectorPane');
+  if (!pane) return;
+  if (!state.inspectorOpen || state.currentTab === 'trash') {
+    pane.style.display = 'none';
+    return;
+  }
+  pane.style.display = '';
+  pane.innerHTML = '';
+
+  if (state.selectedIds.size !== 1) {
+    const summaryText = state.selectedIds.size > 1
+      ? `已多选 ${state.selectedIds.size} 个条目`
+      : '选中单个条目以查看详情、备注与历史版本';
+    pane.appendChild(el('div', {
+      style: 'flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;color:var(--text-secondary);gap:8px;padding:16px;'
+    }, [
+      el('span', { html: sfIcon('info', 28, 1.5), style: 'opacity:0.55;display:inline-flex;' }),
+      el('div', { style: 'font-size:12.5px;line-height:1.5;' }, summaryText)
+    ]));
+    return;
+  }
+
+  const targetId = Array.from(state.selectedIds)[0];
+  const entry = state.entries.find(e => e.id === targetId && !e.is_deleted);
+  if (!entry) return;
+
+  const thumbBox = el('div', { class: 'inspector-thumb' });
+  const cachedThumb = state.thumbCache.get(entry.id);
+  if (cachedThumb) {
+    thumbBox.appendChild(el('img', { src: cachedThumb, alt: entry.name }));
+  } else {
+    thumbBox.innerHTML = fileTypeArtwork(entry, 52);
+    if (isSupportedImageEntry(entry) && entry.size <= 40 * 1024 * 1024) {
+      invoke('read_entry_thumbnail', { id: entry.id }).then(url => {
+        if (typeof url === 'string' && url) {
+          state.thumbCache.set(entry.id, url);
+          if (thumbBox.isConnected) {
+            thumbBox.innerHTML = '';
+            thumbBox.appendChild(el('img', { src: url, alt: entry.name }));
+          }
+        }
+      }).catch(() => {});
+    }
+  }
+
+  const starToggleBtn = el('button', {
+    class: 'icon-btn',
+    title: entry.is_starred ? '取消星标收藏' : '星标收藏',
+    style: entry.is_starred ? 'color:#FF9F0A;' : '',
+    html: sfIcon('star', 16, 1.9),
+    onclick: () => toggleStarEntries([entry.id], !entry.is_starred)
+  });
+
+  const displayTitle = entry.kind === 'note' ? entry.name.replace(/\.note$/, '') : entry.name;
+  const headerRow = el('div', { style: 'display:flex;align-items:flex-start;justify-content:space-between;gap:8px;' }, [
+    el('div', { style: 'font-size:13.5px;font-weight:600;word-break:break-all;line-height:1.35;' }, displayTitle),
+    starToggleBtn
+  ]);
+
+  const kvList = el('div');
+  const addKv = (k, v) => {
+    if (v === undefined || v === null || v === '') return;
+    kvList.appendChild(el('div', { class: 'inspector-kv' }, [
+      el('span', { class: 'inspector-kv-label' }, k),
+      el('span', { class: 'inspector-kv-val' }, v)
+    ]));
+  };
+  addKv('分类', getCategory(entry));
+  addKv('大小', entry.kind === 'vdir' ? `${countFolderChildren(entry.id)} 项` : formatSize(entry.size));
+  addKv('位置', getEntryPathLabel(entry) || '根目录');
+  addKv('存入时间', formatCompactDate(entry.added_at));
+  if (entry.last_accessed_at) addKv('最近访问', formatCompactDate(entry.last_accessed_at));
+  if (entry.expires_at) addKv('定时自毁', formatCompactDate(entry.expires_at));
+  if (entry.content_hash) addKv('SHA-256', entry.content_hash.slice(0, 14) + '…');
+
+  const memoArea = el('textarea', {
+    class: 'form-input',
+    id: 'inspectorMemoInput',
+    style: 'min-height:74px;font-size:12px;line-height:1.5;resize:vertical;margin-bottom:4px;',
+    placeholder: '为文件添加自定义备注、合同关键日期或说明（支持全文检索）…',
+    value: entry.memo || ''
+  });
+  memoArea.value = entry.memo || '';
+
+  const saveMemoBtn = el('button', {
+    class: 'btn btn-secondary',
+    id: 'saveMemoBtn',
+    style: 'width:auto;padding:5px 12px;font-size:12px;align-self:flex-end;',
+    onclick: async () => {
+      try {
+        await invoke('set_entry_memo', { id: entry.id, memo: memoArea.value });
+        state.entries = await invoke('list_entries');
+        showToast('备注已加密保存');
+        updateInspectorPane();
+      } catch (e) { showError('保存备注失败: ' + e); }
+    }
+  }, '保存备注');
+
+  const revCount = Array.isArray(entry.revisions) ? entry.revisions.length : 0;
+  const actionsWrap = el('div', { style: 'display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;' });
+  if (entry.kind !== 'vdir') {
+    actionsWrap.appendChild(el('button', {
+      class: 'btn btn-outline',
+      style: 'width:auto;padding:5px 10px;font-size:12px;',
+      onclick: () => previewOrOpenEntry(entry)
+    }, '无痕预览'));
+    actionsWrap.appendChild(el('button', {
+      class: 'btn btn-outline',
+      id: 'inspectorRevisionsBtn',
+      style: 'width:auto;padding:5px 10px;font-size:12px;',
+      onclick: () => showRevisionsModal(entry)
+    }, `历史版本 (${revCount})`));
+  }
+  if (isSupportedImageEntry(entry)) {
+    actionsWrap.appendChild(el('button', {
+      class: 'btn btn-outline',
+      style: 'width:auto;padding:5px 10px;font-size:12px;',
+      onclick: () => showWatermarkExportModal(entry)
+    }, '加水印导出…'));
+  }
+
+  pane.append(
+    thumbBox,
+    headerRow,
+    kvList,
+    el('div', { style: 'font-size:12px;font-weight:600;color:var(--text-secondary);margin-top:4px;' }, '文件备注'),
+    memoArea,
+    saveMemoBtn,
+    actionsWrap
+  );
+}
+
+function showBatchRenameModal(ids) {
+  const targets = ids
+    .map(id => state.entries.find(e => e.id === id && !e.is_deleted))
+    .filter(Boolean);
+  if (targets.length === 0) return;
+
+  const modal = el('div', { class: 'modal', style: 'max-width: 560px; width: 92%;' });
+  let mode = 'template';
+  const modeSeg = el('div', { class: 'seg-group', style: 'margin-bottom:12px;' });
+  const prefixInp = el('input', { class: 'form-input', style: 'flex:1;margin-bottom:0;', placeholder: '前缀（如：报销发票_）', value: '文件_' });
+  const suffixInp = el('input', { class: 'form-input', style: 'flex:1;margin-bottom:0;', placeholder: '后缀（可选）', value: '' });
+  const findInp = el('input', { class: 'form-input', style: 'flex:1;margin-bottom:0;', placeholder: '查找原文本' });
+  const replInp = el('input', { class: 'form-input', style: 'flex:1;margin-bottom:0;', placeholder: '替换为' });
+  const startNumInp = el('input', { type: 'number', class: 'form-input', style: 'width:90px;margin-bottom:0;', value: '1', min: '0' });
+  const padInp = el('input', { type: 'number', class: 'form-input', style: 'width:80px;margin-bottom:0;', value: '3', min: '1', max: '6' });
+  const extSelect = el('select', { class: 'form-input', style: 'width:130px;margin-bottom:0;' }, [
+    el('option', { value: 'keep' }, '保留原后缀'),
+    el('option', { value: 'lower' }, '后缀全小写'),
+    el('option', { value: 'upper' }, '后缀全大写')
+  ]);
+
+  const templateRow = el('div', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;' }, [
+    prefixInp,
+    el('span', { style: 'font-size:12px;color:var(--text-secondary);' }, '起始'),
+    startNumInp,
+    el('span', { style: 'font-size:12px;color:var(--text-secondary);' }, '位数'),
+    padInp,
+    suffixInp
+  ]);
+  const replaceRow = el('div', { style: 'display:none;gap:8px;align-items:center;margin-bottom:8px;' }, [findInp, replInp]);
+  const previewBox = el('div', { style: 'max-height:175px;overflow-y:auto;border:0.5px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--bg-secondary);font-size:12px;' });
+  const errDiv = el('div', { class: 'error-text' });
+
+  const computeNamePreview = (entry, idx) => {
+    let stem = entry.name;
+    let ext = '';
+    if (entry.kind === 'note' && entry.name.endsWith('.note')) {
+      stem = entry.name.slice(0, -5);
+      ext = '.note';
+    } else if (entry.kind !== 'vdir') {
+      const dot = entry.name.lastIndexOf('.');
+      if (dot > 0) {
+        stem = entry.name.slice(0, dot);
+        ext = entry.name.slice(dot);
+      }
+    }
+    if (entry.kind !== 'vdir' && ext !== '.note') {
+      if (extSelect.value === 'lower') ext = ext.toLowerCase();
+      else if (extSelect.value === 'upper') ext = ext.toUpperCase();
+    }
+    let nextStem = stem;
+    if (mode === 'replace') {
+      const f = findInp.value;
+      nextStem = f ? stem.split(f).join(replInp.value) : stem;
+    } else if (mode === 'affix') {
+      nextStem = `${prefixInp.value}${stem}${suffixInp.value}`;
+    } else {
+      const start = Math.max(0, parseInt(startNumInp.value || '1', 10) || 0);
+      const pad = Math.min(6, Math.max(1, parseInt(padInp.value || '3', 10) || 3));
+      const numStr = String(start + idx).padStart(pad, '0');
+      nextStem = `${prefixInp.value}${numStr}${suffixInp.value}`;
+    }
+    return `${nextStem.replace(/[/\\]/g, '_').trim()}${ext}`;
+  };
+
+  const renderPreview = () => {
+    previewBox.innerHTML = '';
+    targets.slice(0, 30).forEach((e, idx) => {
+      const nextName = computeNamePreview(e, idx);
+      previewBox.appendChild(el('div', { style: 'display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:0.5px solid var(--border-light);' }, [
+        el('span', { style: 'color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:44%;' }, e.name),
+        el('span', { style: 'color:var(--text);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52%;' }, nextName)
+      ]));
+    });
+  };
+
+  const modeBtns = [];
+  for (const [mKey, mLabel] of [['template', '模板 + 递增编号'], ['affix', '添加前后缀'], ['replace', '查找替换']]) {
+    const b = el('button', {
+      class: 'seg-btn' + (mode === mKey ? ' active' : ''),
+      onclick: () => {
+        mode = mKey;
+        modeBtns.forEach(x => x.btn.classList.toggle('active', x.key === mode));
+        templateRow.style.display = mode === 'replace' ? 'none' : 'flex';
+        startNumInp.style.display = mode === 'template' ? '' : 'none';
+        padInp.style.display = mode === 'template' ? '' : 'none';
+        replaceRow.style.display = mode === 'replace' ? 'flex' : 'none';
+        renderPreview();
+      }
+    }, mLabel);
+    modeBtns.push({ key: mKey, btn: b });
+    modeSeg.appendChild(b);
+  }
+
+  [prefixInp, suffixInp, findInp, replInp, startNumInp, padInp, extSelect].forEach(elNode => {
+    elNode.addEventListener('input', renderPreview);
+    elNode.addEventListener('change', renderPreview);
+  });
+  renderPreview();
+
+  const applyBtn = el('button', {
+    class: 'btn btn-primary',
+    id: 'applyBatchRenameBtn',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      try {
+        await invoke('batch_rename_entries', {
+          ids: targets.map(t => t.id),
+          mode,
+          prefix: prefixInp.value,
+          suffix: suffixInp.value,
+          findText: findInp.value,
+          replaceText: replInp.value,
+          startNumber: Math.max(0, parseInt(startNumInp.value || '1', 10) || 0),
+          padWidth: Math.min(6, Math.max(1, parseInt(padInp.value || '3', 10) || 3)),
+          extCase: extSelect.value || 'keep'
+        });
+        state.entries = await invoke('list_entries');
+        closeModal();
+        showToast(`已完成 ${targets.length} 项批量重命名`);
+        render();
+      } catch (e) { errDiv.textContent = String(e); }
+    }
+  }, '应用重命名');
+
+  modal.append(
+    modalTitle('规则批量重命名', 'pencil'),
+    el('div', { class: 'modal-desc' }, `为已选中的 ${targets.length} 项统一规范命名，若出现重名会自动校验阻止覆盖。`),
+    modeSeg,
+    templateRow,
+    replaceRow,
+    el('div', { style: 'display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:12px;color:var(--text-secondary);' }, ['扩展名处理：', extSelect]),
+    previewBox,
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      applyBtn
+    ])
+  );
+  showModal(modal);
+}
+
+function showWatermarkExportModal(entry) {
+  const modal = el('div', { class: 'modal', style: 'max-width: 480px; width: 92%;' });
+  const textInp = el('input', {
+    class: 'form-input',
+    id: 'watermarkTextInput',
+    value: '仅供办理相关业务使用，他用无效',
+    placeholder: '输入防盗用水印文字…'
+  });
+  let colorMode = 'crimson';
+  const colorBtns = [];
+  const colorBox = el('div', { style: 'display:flex;gap:8px;margin-bottom:10px;' });
+  for (const [cKey, cLabel] of [['crimson', '红色印章风'], ['slate', '深灰水印'], ['white', '半透白字']]) {
+    const b = el('button', {
+      class: 'filter-chip' + (colorMode === cKey ? ' active' : ''),
+      onclick: () => {
+        colorMode = cKey;
+        colorBtns.forEach(x => x.btn.className = 'filter-chip' + (x.key === colorMode ? ' active' : ''));
+      }
+    }, cLabel);
+    colorBtns.push({ key: cKey, btn: b });
+    colorBox.appendChild(b);
+  }
+  const opacityInp = el('input', { type: 'range', min: '15', max: '80', value: '35', style: 'width:140px;' });
+  const opacityLabel = el('span', { style: 'font-size:12px;color:var(--text-secondary);font-variant-numeric:tabular-nums;' }, '35%');
+  opacityInp.addEventListener('input', () => { opacityLabel.textContent = `${opacityInp.value}%`; });
+  const tiledCb = el('input', { type: 'checkbox' });
+  tiledCb.checked = true;
+  const errDiv = el('div', { class: 'error-text' });
+
+  const exportBtn = el('button', {
+    class: 'btn btn-primary',
+    id: 'confirmWatermarkExportBtn',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      const wmText = textInp.value.trim();
+      if (!wmText) { errDiv.textContent = '请输入水印文字内容'; return; }
+      const stem = entry.name.replace(/\.[^.]+$/, '');
+      const destPath = await invoke('pick_save_path', { defaultName: `${stem}_水印版.jpg` }).catch(() => null);
+      if (!destPath) return;
+      try {
+        await invoke('export_image_with_watermark', {
+          id: entry.id,
+          destPath,
+          text: wmText,
+          colorMode,
+          opacity: (parseInt(opacityInp.value || '35', 10) || 35) / 100,
+          tiled: !!tiledCb.checked
+        });
+        closeModal();
+        showToast('已导出带防盗用水印图片');
+      } catch (e) { errDiv.textContent = String(e); }
+    }
+  }, '选择保存位置并导出…');
+
+  modal.append(
+    modalTitle('加防盗用水印导出', 'stamp'),
+    el('div', { class: 'modal-desc' }, `在内存中为「${entry.name}」叠加斜向防盗用文字水印后导出，完全不修改保险箱内部原件。`),
+    textInp,
+    colorBox,
+    el('div', { style: 'display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12.5px;' }, ['透明度：', opacityInp, opacityLabel]),
+    el('label', { class: 'form-checkbox' }, [tiledCb, ' 斜向平铺满整张图片（防裁剪涂抹，推荐身份证件使用）']),
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      exportBtn
+    ])
+  );
+  showModal(modal);
+}
+
+function showBatchPdfExportModal(imageIds) {
+  if (!imageIds || imageIds.length === 0) return;
+  const modal = el('div', { class: 'modal', style: 'max-width: 500px; width: 92%;' });
+  const mergeCb = el('input', { type: 'checkbox' });
+  mergeCb.checked = imageIds.length >= 2;
+  const wmInp = el('input', {
+    class: 'form-input',
+    id: 'pdfWatermarkInput',
+    placeholder: '可选防盗用水印文字（留空则无水印直接导出原图 PDF）'
+  });
+  const errDiv = el('div', { class: 'error-text' });
+
+  const exportBtn = el('button', {
+    class: 'btn btn-primary',
+    id: 'confirmPdfExportBtn',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      const destPath = await invoke('pick_save_path', { defaultName: `证件合集_${imageIds.length}图.pdf` }).catch(() => null);
+      if (!destPath) return;
+      try {
+        await invoke('export_images_as_pdf', {
+          ids: imageIds,
+          destPath,
+          watermarkText: wmInp.value.trim() || null,
+          colorMode: 'crimson',
+          opacity: 0.32,
+          tiledWatermark: true,
+          mergeTwoPerPage: !!mergeCb.checked
+        });
+        closeModal();
+        showToast(`已将 ${imageIds.length} 张图片合成 PDF 导出`);
+      } catch (e) { errDiv.textContent = String(e); }
+    }
+  }, '生成并导出 PDF…');
+
+  modal.append(
+    modalTitle('多图拼版与水印合成 PDF', 'doc'),
+    el('div', { class: 'modal-desc' }, `已选中 ${imageIds.length} 张图片，可纯内存合成为 A4 排版 PDF 并支持同时叠加防盗用水印。`),
+    wmInp,
+    el('label', { class: 'form-checkbox' }, [mergeCb, ' 每页上下拼合 2 张图片（推荐身份证正反面同页打印提交）']),
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      exportBtn
+    ])
+  );
+  showModal(modal);
+}
+
+async function showRevisionsModal(entry) {
+  const modal = el('div', { class: 'modal', style: 'max-width: 520px; width: 92%;' }, [
+    modalTitle('历史版本快照', 'history'),
+    el('div', { style: 'padding:16px 0;color:var(--text-secondary);text-align:center;' }, '正在读取历史加密版本…')
+  ]);
+  showModal(modal);
+
+  try {
+    const revs = await invoke('list_entry_revisions', { id: entry.id });
+    modal.innerHTML = '';
+    const listBox = el('div', { style: 'max-height:280px;overflow-y:auto;border:0.5px solid var(--border);border-radius:8px;padding:6px 10px;' });
+    if (!revs || revs.length === 0) {
+      listBox.appendChild(el('div', { style: 'padding:24px;text-align:center;color:var(--text-secondary);font-size:12.5px;' }, '暂无历史快照（每次修改保存便签或原地编辑同步前会自动保留最近 5 版快照）'));
+    } else {
+      revs.forEach((rev, idx) => {
+        const restoreBtn = el('button', {
+          class: 'btn btn-secondary',
+          style: 'width:auto;padding:4px 10px;font-size:11.5px;',
+          onclick: async () => {
+            try {
+              await invoke('restore_entry_revision', { id: entry.id, revId: rev.rev_id });
+              state.entries = await invoke('list_entries');
+              closeModal();
+              showToast('已回滚至所选历史版本（原版本已自动备存）');
+              render();
+            } catch (err) { showError('恢复失败: ' + err); }
+          }
+        }, '恢复此版');
+        const delBtn = el('button', {
+          class: 'btn btn-ghost',
+          style: 'width:auto;padding:4px 8px;font-size:11.5px;color:var(--danger);',
+          onclick: async () => {
+            try {
+              await invoke('delete_entry_revision', { id: entry.id, revId: rev.rev_id });
+              state.entries = await invoke('list_entries');
+              showRevisionsModal(state.entries.find(x => x.id === entry.id) || entry);
+            } catch (err) { showError('删除快照失败: ' + err); }
+          }
+        }, '删除');
+        listBox.appendChild(el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:0.5px solid var(--border-light);font-size:12.5px;' }, [
+          el('div', {}, [
+            el('div', { style: 'font-weight:500;' }, `版本 #${revs.length - idx} · ${formatDate(rev.saved_at)}`),
+            el('div', { style: 'font-size:11.5px;color:var(--text-secondary);' }, `${formatSize(rev.size)}${rev.note ? ' · ' + rev.note : ''}`)
+          ]),
+          el('div', { style: 'display:flex;gap:6px;' }, [restoreBtn, delBtn])
+        ]));
+      });
+    }
+    modal.append(
+      modalTitle('历史版本快照', 'history'),
+      el('div', { class: 'modal-desc' }, `为「${entry.name.replace(/\.note$/, '')}」保留的最近加密修订历史，回滚前会自动保留当前版本以免丢失。`),
+      listBox,
+      el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+        el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')
+      ])
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      modalTitle('历史版本快照', 'history'),
+      el('div', { class: 'error-text' }, '读取失败: ' + e),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+async function rebuildSearchIndexAction() {
+  const modal = el('div', { class: 'modal', style: 'max-width: 440px; width: 90%;' }, [
+    modalTitle('构建全文与离线 OCR 索引', 'search'),
+    el('div', { style: 'padding:18px 0;text-align:center;color:var(--text-secondary);font-size:13px;' }, '正在纯离线解密提取文本与识别图片文字（全程 0 联网、结果加密存盘）…')
+  ]);
+  showModal(modal);
+  try {
+    const res = await invoke('rebuild_search_index');
+    state.entries = await invoke('list_entries');
+    modal.innerHTML = '';
+    modal.append(
+      modalTitle('索引构建完成', 'check-circle'),
+      el('div', { class: 'modal-desc' }, `本次共扫描 ${res.processed} 项历史条目，新增可用文本/OCR 索引 ${res.updated} 项，跳过已有索引或超限文件 ${res.skipped} 项。现在可直接在顶部搜索框搜索文档与图片中的文字。`),
+      el('div', { class: 'modal-actions' }, [
+        el('button', { class: 'btn btn-primary', style: 'width:auto;padding:8px 18px;', onclick: () => { closeModal(); render(); } }, '完成')
+      ])
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      modalTitle('构建索引失败', 'search'),
+      el('div', { class: 'error-text' }, String(e)),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+async function importFromClipboardAction() {
+  try {
+    const res = await invoke('import_from_clipboard', { parentId: state.currentFolderId || null });
+    state.entries = await invoke('list_entries');
+    const kindLabel = res.kind === 'image' ? '剪贴板图片' : '剪贴板文本便签';
+    showToast(`已将${kindLabel}「${res.entry.name.replace(/\.note$/, '')}」加密存入`);
+    if (state.screen === 'main') render();
+  } catch (e) {
+    showError('剪贴板导入失败: ' + e);
+  }
+}
+
+async function initTrayActionListeners() {
+  try {
+    await listen('tray-quick-note', () => {
+      if (state.screen === 'main') {
+        openNoteModal();
+      } else {
+        state.pendingTrayAction = 'quick-note';
+        showToast('请先解锁保险箱，随后将自动打开新建便签');
+      }
+    });
+    await listen('tray-need-unlock-clipboard', () => {
+      state.pendingTrayAction = 'quick-clipboard';
+      showToast('请先解锁保险箱，解锁后将自动加密存入剪贴板内容');
+    });
+    await listen('vault-clipboard-imported', async (e) => {
+      const res = e && e.payload ? e.payload : null;
+      try {
+        state.entries = await invoke('list_entries');
+        if (state.screen === 'main') render();
+        if (res && res.entry) {
+          showToast(`已将剪贴板内容「${res.entry.name.replace(/\.note$/, '')}」加密存入`);
+        }
+      } catch {}
+    });
+    await listen('tray-clipboard-empty', () => {
+      showToast('当前系统剪贴板中没有可导入的图片或文本');
+    });
+  } catch {}
 }
 
 function computeGridColumnCount() {
@@ -5720,6 +6437,7 @@ function selectSingleEntryByIndex(idx) {
     matchedEl.scrollIntoView({ block: 'nearest' });
   }
   updateCountLabel();
+  updateInspectorPane();
 }
 
 // Keyboard shortcuts
@@ -5754,6 +6472,15 @@ document.addEventListener('keydown', e => {
     e.preventDefault();
     const s = $('.search-input');
     if (s) { s.focus(); s.select(); }
+    return;
+  }
+  // Cmd/Ctrl+I to toggle Finder Inspector pane
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && keyLower === 'i' && state.screen === 'main') {
+    if (inTextField || modalActive) return;
+    e.preventDefault();
+    state.inspectorOpen = !state.inspectorOpen;
+    localStorage.setItem('filelocker_inspector', state.inspectorOpen ? 'true' : 'false');
+    render();
     return;
   }
   // Cmd/Ctrl+A to select all (only when not editing an input or modal)

@@ -15,7 +15,8 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::models::{
-    ActiveEditSession, AuditLogEntry, BackupSyncResult, BackupVerifyResult, CreateVaultResult,
+    ActiveEditSession, AuditLogEntry, BackupSyncResult, BackupVerifyResult,
+    ClipboardImportResult, CreateVaultResult, EntryRevision, OcrReindexResult,
     VaultCleanupResult, VaultEntry, VaultHealthReport, VaultInfo, VaultStorageAnalysis,
     WatchFolderConfigInfo, WatchFolderScanResult,
 };
@@ -179,6 +180,7 @@ fn set_shred_source(enabled: bool, state: State<VaultState>) -> Result<(), Strin
 #[tauri::command]
 fn open_entry_for_edit(id: String, state: State<VaultState>) -> Result<String, String> {
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.record_entry_access(&id);
     v.open_entry_for_edit(&id)
 }
 
@@ -290,6 +292,149 @@ fn rename_entry(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn batch_rename_entries(
+    ids: Vec<String>,
+    mode: String,
+    prefix: String,
+    suffix: String,
+    find_text: String,
+    replace_text: String,
+    start_number: u32,
+    pad_width: u32,
+    ext_case: String,
+    state: State<VaultState>,
+) -> Result<Vec<VaultEntry>, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.batch_rename_entries(
+        &ids,
+        &mode,
+        &prefix,
+        &suffix,
+        &find_text,
+        &replace_text,
+        start_number,
+        pad_width,
+        &ext_case,
+    )
+}
+
+#[tauri::command]
+fn set_entries_starred(
+    ids: Vec<String>,
+    starred: bool,
+    state: State<VaultState>,
+) -> Result<Vec<VaultEntry>, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_entries_starred(&ids, starred)
+}
+
+#[tauri::command]
+fn set_entry_memo(
+    id: String,
+    memo: Option<String>,
+    state: State<VaultState>,
+) -> Result<VaultEntry, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_entry_memo(&id, memo)
+}
+
+#[tauri::command]
+async fn rebuild_search_index(state: State<'_, VaultState>) -> Result<OcrReindexResult, String> {
+    let vm_arc = Arc::clone(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut v = vm_arc.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        v.rebuild_search_index()
+    })
+    .await
+    .map_err(|e| format!("后台索引任务失败: {e}"))?
+}
+
+#[tauri::command]
+fn list_entry_revisions(id: String, state: State<VaultState>) -> Result<Vec<EntryRevision>, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.list_entry_revisions(&id)
+}
+
+#[tauri::command]
+fn restore_entry_revision(
+    id: String,
+    rev_id: String,
+    state: State<VaultState>,
+) -> Result<VaultEntry, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.restore_entry_revision(&id, &rev_id)
+}
+
+#[tauri::command]
+fn delete_entry_revision(
+    id: String,
+    rev_id: String,
+    state: State<VaultState>,
+) -> Result<VaultEntry, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.delete_entry_revision(&id, &rev_id)
+}
+
+#[tauri::command]
+fn extract_archive_member(
+    id: String,
+    member_path: String,
+    dest_path: String,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.extract_archive_member_to_path(&id, &member_path, &dest_path)
+}
+
+#[tauri::command]
+fn export_image_with_watermark(
+    id: String,
+    dest_path: String,
+    text: String,
+    color_mode: String,
+    opacity: f64,
+    tiled: bool,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_image_with_watermark(&id, &dest_path, &text, &color_mode, opacity, tiled)
+}
+
+#[tauri::command]
+fn export_images_as_pdf(
+    ids: Vec<String>,
+    dest_path: String,
+    watermark_text: Option<String>,
+    color_mode: String,
+    opacity: f64,
+    tiled_watermark: bool,
+    merge_two_per_page: bool,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_images_as_pdf(
+        &ids,
+        &dest_path,
+        watermark_text,
+        &color_mode,
+        opacity,
+        tiled_watermark,
+        merge_two_per_page,
+    )
+}
+
+#[tauri::command]
+fn import_from_clipboard(
+    parent_id: Option<String>,
+    state: State<VaultState>,
+) -> Result<ClipboardImportResult, String> {
+    let (img, txt) = read_system_clipboard_payload()?;
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.import_clipboard_payload(img, txt, parent_id)
+}
+
+#[tauri::command]
 fn add_files(
     paths: Vec<String>,
     parent_id: Option<String>,
@@ -351,8 +496,10 @@ fn read_entry_preview(
     preview_state: State<PreviewServerState>,
 ) -> Result<models::EntryPreviewData, String> {
     let mut data = {
-        let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-        v.read_entry_preview_with_options(&id, true)?
+        let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+        let d = v.read_entry_preview_with_options(&id, true)?;
+        v.record_entry_access(&id);
+        d
     };
     if data.data_base64.is_none() && matches!(data.kind.as_str(), "video" | "audio" | "pdf") {
         let mut ps = preview_state
@@ -551,13 +698,15 @@ fn clear_audit_logs(state: State<VaultState>) -> Result<(), String> {
 
 #[tauri::command]
 fn open_entry(id: String, state: State<VaultState>) -> Result<(), String> {
-    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.record_entry_access(&id);
     v.open_entry(&id)
 }
 
 #[tauri::command]
 fn export_entry(id: String, target_path: String, state: State<VaultState>) -> Result<(), String> {
-    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.record_entry_access(&id);
     v.export_entry(&id, &target_path)
 }
 
@@ -646,8 +795,10 @@ fn save_note(
 
 #[tauri::command]
 fn read_note(id: String, state: State<VaultState>) -> Result<String, String> {
-    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.read_note(&id)
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    let res = v.read_note(&id)?;
+    v.record_entry_access(&id);
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1116,6 +1267,106 @@ pb.setStringForType($(""), $("org.nspasteboard.AutoGeneratedType"));
     Ok(())
 }
 
+/// 读取系统剪贴板中的图片字节或纯文本（macOS 支持 PNG 与截图默认的 TIFF 自动转码，0 临时磁盘写入）
+fn read_system_clipboard_payload() -> Result<(Option<Vec<u8>>, Option<String>), String> {
+    #[cfg(target_os = "macos")]
+    #[allow(unexpected_cfgs)]
+    {
+        use objc::{msg_send, sel, sel_impl};
+        let cls_pb = objc::runtime::Class::get("NSPasteboard")
+            .ok_or_else(|| "无法访问系统剪贴板服务".to_string())?;
+        let cls_str = objc::runtime::Class::get("NSString").unwrap();
+        let pb: *mut objc::runtime::Object = unsafe { msg_send![cls_pb, generalPasteboard] };
+        if pb.is_null() {
+            return Err("无法获取剪贴板实例".into());
+        }
+
+        let make_nsstring = |s: &str| -> *mut objc::runtime::Object {
+            unsafe {
+                let obj: *mut objc::runtime::Object = msg_send![cls_str, alloc];
+                msg_send![
+                    obj,
+                    initWithBytes: s.as_bytes().as_ptr()
+                    length: s.len()
+                    encoding: 4usize
+                ]
+            }
+        };
+
+        let read_pasteboard_data = |uti: &str| -> Option<Vec<u8>> {
+            unsafe {
+                let ns_uti = make_nsstring(uti);
+                if ns_uti.is_null() {
+                    return None;
+                }
+                let data_obj: *mut objc::runtime::Object = msg_send![pb, dataForType: ns_uti];
+                let _: () = msg_send![ns_uti, release];
+                if data_obj.is_null() {
+                    return None;
+                }
+                let len: usize = msg_send![data_obj, length];
+                let ptr: *const u8 = msg_send![data_obj, bytes];
+                if len == 0 || ptr.is_null() {
+                    return None;
+                }
+                Some(std::slice::from_raw_parts(ptr, len).to_vec())
+            }
+        };
+
+        if let Some(png_bytes) = read_pasteboard_data("public.png") {
+            return Ok((Some(png_bytes), None));
+        }
+        if let Some(tiff_bytes) = read_pasteboard_data("public.tiff") {
+            if let Some(jpeg_bytes) = crate::media::transcode_image_to_jpeg(&tiff_bytes, 4096) {
+                return Ok((Some(jpeg_bytes), None));
+            }
+        }
+        unsafe {
+            let ns_text_uti = make_nsstring("public.utf8-plain-text");
+            if !ns_text_uti.is_null() {
+                let s_obj: *mut objc::runtime::Object = msg_send![pb, stringForType: ns_text_uti];
+                let _: () = msg_send![ns_text_uti, release];
+                if !s_obj.is_null() {
+                    let cstr: *const libc::c_char = msg_send![s_obj, UTF8String];
+                    if !cstr.is_null() {
+                        let s = std::ffi::CStr::from_ptr(cstr).to_string_lossy().to_string();
+                        if !s.trim().is_empty() {
+                            return Ok((None, Some(s)));
+                        }
+                    }
+                }
+            }
+        }
+        return Err("剪贴板中暂无可加密存入的图片或文本".into());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(txt) = windows_clipboard::get_text() {
+                if !txt.trim().is_empty() {
+                    return Ok((None, Some(txt)));
+                }
+            }
+            return Err("当前剪贴板中没有文本内容".into());
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            if let Ok(out) = std::process::Command::new("xclip")
+                .args(["-o", "-selection", "clipboard"])
+                .output()
+            {
+                let s = String::from_utf8_lossy(&out.stdout).to_string();
+                if !s.trim().is_empty() {
+                    return Ok((None, Some(s)));
+                }
+            }
+            Err("当前剪贴板中没有可导入的文本或图片".into())
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_clipboard {
     use std::ffi::c_void;
@@ -1226,6 +1477,30 @@ mod windows_clipboard {
             }
         }
     }
+
+    pub fn get_text() -> Option<String> {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return None;
+            }
+            let mut result = None;
+            let h_data = GetClipboardData(CF_UNICODETEXT);
+            if !h_data.is_null() {
+                let ptr = GlobalLock(h_data) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0;
+                    while *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    result = Some(String::from_utf16_lossy(slice));
+                    GlobalUnlock(h_data);
+                }
+            }
+            CloseClipboard();
+            result
+        }
+    }
 }
 
 /// Windows 命名互斥量单实例保护守卫
@@ -1334,6 +1609,9 @@ pub fn run() {
             // 系统托盘常驻与菜单初始化
             let tray_menu = tauri::menu::MenuBuilder::new(app)
                 .text("show", "打开 FileLocker")
+                .text("quick_clipboard", "将剪贴板内容加密存入")
+                .text("quick_note", "快速新建机密便签…")
+                .separator()
                 .text("lock_all", "🔒 立即锁定保险箱")
                 .text("boss_lock", "⚡ 紧急防窥锁屏 (Boss Key)")
                 .separator()
@@ -1352,6 +1630,48 @@ pub fn run() {
                                 let _ = w.show();
                                 let _ = w.unminimize();
                                 let _ = w.set_focus();
+                            }
+                        }
+                        "quick_note" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.unminimize();
+                                let _ = w.set_focus();
+                            }
+                            let _ = app.emit("tray-quick-note", ());
+                        }
+                        "quick_clipboard" => {
+                            let is_unlocked_now = {
+                                let state = app.state::<VaultState>();
+                                state.lock().map(|v| v.is_unlocked).unwrap_or(false)
+                            };
+                            if !is_unlocked_now {
+                                if let Some(w) = app.get_webview_window("main") {
+                                    let _ = w.show();
+                                    let _ = w.unminimize();
+                                    let _ = w.set_focus();
+                                }
+                                let _ = app.emit("tray-need-unlock-clipboard", ());
+                                return;
+                            }
+                            if let Ok((img, txt)) = read_system_clipboard_payload() {
+                                let res = {
+                                    let state = app.state::<VaultState>();
+                                    let imported = match state.lock() {
+                                        Ok(mut v) => v.import_clipboard_payload(img, txt, None).ok(),
+                                        Err(_) => None,
+                                    };
+                                    imported
+                                };
+                                if let Some(imported) = res {
+                                    let _ = app.emit("vault-clipboard-imported", &imported);
+                                }
+                            } else {
+                                if let Some(w) = app.get_webview_window("main") {
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                                let _ = app.emit("tray-clipboard-empty", ());
                             }
                         }
                         "lock_all" => {
@@ -1549,6 +1869,17 @@ pub fn run() {
             unlock_with_keychain,
             list_entries,
             rename_entry,
+            batch_rename_entries,
+            set_entries_starred,
+            set_entry_memo,
+            rebuild_search_index,
+            list_entry_revisions,
+            restore_entry_revision,
+            delete_entry_revision,
+            extract_archive_member,
+            export_image_with_watermark,
+            export_images_as_pdf,
+            import_from_clipboard,
             add_files,
             create_virtual_folder,
             move_entries_to_folder,

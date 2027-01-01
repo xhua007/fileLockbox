@@ -1683,6 +1683,121 @@
   }
   .crumb-sep { color: var(--text-secondary); opacity: 0.5; font-size: 11px; }
 
+  /* 右侧 Finder 详情检查器与辅助表格样式 */
+  .workspace-body {
+    flex: 1;
+    display: flex;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .workspace-body .list-container {
+    flex: 1;
+    min-width: 0;
+  }
+  .inspector-pane {
+    width: 280px;
+    flex-shrink: 0;
+    border-left: 0.5px solid var(--border);
+    background: var(--bg-secondary);
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    padding: 14px 16px;
+    gap: 10px;
+  }
+  .inspector-thumb {
+    width: 100%;
+    height: 128px;
+    border-radius: 10px;
+    background: var(--bg);
+    border: 0.5px solid var(--border-light);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+  .inspector-thumb img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+  .inspector-kv {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    padding: 4px 0;
+    border-bottom: 0.5px solid var(--border-light);
+    gap: 8px;
+  }
+  .inspector-kv-label { color: var(--text-secondary); flex-shrink: 0; }
+  .inspector-kv-val {
+    color: var(--text);
+    text-align: right;
+    word-break: break-all;
+    font-variant-numeric: tabular-nums;
+  }
+  .star-pill {
+    display: inline-flex;
+    align-items: center;
+    color: #FF9F0A;
+    flex-shrink: 0;
+  }
+  .grid-star-badge {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: #FFD60A;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .grid-video-badge {
+    position: absolute;
+    bottom: 7px;
+    left: 7px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.52);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    color: #fff;
+    font-size: 10.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .archive-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+  }
+  .archive-table th, .archive-table td {
+    padding: 7px 10px;
+    border-bottom: 0.5px solid var(--border-light);
+    text-align: left;
+  }
+  .archive-table th {
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: var(--bg-secondary);
+    position: sticky;
+    top: 0;
+  }
+  .search-snippet {
+    font-size: 11px;
+    color: var(--primary);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   /* 相册网格视图（Apple Photos / Finder 质感卡片） */
   .grid-container {
     display: grid;
@@ -2255,13 +2370,18 @@
   <div class="context-menu-item" data-action="edit">原地编辑（自动同步）</div>
   <div class="context-menu-item" data-action="open">在系统应用中打开…</div>
   <div class="context-menu-sep"></div>
+  <div class="context-menu-item" data-action="star">星标收藏</div>
+  <div class="context-menu-item" data-action="inspector">简介与备注 (⌘I)</div>
   <div class="context-menu-item" data-action="rename">重命名…</div>
   <div class="context-menu-item" data-action="move">移动到文件夹…</div>
   <div class="context-menu-item" data-action="cross-move">迁移到其他保险箱…</div>
   <div class="context-menu-item" data-action="strip-exif">抹除 EXIF 隐私</div>
   <div class="context-menu-item" data-action="tags">编辑标签…</div>
+  <div class="context-menu-item" data-action="revisions">历史版本快照…</div>
   <div class="context-menu-item" data-action="expiration">设置限时自毁…</div>
   <div class="context-menu-sep"></div>
+  <div class="context-menu-item" data-action="watermark">加水印安全导出…</div>
+  <div class="context-menu-item" data-action="export-pdf">合成为 PDF 导出…</div>
   <div class="context-menu-item" data-action="export-pack">打包为 .flock 分享包…</div>
   <div class="context-menu-item" data-action="export">导出…</div>
   <div class="context-menu-item" data-action="restore">还原到原位置</div>
@@ -2303,6 +2423,7 @@
   <div class="menu-sep"></div>
   <div class="dropdown-item" data-action="health-check">完整性体检与清理…</div>
   <div class="dropdown-item" data-action="storage-analysis">空间分析与去重清理…</div>
+  <div class="dropdown-item" data-action="rebuild-ocr">构建全文与 OCR 检索索引…</div>
   <div class="dropdown-item" data-action="zk-backup">密文增量备份…</div>
   <div class="dropdown-item" data-action="watch-folder">安全投递箱（热文件夹）…</div>
   <div class="dropdown-item" data-action="audit-logs">安全审计日志…</div>
@@ -2318,6 +2439,7 @@
   <div class="dropdown-item" data-action="add-files">添加文件…</div>
   <div class="dropdown-item" data-action="add-folders">添加文件夹（展开目录树）…</div>
   <div class="dropdown-item" data-action="add-note">新建机密便签 / 卡片…</div>
+  <div class="dropdown-item" data-action="paste-clipboard">从剪贴板加密存入</div>
   <div class="menu-sep"></div>
   <div class="dropdown-item" data-action="import-pack">打开 / 导入 .flock 加密包…</div>
 </div>

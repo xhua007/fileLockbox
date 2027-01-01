@@ -1168,7 +1168,152 @@ async function runTests() {
     console.log('✅ Test 8: Finder快捷键、批量标签/自毁、压缩统计、备份完整性校验及安全投递箱 UI 全部正常');
   }
 
-  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (8/8 组场景)！');
+  // ---- Test 9: 全文OCR搜索、星标/最近、Cmd+I详情备注、批量重命名、水印/PDF、视频缩略图、ZIP预览、版本快照、剪贴板入库 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    s.currentFolderId = null;
+
+    h.setEntries([
+      { id: 'img1', name: 'id_front.jpg', kind: 'file', size: 2048, cipher_path: 'i1.bin', added_at: 100, last_accessed_at: 500, is_starred: true, memo: '身份证正面', indexed_text: '居民身份证 签发机关 北京市公安局', revisions: [{ rev_id: 'r1', cipher_path: 'rev1.bin', size: 1800, saved_at: 90, note: '旧版' }], is_deleted: false, tags: [] },
+      { id: 'img2', name: 'id_back.jpg', kind: 'file', size: 2048, cipher_path: 'i2.bin', added_at: 101, last_accessed_at: 200, is_starred: false, memo: null, indexed_text: null, revisions: [], is_deleted: false, tags: [] },
+      { id: 'vid1', name: 'clip.mp4', kind: 'file', size: 4096, cipher_path: 'v1.bin', added_at: 102, last_accessed_at: 900, is_starred: false, memo: null, indexed_text: null, revisions: [], is_deleted: false, tags: [] },
+      { id: 'zip1', name: 'docs.zip', kind: 'file', size: 1024, cipher_path: 'z1.bin', added_at: 103, last_accessed_at: 100, is_starred: false, memo: null, indexed_text: null, revisions: [], is_deleted: false, tags: [] },
+    ]);
+
+    h.setInvokeHandler(async (cmd, args) => {
+      if (cmd === 'read_entry_thumbnail') return 'data:image/jpeg;base64,FAKE_VIDEO_THUMB';
+      if (cmd === 'set_entry_memo') return s.entries[0];
+      if (cmd === 'set_entries_starred') return [s.entries[1]];
+      if (cmd === 'batch_rename_entries') return s.entries;
+      if (cmd === 'pick_save_path') return '/tmp/exported_output';
+      if (cmd === 'export_image_with_watermark') return null;
+      if (cmd === 'export_images_as_pdf') return null;
+      if (cmd === 'extract_archive_member') return null;
+      if (cmd === 'list_entry_revisions') return s.entries[0].revisions;
+      if (cmd === 'restore_entry_revision') return s.entries[0];
+      if (cmd === 'rebuild_search_index') return { processed: 3, updated: 2, skipped: 1 };
+      if (cmd === 'import_from_clipboard') return { kind: 'note', entry: { id: 'clip_note', name: '剪贴板速记.note', kind: 'note', size: 32, cipher_path: 'cn.bin', added_at: 2000, is_deleted: false, tags: ['剪贴板'] } };
+      if (cmd === 'read_entry_preview' && args.id === 'zip1') {
+        return {
+          id: 'zip1',
+          name: 'docs.zip',
+          kind: 'archive',
+          mime_type: 'application/zip',
+          size: 1024,
+          archive_entries: [
+            { path: 'contract/', name: 'contract', size: 0, compressed_size: 0, is_dir: true, modified: '2027-01-01 10:00' },
+            { path: 'contract/nda.pdf', name: 'nda.pdf', size: 500, compressed_size: 250, is_dir: false, modified: '2027-01-01 10:00' }
+          ]
+        };
+      }
+      return undefined;
+    });
+
+    h.sandbox.render();
+    h.flushTimers();
+
+    // 1. 全文 & OCR 搜索命中文案展示 (.search-snippet)
+    s.searchQuery = '公安局';
+    h.sandbox.applyFilterAndSort();
+    assert.strictEqual(s.filteredEntries.length, 1);
+    assert.strictEqual(s.filteredEntries[0].id, 'img1', '搜索应通过 OCR indexed_text 命中 img1');
+    h.sandbox.renderListInto(h.doc.querySelector('#listContainer'));
+    assert(h.doc.querySelector('.search-snippet').textContent.includes('公安局'), '列表行应展示匹配正文摘要');
+    s.searchQuery = '';
+
+    // 2. 侧边栏星标收藏与最近访问筛选
+    h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="starred"]').click();
+    assert.strictEqual(s.filterType, 'starred');
+    assert.strictEqual(s.filteredEntries.length, 1, '星标收藏视图仅显示已星标条目');
+
+    h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="recents"]').click();
+    assert.strictEqual(s.filterType, 'recents');
+    assert.strictEqual(s.filteredEntries[0].id, 'vid1', '最近访问应按 last_accessed_at 倒序排列');
+    h.doc.querySelector('#sidebar .sidebar-item[data-filter-type="all"]').click();
+
+    // 3. Cmd+I 详情面板与备注保存
+    s.selectedIds.add('img1');
+    h.doc.dispatchEvent({ type: 'keydown', key: 'i', metaKey: true, target: h.doc.body, preventDefault() {} });
+    assert.strictEqual(s.inspectorOpen, true, 'Cmd+I 应展开右侧详情检查器');
+    const memoInput = h.doc.querySelector('#inspectorMemoInput');
+    assert(memoInput && memoInput.value === '身份证正面', '详情面板应回显条目备注');
+    memoInput.value = '更新后的身份证备注';
+    h.doc.querySelector('#saveMemoBtn').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'set_entry_memo' && c.args.memo === '更新后的身份证备注'), '点击保存备注应调用 set_entry_memo');
+
+    // 4. 网格视图视频缩略图与视频角标
+    s.viewMode = 'grid';
+    h.sandbox.render();
+    h.flushTimers();
+    h.mockIntersectionObservers.forEach(obs => obs.triggerAll());
+    await new Promise(r => setTimeout(r, 25));
+    assert(h.doc.querySelector('.grid-video-badge'), '视频卡片在相册网格中应渲染视频标识并拉取缩略图');
+    assert(h.ipcCalls.some(c => c.cmd === 'read_entry_thumbnail' && c.args.id === 'vid1'), '应拉取视频首帧缩略图');
+
+    // 5. 多选批量重命名 + 水印导出 + 合成 PDF
+    s.multiSelectMode = true;
+    s.selectedIds.clear();
+    s.selectedIds.add('img1');
+    s.selectedIds.add('img2');
+    h.sandbox.render();
+    const actBtns = h.doc.querySelectorAll('.action-bar button');
+    const renameBatchBtn = actBtns.find(b => b.textContent.includes('批量重命名'));
+    const pdfBtn = actBtns.find(b => b.textContent.includes('合成 PDF'));
+    assert(renameBatchBtn && pdfBtn, '选中多张图片时操作栏应显示「批量重命名…」和「合成 PDF…」');
+
+    renameBatchBtn.click();
+    h.doc.querySelector('#applyBatchRenameBtn').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'batch_rename_entries'), '批量重命名确认后应调用 batch_rename_entries');
+
+    pdfBtn.click();
+    h.doc.querySelector('#pdfWatermarkInput').value = '仅供办理租房';
+    h.doc.querySelector('#confirmPdfExportBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    const pdfCall = h.ipcCalls.find(c => c.cmd === 'export_images_as_pdf');
+    assert(pdfCall && pdfCall.args.ids.length === 2 && pdfCall.args.watermarkText === '仅供办理租房', '多图合成 PDF 应带上水印与所选图片 ID');
+
+    h.sandbox.showWatermarkExportModal(s.entries[0]);
+    h.doc.querySelector('#confirmWatermarkExportBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'export_image_with_watermark' && c.args.id === 'img1'), '单图水印导出应调用 export_image_with_watermark');
+
+    // 6. .zip 压缩包目录树内存预览与单文件按需提取
+    await h.sandbox.previewOrOpenEntry(s.entries[3]);
+    h.flushTimers();
+    const tblText = h.doc.querySelector('#modalOverlay .archive-table').textContent;
+    assert(tblText.includes('contract/nda.pdf'), 'ZIP 预览应展示内部目录树与文件');
+    const extractBtn = h.doc.querySelectorAll('#modalOverlay button').find(b => b.textContent === '提取…');
+    extractBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'extract_archive_member' && c.args.memberPath === 'contract/nda.pdf'), '点击提取应调用 extract_archive_member');
+    h.sandbox.closeModal();
+
+    // 7. 历史版本快照恢复
+    await h.sandbox.showRevisionsModal(s.entries[0]);
+    const revRestoreBtn = h.doc.querySelectorAll('#modalOverlay button').find(b => b.textContent === '恢复此版');
+    assert(revRestoreBtn, '历史版本弹窗应显示恢复按钮');
+    revRestoreBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+    assert(h.ipcCalls.some(c => c.cmd === 'restore_entry_revision' && c.args.revId === 'r1'), '点击恢复应调用 restore_entry_revision');
+
+    // 8. 构建全文/OCR 索引 + 剪贴板导入
+    await h.sandbox.rebuildSearchIndexAction();
+    assert(h.doc.querySelector('#modalOverlay').textContent.includes('新增可用文本/OCR 索引 2 项'), 'OCR 重建索引弹窗应显示统计结果');
+    h.sandbox.closeModal();
+
+    await h.sandbox.importFromClipboardAction();
+    assert(h.ipcCalls.some(c => c.cmd === 'import_from_clipboard'), '剪贴板导入应调用 import_from_clipboard');
+
+    console.log('✅ Test 9: OCR全文搜索、星标/最近、详情备注面板、批量重命名、水印PDF、视频缩略图、ZIP目录预览、版本快照与剪贴板导入全部通过');
+  }
+
+  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (9/9 组场景)！');
 }
 
 runTests().catch(err => {
