@@ -1706,7 +1706,67 @@ async function runTests() {
     console.log('✅ Test 11: TOTP动态口令、快速取用浮窗、口令安全体检、到期提醒、证件A4拼图与PDF水印、自解密HTML及Shamir分片恢复全部通过');
   }
 
-  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (11/11 组场景)！');
+  // ---- Test 12: 响应式顶栏溢出收纳 (#moreToolsBtn) 与搜索胶囊展开行为 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+    h.setEntries([
+      { id: 'f1', name: '合同协议.pdf', kind: 'file', size: 1024, cipher_path: 'c.enc', added_at: 1700000001000, parent_id: null, is_deleted: false, tags: [] }
+    ]);
+    h.sandbox.render();
+    h.flushTimers();
+
+    // 1. 精简搜索框占位符防止截断 + 响应式 CSS 断点与底部批量操作栏防换行裁切验证
+    const searchInput = h.doc.querySelector('#searchBox .search-input');
+    const searchBox = h.doc.querySelector('#searchBox');
+    const topbar = h.doc.querySelector('.topbar');
+    assert.strictEqual(searchInput.placeholder, '搜索文件…', '搜索框占位符应保持精简文案防止窄栏截断');
+    assert(htmlSource.includes('@media (max-width: 1060px)') && htmlSource.includes('@media (max-width: 900px)') && htmlSource.includes('.icon-btn.toolbar-more-btn { display: none; }'), 'index.html 应包含响应式顶栏断点及高优先级隐藏规则');
+    assert(htmlSource.includes('.action-bar-count') && htmlSource.includes('white-space: nowrap') && htmlSource.includes('.action-bar-actions') && htmlSource.includes('flex-wrap: wrap'), '底部多选操作栏应防止计数竖排折行并支持按钮优雅折行');
+
+    // 2. 点击搜索按钮 / Cmd+F 展开搜索胶囊，输入有值时保持 has-value，清空失焦后收拢
+    h.doc.querySelector('#searchToggleBtn').click();
+    assert(searchBox.classList.contains('expanded') && topbar.classList.contains('search-focused'), '点击搜索图标应展开搜索胶囊');
+    searchInput.value = '合同';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    assert(searchBox.classList.contains('has-value'), '输入关键字后应标记 has-value');
+    searchInput.value = '';
+    searchInput.dispatchEvent({ type: 'input', target: searchInput });
+    searchInput.dispatchEvent({ type: 'blur', target: searchInput });
+    assert(!searchBox.classList.contains('expanded') && !searchBox.classList.contains('has-value'), '空搜索框失焦后应自动收起');
+
+    // Cmd+F 展开搜索胶囊
+    h.doc.dispatchEvent({ type: 'keydown', key: 'f', metaKey: true, target: h.doc.body, preventDefault() {} });
+    assert(searchBox.classList.contains('expanded'), 'Cmd+F 应同步展开搜索框');
+
+    // 3. 溢出菜单 (#moreToolsBtn -> #moreToolsMenu) 正常展开并联动状态，且底部多选栏独立包裹计数防竖排折行
+    const moreBtn = h.doc.querySelector('#moreToolsBtn');
+    const moreMenu = h.doc.querySelector('#moreToolsMenu');
+    assert(moreBtn && moreMenu, '顶栏应包含溢出菜单按钮与浮层');
+    assert.strictEqual(h.doc.querySelectorAll('.topbar .toolbar-overflow-item').length, 5, '5 个低频辅助按钮应挂载 .toolbar-overflow-item 供窄屏折叠');
+    moreBtn.click();
+    assert(moreMenu.classList.contains('visible'), '点击更多按钮应打开溢出工具菜单');
+    const menuItems = moreMenu.querySelectorAll('.dropdown-item');
+    assert.strictEqual(menuItems.length, 6, '溢出工具菜单应提供 6 项完整折叠入口');
+    menuItems[1].click(); // 多选批量管理
+    h.flushTimers();
+    assert.strictEqual(s.multiSelectMode, true, '从溢出菜单切换多选应生效');
+    assert(h.doc.querySelector('#moreToolsBtn').classList.contains('active'), '任一折叠状态开启时更多按钮应保持高亮指示');
+
+    s.selectedIds.add('f1');
+    h.sandbox.render();
+    h.flushTimers();
+    const actCountEl = h.doc.querySelector('.action-bar .action-bar-count');
+    const actBtnsWrap = h.doc.querySelector('.action-bar .action-bar-actions');
+    assert(actCountEl && actCountEl.textContent === '已选 1 项' && actBtnsWrap, '多选操作栏应独立包装计数标签与自适应折行按钮区');
+
+    console.log('✅ Test 12: 响应式顶栏溢出收纳菜单、搜索胶囊展开/收起及窄屏占位防截断校验全部通过');
+  }
+
+  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (12/12 组场景)！');
 }
 
 runTests().catch(err => {

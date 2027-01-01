@@ -147,7 +147,8 @@ const SF_ICON_PATHS = {
   command: '<path d="M8 8V6a2 2 0 1 0-2 2h12a2 2 0 1 0-2-2v12a2 2 0 1 0 2-2H6a2 2 0 1 0 2 2V8z"/>',
   redact: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.4"/><path d="M8.5 9.5h3v3h-3zM12.5 9.5h3v3h-3zM8.5 13.5h3v2.5h-3z"/>',
   'chevron-right': '<path d="M9.5 6.5l5.5 5.5-5.5 5.5"/>',
-  bell: '<path d="M6.2 14.5v-3.8a5.8 5.8 0 0 1 11.6 0v3.8l1.6 2.5H4.6l1.6-2.5z"/><path d="M10 19.2a2.2 2.2 0 0 0 4 0"/>'
+  bell: '<path d="M6.2 14.5v-3.8a5.8 5.8 0 0 1 11.6 0v3.8l1.6 2.5H4.6l1.6-2.5z"/><path d="M10 19.2a2.2 2.2 0 0 0 4 0"/>',
+  ellipsis: '<circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none"/>'
 };
 
 const I18N_EN = {
@@ -175,6 +176,8 @@ const I18N_EN = {
   '添加': 'Add',
   '锁定': 'Lock',
   '清空回收站': 'Empty Trash',
+  '搜索文件…': 'Search…',
+  '搜索文件或正文…': 'Search files or text…',
   '搜索文件名、正文或 OCR 文字…': 'Search files, text, or OCR…',
   'AES-256-GCM 本地离线加密': 'AES-256-GCM Local Offline Encryption',
   '解锁': 'Unlock',
@@ -1562,12 +1565,44 @@ function renderMain() {
   const left = el('div', { class: 'topbar-left', 'data-tauri-drag-region': '' }, leftChildren);
 
   const searchInput = el('input', {
-    type: 'text', class: 'search-input',
-    placeholder: t('搜索文件名、正文或 OCR 文字…'), value: state.searchQuery
+    type: 'text',
+    class: 'search-input',
+    title: '搜索文件名、正文、备注或 OCR 文字 (⌘F)',
+    placeholder: t('搜索文件…'),
+    value: state.searchQuery
   });
+  const searchBoxEl = el('div', {
+    id: 'searchBox',
+    class: 'search-box' + (state.searchQuery.trim() ? ' has-value expanded' : '')
+  });
+  const searchIconBtn = el('button', {
+    id: 'searchToggleBtn',
+    class: 'search-icon-btn',
+    title: '搜索文件或正文 (⌘F)',
+    html: sfIcon('search', 14, 1.9),
+    onclick: () => {
+      searchBoxEl.classList.add('expanded');
+      topbar.classList.add('search-focused');
+      searchInput.focus();
+    }
+  });
+  searchBoxEl.append(searchIconBtn, searchInput);
+
+  searchInput.addEventListener('focus', () => {
+    searchBoxEl.classList.add('expanded');
+    topbar.classList.add('search-focused');
+  });
+  searchInput.addEventListener('blur', () => {
+    if (!searchInput.value.trim()) {
+      searchBoxEl.classList.remove('expanded', 'has-value');
+    }
+    topbar.classList.remove('search-focused');
+  });
+
   let searchTimer = null;
   searchInput.addEventListener('input', e => {
     state.searchQuery = e.target.value;
+    searchBoxEl.classList.toggle('has-value', !!state.searchQuery.trim());
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       const list = $('#listContainer');
@@ -1584,10 +1619,7 @@ function renderMain() {
   const spacer = el('div', { class: 'topbar-spacer', 'data-tauri-drag-region': '' });
 
   const rightItems = [
-    el('div', { class: 'search-box' }, [
-      el('span', { class: 'search-icon', html: sfIcon('search', 14, 1.9) }),
-      searchInput
-    ]),
+    searchBoxEl,
     el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' })
   ];
   const sortLabelMap = { category: '分类', time: '时间', size: '大小' };
@@ -1619,12 +1651,12 @@ function renderMain() {
       el('span', { html: sfIcon('arrow-up-down', 14, 1.85), style: 'display:inline-flex;' }),
       el('span', { class: 'arrow', html: CHEVRON_DOWN_SVG })
     ]);
-    rightItems.push(sortBtn, el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }));
+    rightItems.push(sortBtn, el('div', { class: 'toolbar-sep toolbar-overflow-sep', 'aria-hidden': 'true' }));
   }
 
   if (!isTrash) {
     rightItems.push(el('button', {
-      class: 'icon-btn',
+      class: 'icon-btn toolbar-overflow-item',
       title: '在当前目录下新建加密虚拟文件夹',
       html: sfIcon('folder-plus', 16, 1.8),
       onclick: () => showCreateFolderModal()
@@ -1639,25 +1671,25 @@ function renderMain() {
       el('span', {}, t('添加')),
       el('span', { class: 'arrow', html: CHEVRON_DOWN_SVG })
     ]));
-    rightItems.push(el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }));
+    rightItems.push(el('div', { class: 'toolbar-sep toolbar-overflow-sep', 'aria-hidden': 'true' }));
   } else if (trashCount > 0) {
     rightItems.push(el('button', {
       class: 'btn btn-outline toolbar-danger-btn',
       onclick: emptyTrashAction
     }, t('清空回收站')));
-    rightItems.push(el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }));
+    rightItems.push(el('div', { class: 'toolbar-sep toolbar-overflow-sep', 'aria-hidden': 'true' }));
   }
 
   const cmdPaletteBtn = el('button', {
     id: 'cmdPaletteBtn',
-    class: 'icon-btn',
+    class: 'icon-btn toolbar-overflow-item',
     title: t('快速指令面板 (⌘K)'),
     html: sfIcon('command', 16, 1.8),
     onclick: () => showCommandPalette()
   });
 
   const multiBtn = el('button', {
-    class: 'icon-btn' + (state.multiSelectMode ? ' active' : ''),
+    class: 'icon-btn toolbar-overflow-item' + (state.multiSelectMode ? ' active' : ''),
     title: '多选',
     html: sfIcon('check-circle', 16, 1.8),
     onclick: () => {
@@ -1668,7 +1700,7 @@ function renderMain() {
   });
   const webdavBtn = el('button', {
     id: 'webdavBtn',
-    class: 'icon-btn' + (state.webdavRunning ? ' active' : ''),
+    class: 'icon-btn toolbar-overflow-item' + (state.webdavRunning ? ' active' : ''),
     title: state.webdavRunning ? '本地 WebDAV 虚拟盘运行中（点击管理/挂载）' : '本地 WebDAV 虚拟盘挂载',
     style: state.webdavRunning ? 'color: #34c759;' : '',
     html: sfIcon('drive', 16, 1.8),
@@ -1676,7 +1708,7 @@ function renderMain() {
   });
   const inspectorBtn = el('button', {
     id: 'inspectorBtn',
-    class: 'icon-btn' + (state.inspectorOpen ? ' active' : ''),
+    class: 'icon-btn toolbar-overflow-item' + (state.inspectorOpen ? ' active' : ''),
     title: '显示/隐藏详情与备注面板 (⌘I)',
     html: sfIcon('info', 16, 1.8),
     onclick: () => {
@@ -1684,6 +1716,14 @@ function renderMain() {
       localStorage.setItem('filelocker_inspector', state.inspectorOpen ? 'true' : 'false');
       render();
     }
+  });
+  const moreToolsActive = state.multiSelectMode || state.inspectorOpen || state.webdavRunning;
+  const moreToolsBtn = el('button', {
+    id: 'moreToolsBtn',
+    class: 'icon-btn toolbar-more-btn' + (moreToolsActive ? ' active' : ''),
+    title: '更多工具与视图选项',
+    html: sfIcon('ellipsis', 16, 2),
+    onclick: e => toggleMoreToolsMenu(e)
   });
   const gearBtn = el('button', {
     id: 'gearBtn',
@@ -1716,6 +1756,7 @@ function renderMain() {
     multiBtn,
     inspectorBtn,
     webdavBtn,
+    moreToolsBtn,
     gearBtn,
     el('div', { class: 'toolbar-sep', 'aria-hidden': 'true' }),
     lockSplit
@@ -1731,21 +1772,20 @@ function renderMain() {
   });
   if (isTrash) {
     actionBar.append(
-      el('span', {}, `已选 ${selectedCount} 项`),
-      el('div', { class: 'action-bar-spacer' }),
-      el('button', { class: 'btn btn-secondary', onclick: restoreSelectedFromTrash }, '还原选中项'),
-      el('button', { class: 'btn btn-danger', onclick: permanentlyDeleteSelected }, '彻底粉碎'),
-      el('button', {
-        class: 'btn btn-ghost',
-        onclick: () => { state.selectedIds.clear(); render(); }
-      }, '取消选择')
+      el('span', { class: 'action-bar-count' }, `已选 ${selectedCount} 项`),
+      el('div', { class: 'action-bar-actions' }, [
+        el('button', { class: 'btn btn-secondary', onclick: restoreSelectedFromTrash }, '还原选中项'),
+        el('button', { class: 'btn btn-danger', onclick: permanentlyDeleteSelected }, '彻底粉碎'),
+        el('button', {
+          class: 'btn btn-ghost',
+          onclick: () => { state.selectedIds.clear(); render(); }
+        }, '取消选择')
+      ])
     );
   } else {
     const selectedEntries = state.entries.filter(e => state.selectedIds.has(e.id));
     const selectedImageIds = selectedEntries.filter(isSupportedImageEntry).map(e => e.id);
-    const actionNodes = [
-      el('span', {}, `已选 ${selectedCount} 项`),
-      el('div', { class: 'action-bar-spacer' }),
+    const actionButtons = [
       el('button', {
         class: 'btn btn-outline',
         onclick: () => toggleStarEntries(Array.from(state.selectedIds))
@@ -1772,19 +1812,19 @@ function renderMain() {
       }, '设自毁…')
     ];
     if (selectedImageIds.length > 0) {
-      actionNodes.push(el('button', {
+      actionButtons.push(el('button', {
         class: 'btn btn-outline',
         onclick: () => showBatchPdfExportModal(selectedImageIds)
       }, '合成 PDF…'));
       if (selectedImageIds.length <= 2) {
-        actionNodes.push(el('button', {
+        actionButtons.push(el('button', {
           id: 'idCollageActionBtn',
           class: 'btn btn-outline',
           onclick: () => showIdCardCollageModal(selectedImageIds)
         }, '证件A4拼图…'));
       }
     }
-    actionNodes.push(
+    actionButtons.push(
       el('button', { class: 'btn btn-danger', onclick: moveSelectedToTrash }, '移入回收站'),
       el('button', {
         class: 'btn btn-outline',
@@ -1796,7 +1836,10 @@ function renderMain() {
         onclick: () => { state.selectedIds.clear(); render(); }
       }, '取消选择')
     );
-    actionBar.append(...actionNodes);
+    actionBar.append(
+      el('span', { class: 'action-bar-count' }, `已选 ${selectedCount} 项`),
+      el('div', { class: 'action-bar-actions' }, actionButtons)
+    );
   }
 
   const listContainer = el('div', { class: 'list-container', id: 'listContainer' });
@@ -5054,6 +5097,9 @@ window.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('focus', () => {
     hidePrivacyOverlay();
   });
+  window.addEventListener('resize', () => {
+    hideAllMenus();
+  });
   const privacyOverlay = $('#privacyOverlay');
   if (privacyOverlay) {
     privacyOverlay.addEventListener('click', () => {
@@ -5141,6 +5187,13 @@ function hideLockMenu() {
   if (lb) lb.classList.remove('open');
 }
 
+function hideMoreToolsMenu() {
+  const m = $('#moreToolsMenu');
+  if (m) m.classList.remove('visible');
+  const mb = $('#moreToolsBtn');
+  if (mb) mb.classList.remove('open');
+}
+
 function hideAllMenus() {
   hideContextMenu();
   const gm = $('#gearMenu');
@@ -5148,6 +5201,7 @@ function hideAllMenus() {
   hideAddMenu();
   hideVaultMenu();
   hideSortMenu();
+  hideMoreToolsMenu();
   hideLockMenu();
 }
 
@@ -5228,6 +5282,78 @@ function toggleSortMenu(e) {
           state.sortAsc = true;
           hideAllMenus();
           render();
+        }
+      }));
+    }
+  });
+}
+
+function toggleMoreToolsMenu(e) {
+  if (e) {
+    e.stopPropagation();
+    e.preventDefault();
+  }
+  const btn = e ? (e.currentTarget || e.target.closest('#moreToolsBtn')) : $('#moreToolsBtn');
+  openAnchoredMenu('#moreToolsMenu', btn, {
+    align: 'right',
+    populate: (menu) => {
+      menu.innerHTML = '';
+      if (state.currentTab !== 'trash') {
+        menu.appendChild(buildMenuOptionItem('新建虚拟文件夹…', {
+          showCheck: false,
+          iconName: 'folder-plus',
+          onClick: () => {
+            hideAllMenus();
+            showCreateFolderModal();
+          }
+        }));
+      }
+      menu.appendChild(buildMenuOptionItem('多选批量管理', {
+        active: !!state.multiSelectMode,
+        iconName: 'check-circle',
+        onClick: () => {
+          state.multiSelectMode = !state.multiSelectMode;
+          if (!state.multiSelectMode) state.selectedIds.clear();
+          hideAllMenus();
+          render();
+        }
+      }));
+      menu.appendChild(buildMenuOptionItem('显示详情与备注面板 (⌘I)', {
+        active: !!state.inspectorOpen,
+        iconName: 'info',
+        onClick: () => {
+          state.inspectorOpen = !state.inspectorOpen;
+          localStorage.setItem('filelocker_inspector', state.inspectorOpen ? 'true' : 'false');
+          hideAllMenus();
+          render();
+        }
+      }));
+      menu.appendChild(buildMenuOptionItem(
+        state.webdavRunning ? '本地 WebDAV 虚拟盘（运行中）' : '本地 WebDAV 虚拟盘挂载…',
+        {
+          active: !!state.webdavRunning,
+          iconName: 'drive',
+          onClick: () => {
+            hideAllMenus();
+            showWebDavModal();
+          }
+        }
+      ));
+      menu.appendChild(el('div', { class: 'menu-sep' }));
+      menu.appendChild(buildMenuOptionItem('快速指令面板 (⌘K)', {
+        showCheck: false,
+        iconName: 'command',
+        onClick: () => {
+          hideAllMenus();
+          showCommandPalette();
+        }
+      }));
+      menu.appendChild(buildMenuOptionItem('快速取用账号与动态码 (⌘⇧K)', {
+        showCheck: false,
+        iconName: 'bolt',
+        onClick: () => {
+          hideAllMenus();
+          showQuickAccessModal();
         }
       }));
     }
@@ -5462,6 +5588,7 @@ document.addEventListener('click', e => {
   }
   if (!e.target.closest('#gearMenu') && !e.target.closest('#gearBtn')) hideGearMenu();
   if (!e.target.closest('#sortMenu') && !e.target.closest('#sortBtn')) hideSortMenu();
+  if (!e.target.closest('#moreToolsMenu') && !e.target.closest('#moreToolsBtn')) hideMoreToolsMenu();
   if (!e.target.closest('#lockMenu') && !e.target.closest('#lockMoreBtn')) hideLockMenu();
 });
 
@@ -7868,7 +7995,11 @@ document.addEventListener('keydown', e => {
   // Cmd/Ctrl+F to search
   if ((e.metaKey || e.ctrlKey) && !e.shiftKey && keyLower === 'f' && state.screen === 'main') {
     e.preventDefault();
+    const box = $('#searchBox');
+    const tb = $('.topbar');
     const s = $('.search-input');
+    if (box) box.classList.add('expanded');
+    if (tb) tb.classList.add('search-focused');
     if (s) { s.focus(); s.select(); }
     return;
   }
