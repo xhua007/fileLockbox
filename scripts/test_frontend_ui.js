@@ -1766,7 +1766,194 @@ async function runTests() {
     console.log('✅ Test 12: 响应式顶栏溢出收纳菜单、搜索胶囊展开/收起及窄屏占位防截断校验全部通过');
   }
 
-  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (12/12 组场景)！');
+  // ---- Test 13: 会话快捷 PIN、自动分类标签、混排 PDF 合订/拆分/加密、扫描增强、离线二维码、内存打印与橡皮筋框选 ----
+  {
+    const h = await createHarness();
+    const s = h.state;
+    s.currentVault = { id: 'default', name: '默认保险箱', exists: true, is_unlocked: true };
+    s.vaults = [s.currentVault];
+    s.screen = 'main';
+
+    let sessionPinActive = false;
+    let printCalls = 0;
+    h.sandbox.window.print = () => { printCalls++; };
+
+    const sampleEntries = [
+      { id: 'pdf1', name: '个人简历.pdf', kind: 'file', size: 20480, cipher_path: 'p1.enc', added_at: 1700000003000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'img1', name: '身份证正面.jpg', kind: 'file', size: 10240, cipher_path: 'i1.enc', added_at: 1700000002000, parent_id: null, is_deleted: false, tags: [] },
+      { id: 'note1', name: 'WiFi与密钥.note', kind: 'note', size: 256, cipher_path: 'n1.enc', added_at: 1700000001000, parent_id: null, is_deleted: false, tags: [] }
+    ];
+    h.setEntries(sampleEntries);
+
+    h.setInvokeHandler(async (cmd, args) => {
+      if (cmd === 'has_session_pin') return sessionPinActive;
+      if (cmd === 'set_session_pin') { sessionPinActive = true; return null; }
+      if (cmd === 'clear_session_pin') { sessionPinActive = false; return null; }
+      if (cmd === 'unlock_with_pin') {
+        if (args.pin === '258963') return sampleEntries;
+        sessionPinActive = false;
+        throw 'PIN 码连续输错 3 次，会话快捷 PIN 已自动清除，请使用主密码解锁';
+      }
+      if (cmd === 'panic_lock') { sessionPinActive = false; return null; }
+      if (cmd === 'pick_save_path') return `/tmp/${args.defaultName || 'out.pdf'}`;
+      if (cmd === 'auto_tag_entries') {
+        sampleEntries[0].tags = ['工作'];
+        sampleEntries[1].tags = ['证件'];
+        return { updated_count: 2, assigned_tags: 2 };
+      }
+      if (cmd === 'get_pdf_page_count') return 5;
+      if (cmd === 'export_pdf_page_range') return null;
+      if (cmd === 'export_mixed_binder_pdf') return null;
+      if (cmd === 'export_id_card_a4_collage') return null;
+      if (cmd === 'preview_enhanced_scan_image') return 'data:image/jpeg;base64,RU5IQU5DRQ==';
+      if (cmd === 'export_enhanced_scan_image') return null;
+      if (cmd === 'detect_entry_qr_codes') return ['https://filelocker.local/qr-ok'];
+      if (cmd === 'generate_entry_qr_code') return 'data:image/png;base64,UVJQTkc=';
+      if (cmd === 'read_note') return 'WiFi: MyNet\nPass: Sec#99';
+      return undefined;
+    });
+
+    h.sandbox.render();
+    h.flushTimers();
+
+    // 1. 会话快捷数字 PIN 设置 -> 锁定后 PIN 解锁UI -> 输错清除 -> 紧急锁屏清除
+    const pinMenuBtn = h.doc.querySelector('#gearMenu [data-action="session-pin"]');
+    h.doc.dispatchEvent({ type: 'click', target: pinMenuBtn, preventDefault() {}, stopPropagation() {} });
+    assert(h.doc.querySelector('#sessionPinModal'), '应打开会话快捷 PIN 设置弹窗');
+    h.doc.querySelector('#sessionPinInput').value = '258963';
+    h.doc.querySelector('#sessionPinConfirmInput').value = '258963';
+    h.doc.querySelector('#saveSessionPinBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(s.hasSessionPin === true && h.ipcCalls.some(c => c.cmd === 'set_session_pin' && c.args.pin === '258963'), '应调用 set_session_pin 并激活状态');
+
+    await h.sandbox.doLock();
+    h.flushTimers();
+    assert.strictEqual(s.screen, 'unlock');
+    assert(h.doc.querySelector('#pinUnlockSection'), '存在内存 PIN 时解锁页应展示会话快捷 PIN 解锁框');
+    h.doc.querySelector('#pinUnlockInput').value = '258963';
+    h.doc.querySelector('#pinUnlockBtn').click();
+    await new Promise(r => setTimeout(r, 10));
+    h.flushTimers();
+    await new Promise(r => setTimeout(r, 20));
+    h.flushTimers();
+    assert(s.screen === 'main' && h.ipcCalls.some(c => c.cmd === 'unlock_with_pin' && c.args.pin === '258963'), '应支持快捷 PIN 解锁进入主界面');
+
+    await h.sandbox.doPanicLock();
+    h.flushTimers();
+    assert.strictEqual(s.hasSessionPin, false, '紧急防窥锁屏应同步清除内存快捷 PIN');
+    assert(!h.doc.querySelector('#pinUnlockSection'), '紧急锁屏后不应再展示 PIN 解锁框');
+
+    // 回到主界面测其余功能
+    h.setEntries(sampleEntries);
+    s.screen = 'main';
+    s.currentTab = 'files';
+    s.filterType = 'untagged';
+    h.sandbox.render();
+    h.flushTimers();
+
+    // 2. 智能分类打标横幅 (#autoTagBannerBtn)
+    const autoTagBtn = h.doc.querySelector('#autoTagBannerBtn');
+    assert(autoTagBtn, '未打标签视图应展示一键智能分类打标按钮');
+    autoTagBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'auto_tag_entries'), '点击应触发 auto_tag_entries 自动分类打标');
+
+    s.filterType = 'all';
+    h.sandbox.render();
+    h.flushTimers();
+
+    // 3. Shift+Click 范围连选 + Finder 橡皮筋框选 (.marquee-rect)
+    const listRows = h.doc.querySelectorAll('#listContainer .file-item');
+    listRows[0].dispatchEvent({ type: 'click', target: listRows[0], shiftKey: false, stopPropagation() {}, preventDefault() {} });
+    listRows[2].dispatchEvent({ type: 'click', target: listRows[2], shiftKey: true, stopPropagation() {}, preventDefault() {} });
+    h.flushTimers();
+    assert.strictEqual(s.selectedIds.size, 3, 'Shift+Click 范围选择应连续选中第 1~3 项');
+
+    s.selectedIds.clear();
+    h.sandbox.render();
+    h.flushTimers();
+    const lc = h.doc.querySelector('#listContainer');
+    lc.dispatchEvent({ type: 'mousedown', button: 0, clientX: 10, clientY: 10, target: lc, stopPropagation() {}, preventDefault() {} });
+    h.doc.dispatchEvent({ type: 'mousemove', clientX: 180, clientY: 180 });
+    assert(h.doc.querySelector('#marqueeRect'), '拖拽空白区超出阈值应渲染 .marquee-rect 橡皮筋选择框');
+    h.doc.dispatchEvent({ type: 'mouseup', clientX: 180, clientY: 180 });
+    h.flushTimers();
+    assert(!h.doc.querySelector('#marqueeRect') && s.selectedIds.size === 3, '松开鼠标后应移除橡皮筋矩形并保留框选条目');
+
+    // 4. 混合 PDF + 图片合订排序与原生 PDF 密码加密、PDF 拆分导出、A4 拼图增强
+    s.selectedIds = new Set(['pdf1', 'img1']);
+    s.multiSelectMode = true;
+    h.sandbox.render();
+    h.flushTimers();
+    const binderBtn = h.doc.querySelector('#mixedBinderActionBtn');
+    assert(binderBtn, '选中 PDF 或图片时底部多选栏应出现合订加密 PDF 按钮');
+    binderBtn.click();
+    assert(h.doc.querySelector('#mixedPdfBinderModal'), '应打开混合 PDF 合订排序弹窗');
+    // 将第 2 项 img1 上移到第 1 位
+    const moveUpBtn = h.doc.querySelectorAll('#binderOrderList .binder-row')[1].querySelector('button');
+    moveUpBtn.click();
+    h.doc.querySelector('#binderWatermarkInput').value = '内部合订严禁传播';
+    h.doc.querySelector('#binderPdfPasswordInput').value = 'Binder#888';
+    h.doc.querySelector('#confirmMixedBinderBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    const binderCall = h.ipcCalls.find(c => c.cmd === 'export_mixed_binder_pdf');
+    assert(binderCall && binderCall.args.ids[0] === 'img1' && binderCall.args.ids[1] === 'pdf1' && binderCall.args.openPassword === 'Binder#888', '混合合订应尊重拖拽排序并传 PDF 打开密码');
+
+    // PDF 拆分导出弹窗
+    s.contextMenuTargetId = 'pdf1';
+    h.sandbox.showContextMenu(10, 10);
+    const pdfSplitItem = h.doc.querySelector('#contextMenu [data-action="pdf-split"]');
+    assert(pdfSplitItem && pdfSplitItem.style.display !== 'none', 'PDF 右键菜单应提供按页拆分导出入口');
+    h.doc.dispatchEvent({ type: 'click', target: pdfSplitItem, preventDefault() {}, stopPropagation() {} });
+    await new Promise(r => setTimeout(r, 20));
+    assert.strictEqual(h.doc.querySelector('#pdfTotalPagesBadge').textContent, '共 5 页', '拆分弹窗应显示解析出的总页数');
+    h.doc.querySelector('#pdfSplitRangeInput').value = '1, 3-5';
+    h.doc.querySelector('#splitPdfPasswordInput').value = 'Split#123';
+    h.doc.querySelector('#confirmPdfSplitBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    const splitCall = h.ipcCalls.find(c => c.cmd === 'export_pdf_page_range');
+    assert(splitCall && splitCall.args.pageSpec === '1, 3-5' && splitCall.args.openPassword === 'Split#123', 'PDF 拆分导出应传递页码范围与打开密码');
+
+    // 5. 扫描增强、离线二维码识别、便签二维码生成及零落盘直接打印
+    await h.sandbox.previewOrOpenEntry(sampleEntries[1]); // 打开 img1 预览
+    h.flushTimers();
+    const enhanceBtn = h.doc.querySelector('#previewScanEnhanceBtn');
+    const qrDetectBtn = h.doc.querySelector('#previewQrDetectBtn');
+    const printBtn = h.doc.querySelector('#previewPrintBtn');
+    assert(enhanceBtn && qrDetectBtn && printBtn, '图片预览头部应提供扫描增强、识别二维码与纯内存打印按钮');
+    enhanceBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'preview_enhanced_scan_image' && c.args.mode === 'bw'), '点击扫描增强应调用 preview_enhanced_scan_image');
+    assert(h.doc.querySelector('#previewScanExportBtn').style.display !== 'none', '开启扫描增强后应显示导出增强图按钮');
+
+    printBtn.click();
+    assert.strictEqual(printCalls, 1, '预览打印按钮应触发纯内存 window.print()');
+    assert(h.doc.querySelector('#printStage img'), '打印期间 #printStage 应注入当前解密图片视图且不落盘');
+
+    qrDetectBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'detect_entry_qr_codes' && c.args.id === 'img1'), '应调用离线二维码识别接口');
+    assert(h.doc.querySelector('#qrDetectModal .shard-code').textContent.includes('qr-ok'), '识别结果应支持安全复制展示');
+    h.sandbox.closeModal();
+
+    // 便签二维码生成
+    h.sandbox.openNoteModal(sampleEntries[2]);
+    await new Promise(r => setTimeout(r, 20));
+    h.doc.querySelector('#noteQrGenBtn').click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(h.ipcCalls.some(c => c.cmd === 'generate_entry_qr_code'), '便签头部二维码按钮应调用 generate_entry_qr_code');
+    assert(h.doc.querySelector('#generatedQrImg').src.startsWith('data:image/png;base64,'), '应渲染生成的离线 QR 二维码图像');
+    h.sandbox.closeModal();
+
+    // 6. Apple 规范自检：打印样式规则存在且关键菜单无 UI Emoji
+    assert(htmlSource.includes('@media print') && htmlSource.includes('.marquee-rect'), 'index.html 应包含 @media print 及 .marquee-rect 样式');
+    const menuText = htmlSource.slice(htmlSource.indexOf('id="contextMenu"'), htmlSource.indexOf('id="gearMenu"') + 2500);
+    assert(!/[\u{1F300}-\u{1FAFF}]/u.test(menuText), '菜单文案中严禁出现系统 Emoji');
+
+    console.log('✅ Test 13: 5大高价值特性（会话PIN、智能打标、混排/拆分加密PDF、扫描增强、离线二维码、内存打印及框选）全部通过');
+  }
+
+  console.log('\n🎉 所有前端 UI 自动化回归测试全部通过 (13/13 组场景)！');
 }
 
 runTests().catch(err => {

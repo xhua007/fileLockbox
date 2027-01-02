@@ -15,7 +15,7 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::models::{
-    ActiveEditSession, AuditLogEntry, BackupSyncResult, BackupVerifyResult,
+    ActiveEditSession, AuditLogEntry, AutoTagResult, BackupSyncResult, BackupVerifyResult,
     ClipboardImportResult, CreateVaultResult, CsvImportResult, EntryRevision, OcrReindexResult,
     PasswordHealthReport, QuickAccessCard, RedactRect, ShamirShardsResult, TotpCodeResult,
     VaultCleanupResult, VaultEntry, VaultHealthReport, VaultInfo, VaultStorageAnalysis,
@@ -247,12 +247,37 @@ fn panic_lock(
     {
         let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
         v.lock();
+        v.clear_session_pin();
     }
     let _ = app.emit("vault-auto-locked", ());
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
     Ok(())
+}
+
+#[tauri::command]
+fn has_session_pin(state: State<VaultState>) -> bool {
+    state.lock().map(|v| v.has_session_pin()).unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_session_pin(pin: String, state: State<VaultState>) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.set_session_pin(&pin)
+}
+
+#[tauri::command]
+fn clear_session_pin(state: State<VaultState>) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.clear_session_pin();
+    Ok(())
+}
+
+#[tauri::command]
+fn unlock_with_pin(pin: String, state: State<VaultState>) -> Result<Vec<VaultEntry>, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.unlock_with_pin(&pin)
 }
 
 #[tauri::command]
@@ -484,10 +509,19 @@ fn export_pdf_with_watermark(
     color_mode: String,
     opacity: f64,
     tiled: bool,
+    open_password: Option<String>,
     state: State<VaultState>,
 ) -> Result<(), String> {
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
-    v.export_pdf_with_watermark(&id, &dest_path, &text, &color_mode, opacity, tiled)
+    v.export_pdf_with_watermark(
+        &id,
+        &dest_path,
+        &text,
+        &color_mode,
+        opacity,
+        tiled,
+        open_password,
+    )
 }
 
 #[tauri::command]
@@ -499,6 +533,8 @@ fn export_id_card_a4_collage(
     opacity: f64,
     tiled: bool,
     output_format: String,
+    scan_enhance_mode: Option<String>,
+    open_password: Option<String>,
     state: State<VaultState>,
 ) -> Result<(), String> {
     let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
@@ -510,7 +546,124 @@ fn export_id_card_a4_collage(
         opacity,
         tiled,
         &output_format,
+        scan_enhance_mode,
+        open_password,
     )
+}
+
+#[tauri::command]
+fn auto_tag_entries(
+    ids: Option<Vec<String>>,
+    state: State<VaultState>,
+) -> Result<AutoTagResult, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.auto_tag_vault_entries(ids)
+}
+
+#[tauri::command]
+fn get_pdf_page_count(id: String, state: State<VaultState>) -> Result<usize, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.get_pdf_page_count(&id)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn export_pdf_page_range(
+    id: String,
+    dest_path: String,
+    page_spec: String,
+    watermark_text: Option<String>,
+    color_mode: String,
+    opacity: f64,
+    tiled: bool,
+    open_password: Option<String>,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_pdf_page_range(
+        &id,
+        &dest_path,
+        &page_spec,
+        watermark_text,
+        &color_mode,
+        opacity,
+        tiled,
+        open_password,
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn export_mixed_binder_pdf(
+    ids: Vec<String>,
+    dest_path: String,
+    watermark_text: Option<String>,
+    color_mode: String,
+    opacity: f64,
+    tiled: bool,
+    open_password: Option<String>,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_mixed_binder_pdf(
+        &ids,
+        &dest_path,
+        watermark_text,
+        &color_mode,
+        opacity,
+        tiled,
+        open_password,
+    )
+}
+
+#[tauri::command]
+fn preview_enhanced_scan_image(
+    id: String,
+    mode: String,
+    state: State<VaultState>,
+) -> Result<String, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.preview_enhanced_scan_image(&id, &mode)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn export_enhanced_scan_image(
+    id: String,
+    dest_path: String,
+    mode: String,
+    watermark_text: Option<String>,
+    color_mode: String,
+    opacity: f64,
+    tiled: bool,
+    state: State<VaultState>,
+) -> Result<(), String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.export_enhanced_scan_image(
+        &id,
+        &dest_path,
+        &mode,
+        watermark_text,
+        &color_mode,
+        opacity,
+        tiled,
+    )
+}
+
+#[tauri::command]
+fn detect_entry_qr_codes(id: String, state: State<VaultState>) -> Result<Vec<String>, String> {
+    let mut v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.detect_entry_qr_codes(&id)
+}
+
+#[tauri::command]
+fn generate_entry_qr_code(
+    id: Option<String>,
+    text: Option<String>,
+    state: State<VaultState>,
+) -> Result<String, String> {
+    let v = state.lock().map_err(|e| format!("状态锁已被污染: {e}"))?;
+    v.generate_entry_qr_code(id, text)
 }
 
 #[tauri::command]
@@ -1992,6 +2145,7 @@ pub fn run() {
                             let state = app.state::<VaultState>();
                             if let Ok(mut v) = state.lock() {
                                 v.lock();
+                                v.clear_session_pin();
                             }
                             let _ = app.emit("vault-auto-locked", ());
                             if let Some(w) = app.get_webview_window("main") {
@@ -2010,6 +2164,7 @@ pub fn run() {
                             let state = app.state::<VaultState>();
                             if let Ok(mut v) = state.lock() {
                                 v.lock();
+                                v.clear_session_pin();
                             }
                             app.exit(0);
                         }
@@ -2169,6 +2324,10 @@ pub fn run() {
             lock,
             touch_activity,
             is_unlocked,
+            has_session_pin,
+            set_session_pin,
+            clear_session_pin,
+            unlock_with_pin,
             has_saved_password,
             unlock_with_keychain,
             list_entries,
@@ -2188,6 +2347,14 @@ pub fn run() {
             export_images_as_pdf,
             export_pdf_with_watermark,
             export_id_card_a4_collage,
+            auto_tag_entries,
+            get_pdf_page_count,
+            export_pdf_page_range,
+            export_mixed_binder_pdf,
+            preview_enhanced_scan_image,
+            export_enhanced_scan_image,
+            detect_entry_qr_codes,
+            generate_entry_qr_code,
             generate_totp_code,
             compute_entry_totp,
             audit_password_health,

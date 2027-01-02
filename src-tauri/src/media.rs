@@ -171,7 +171,7 @@ mod macos_imageio {
     type CFTypeRef = *const c_void;
     type CGImageSourceRef = *const c_void;
     type CGImageDestinationRef = *mut c_void;
-    type CGImageRef = *const c_void;
+    pub(super) type CGImageRef = *const c_void;
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
@@ -246,6 +246,112 @@ mod macos_imageio {
         fn CGImageDestinationFinalize(idst: CGImageDestinationRef) -> u8;
         fn CGImageGetWidth(image: CGImageRef) -> usize;
         fn CGImageGetHeight(image: CGImageRef) -> usize;
+    }
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    extern "C" {
+        fn CVPixelBufferCreate(
+            allocator: CFAllocatorRef,
+            width: usize,
+            height: usize,
+            pixel_format_type: u32,
+            pixel_buffer_attributes: CFDictionaryRef,
+            pixel_buffer_out: *mut *const c_void,
+        ) -> i32;
+        fn CVPixelBufferLockBaseAddress(pixel_buffer: *const c_void, lock_flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(pixel_buffer: *const c_void, unlock_flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddressOfPlane(
+            pixel_buffer: *const c_void,
+            plane_index: usize,
+        ) -> *mut u8;
+        fn CVPixelBufferGetBytesPerRowOfPlane(
+            pixel_buffer: *const c_void,
+            plane_index: usize,
+        ) -> usize;
+    }
+
+    /// 将 CGImage 转换为纯内存 420f YUV CVPixelBuffer（绕开沙盒 IOSurface 限制，确保 VNDetectBarcodesRequest 在桌面与无头环境中均可稳定解码）
+    pub unsafe fn cgimage_to_420f_pixel_buffer(cg_img: CGImageRef) -> Option<*const c_void> {
+        let w = CGImageGetWidth(cg_img);
+        let h = CGImageGetHeight(cg_img);
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return None;
+        }
+        let ew = w + (w % 2);
+        let eh = h + (h % 2);
+        let cs = CfPtr(CGColorSpaceCreateDeviceRGB());
+        if cs.0.is_null() {
+            return None;
+        }
+        let mut rgba = vec![255u8; ew * eh * 4];
+        let ctx = CfPtr(CGBitmapContextCreate(
+            rgba.as_mut_ptr() as *mut c_void,
+            ew,
+            eh,
+            8,
+            ew * 4,
+            cs.0,
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+        ));
+        if ctx.0.is_null() {
+            return None;
+        }
+        CGContextDrawImage(
+            ctx.0,
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            },
+            cg_img,
+        );
+
+        let mut pb: *const c_void = ptr::null();
+        // '420f' = 0x34323066 (kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        if CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            ew,
+            eh,
+            0x3432_3066,
+            ptr::null(),
+            &mut pb,
+        ) != 0
+            || pb.is_null()
+        {
+            return None;
+        }
+        if CVPixelBufferLockBaseAddress(pb, 0) != 0 {
+            CFRelease(pb);
+            return None;
+        }
+        let y_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+        let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+        if !y_ptr.is_null() && y_stride >= ew {
+            for r in 0..eh {
+                let dst_row = std::slice::from_raw_parts_mut(y_ptr.add(r * y_stride), ew);
+                let src_row = &rgba[r * ew * 4..(r + 1) * ew * 4];
+                for c in 0..ew {
+                    let i = c * 4;
+                    let y = (77u32 * src_row[i] as u32
+                        + 150u32 * src_row[i + 1] as u32
+                        + 29u32 * src_row[i + 2] as u32)
+                        >> 8;
+                    dst_row[c] = y.min(255) as u8;
+                }
+            }
+        }
+        if !uv_ptr.is_null() && uv_stride >= ew {
+            for r in 0..(eh / 2) {
+                let dst_row = std::slice::from_raw_parts_mut(uv_ptr.add(r * uv_stride), ew);
+                dst_row.fill(128);
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+        Some(pb)
     }
 
     struct CfPtr(CFTypeRef);
@@ -398,7 +504,11 @@ mod macos_imageio {
         }
     }
 
-    pub unsafe fn encode_cgimage_to_jpeg(cg_img: CGImageRef, quality: f64) -> Option<Vec<u8>> {
+    pub unsafe fn encode_cgimage_with_uti(
+        cg_img: CGImageRef,
+        uti_bytes: &[u8],
+        quality: Option<f64>,
+    ) -> Option<Vec<u8>> {
         if cg_img.is_null() {
             return None;
         }
@@ -406,11 +516,10 @@ mod macos_imageio {
         if out_data.0.is_null() {
             return None;
         }
-        let jpeg_uti = b"public.jpeg";
         let cf_uti = CfPtr(CFStringCreateWithBytes(
             kCFAllocatorDefault,
-            jpeg_uti.as_ptr(),
-            jpeg_uti.len() as isize,
+            uti_bytes.as_ptr(),
+            uti_bytes.len() as isize,
             K_CF_STRING_ENCODING_UTF8,
             0,
         ));
@@ -426,23 +535,34 @@ mod macos_imageio {
         if dest.0.is_null() {
             return None;
         }
-        let q = quality.clamp(0.1, 1.0);
-        let cf_q = CfPtr(CFNumberCreate(
-            kCFAllocatorDefault,
-            K_CF_NUMBER_FLOAT64_TYPE,
-            &q as *const f64 as *const c_void,
-        ));
-        let prop_keys = [kCGImageDestinationLossyCompressionQuality as *const c_void];
-        let prop_vals = [cf_q.0];
-        let props = CfPtr(CFDictionaryCreate(
-            kCFAllocatorDefault,
-            prop_keys.as_ptr(),
-            prop_vals.as_ptr(),
-            1,
-            &kCFTypeDictionaryKeyCallBacks,
-            &kCFTypeDictionaryValueCallBacks,
-        ));
-        CGImageDestinationAddImage(dest.0 as CGImageDestinationRef, cg_img, props.0);
+        let props_guard = if let Some(qual) = quality {
+            let q = qual.clamp(0.1, 1.0);
+            let cf_q = CfPtr(CFNumberCreate(
+                kCFAllocatorDefault,
+                K_CF_NUMBER_FLOAT64_TYPE,
+                &q as *const f64 as *const c_void,
+            ));
+            let prop_keys = [kCGImageDestinationLossyCompressionQuality as *const c_void];
+            let prop_vals = [cf_q.0];
+            Some((
+                cf_q,
+                CfPtr(CFDictionaryCreate(
+                    kCFAllocatorDefault,
+                    prop_keys.as_ptr(),
+                    prop_vals.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                )),
+            ))
+        } else {
+            None
+        };
+        let props_ptr = props_guard
+            .as_ref()
+            .map(|(_, d)| d.0)
+            .unwrap_or(ptr::null());
+        CGImageDestinationAddImage(dest.0 as CGImageDestinationRef, cg_img, props_ptr);
         if CGImageDestinationFinalize(dest.0 as CGImageDestinationRef) == 0 {
             return None;
         }
@@ -455,6 +575,112 @@ mod macos_imageio {
             return None;
         }
         Some(std::slice::from_raw_parts(p, len as usize).to_vec())
+    }
+
+    pub unsafe fn encode_cgimage_to_jpeg(cg_img: CGImageRef, quality: f64) -> Option<Vec<u8>> {
+        encode_cgimage_with_uti(cg_img, b"public.jpeg", Some(quality))
+    }
+
+    pub unsafe fn encode_cgimage_to_png(cg_img: CGImageRef) -> Option<Vec<u8>> {
+        encode_cgimage_with_uti(cg_img, b"public.png", None)
+    }
+
+    /// 将常见图片解码并灰度化为连续亮度矩阵 `(w, h, luma)`，供纯 CPU QR 回退解析等使用
+    pub unsafe fn extract_luma_from_bytes(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+        let cg_opt = decode_oriented_cgimage_from_bytes(bytes)?;
+        let _guard = CfPtr(cg_opt);
+        let w = CGImageGetWidth(cg_opt);
+        let h = CGImageGetHeight(cg_opt);
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return None;
+        }
+        let cs = CfPtr(CGColorSpaceCreateDeviceRGB());
+        if cs.0.is_null() {
+            return None;
+        }
+        let mut rgba = vec![255u8; w * h * 4];
+        let ctx = CfPtr(CGBitmapContextCreate(
+            rgba.as_mut_ptr() as *mut c_void,
+            w,
+            h,
+            8,
+            w * 4,
+            cs.0,
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+        ));
+        if ctx.0.is_null() {
+            return None;
+        }
+        CGContextDrawImage(
+            ctx.0,
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            },
+            cg_opt,
+        );
+        let mut luma = Vec::with_capacity(w * h);
+        for px in rgba.chunks_exact(4) {
+            let y = (77u32 * px[0] as u32 + 150u32 * px[1] as u32 + 29u32 * px[2] as u32) >> 8;
+            luma.push(y.min(255) as u8);
+        }
+        Some((w, h, luma))
+    }
+
+    /// 根据布尔模块矩阵构造 4 模块白边静区 + 锐利无锯齿放大 PNG（纯 CPU CoreGraphics 渲染，零 GPU/CoreImage 依赖）
+    pub unsafe fn qr_matrix_to_png(
+        size: usize,
+        modules: &[bool],
+        target_min_px: usize,
+    ) -> Option<Vec<u8>> {
+        if size == 0 || modules.len() != size * size {
+            return None;
+        }
+        let cs = CfPtr(CGColorSpaceCreateDeviceRGB());
+        if cs.0.is_null() {
+            return None;
+        }
+        let pad = 4usize; // ISO/IEC 18004 标准 4 模块白边静区
+        let total_mods = size + pad * 2;
+        let raw_scale = ((target_min_px + total_mods - 1) / total_mods).clamp(4, 16);
+        let scale = (raw_scale + 1) & !1; // 对齐偶数倍像素，确保宽/高均为偶数兼容 YUV420f
+        let out_w = total_mods * scale;
+        let out_h = out_w;
+        let mut dst_rgba = vec![255u8; out_w * out_h * 4];
+        for sy in 0..size {
+            for sx in 0..size {
+                if modules[sy * size + sx] {
+                    for dy in 0..scale {
+                        let oy = (sy + pad) * scale + dy;
+                        for dx in 0..scale {
+                            let ox = (sx + pad) * scale + dx;
+                            let doff = (oy * out_w + ox) * 4;
+                            dst_rgba[doff] = 18;
+                            dst_rgba[doff + 1] = 20;
+                            dst_rgba[doff + 2] = 24;
+                            dst_rgba[doff + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        let dst_ctx = CfPtr(CGBitmapContextCreate(
+            dst_rgba.as_mut_ptr() as *mut c_void,
+            out_w,
+            out_h,
+            8,
+            out_w * 4,
+            cs.0,
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+        ));
+        if dst_ctx.0.is_null() {
+            return None;
+        }
+        let out_cg = CfPtr(CGBitmapContextCreateImage(dst_ctx.0));
+        encode_cgimage_to_png(out_cg.0)
     }
 
     #[repr(C)]
@@ -1074,6 +1300,136 @@ mod macos_imageio {
             }
         }
     }
+
+    /// 文档扫描件清晰锐化增强（局部光照白平衡校正 + 对比度拉升），把灰暗手机拍摄图转为干净复印/扫描件质感
+    pub fn apply_document_scan_enhance(bytes: &[u8], mode: &str) -> Result<Vec<u8>, String> {
+        let cg_raw = decode_oriented_cgimage_from_bytes(bytes)
+            .ok_or_else(|| "无法解码图片数据进行扫描增强".to_string())?;
+        let _guard = CfPtr(cg_raw);
+        unsafe {
+            let w = CGImageGetWidth(cg_raw);
+            let h = CGImageGetHeight(cg_raw);
+            if w == 0 || h == 0 {
+                return Err("图片尺寸无效".into());
+            }
+            let cs = CfPtr(CGColorSpaceCreateDeviceRGB());
+            if cs.0.is_null() {
+                return Err("无法创建色彩空间".into());
+            }
+            let mut rgba = vec![0u8; w * h * 4];
+            let ctx = CfPtr(CGBitmapContextCreate(
+                rgba.as_mut_ptr() as *mut c_void,
+                w,
+                h,
+                8,
+                w * 4,
+                cs.0,
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            ));
+            if ctx.0.is_null() {
+                return Err("无法创建位图绘图上下文".into());
+            }
+            CGContextDrawImage(
+                ctx.0,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: w as f64,
+                        height: h as f64,
+                    },
+                },
+                cg_raw,
+            );
+
+            // 按网格采样局部高光白点（用于抵消拍摄阴影和偏黄光照）
+            let cell = ((w.max(h)) / 18).clamp(16, 128);
+            let gw = (w + cell - 1) / cell;
+            let gh = (h + cell - 1) / cell;
+            let mut lum_buf = vec![0u8; w * h];
+            let mut grid_bg = vec![64u8; gw * gh];
+            for y in 0..h {
+                let gy = y / cell;
+                for x in 0..w {
+                    let off = (y * w + x) * 4;
+                    let lum = (((rgba[off] as u32) * 30
+                        + (rgba[off + 1] as u32) * 59
+                        + (rgba[off + 2] as u32) * 11)
+                        / 100) as u8;
+                    lum_buf[y * w + x] = lum;
+                    let gx = x / cell;
+                    let gidx = gy * gw + gx;
+                    if lum > grid_bg[gidx] {
+                        grid_bg[gidx] = lum;
+                    }
+                }
+            }
+            // 对网格白点做 3x3 平滑防块状边界
+            let mut smooth_bg = grid_bg.clone();
+            for gy in 0..gh {
+                for gx in 0..gw {
+                    let mut sum = 0u32;
+                    let mut cnt = 0u32;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let ny = gy as i32 + dy;
+                            let nx = gx as i32 + dx;
+                            if ny >= 0 && ny < gh as i32 && nx >= 0 && nx < gw as i32 {
+                                sum += grid_bg[(ny as usize) * gw + (nx as usize)] as u32;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    smooth_bg[gy * gw + gx] = ((sum / cnt.max(1)) as u8).max(72);
+                }
+            }
+
+            let is_bw = mode.eq_ignore_ascii_case("bw");
+            for y in 0..h {
+                let fy = ((y as f64) / (cell as f64) - 0.5).max(0.0);
+                let y0 = (fy.floor() as usize).min(gh - 1);
+                let y1 = (y0 + 1).min(gh - 1);
+                let ty = (fy - y0 as f64).clamp(0.0, 1.0);
+                for x in 0..w {
+                    let fx = ((x as f64) / (cell as f64) - 0.5).max(0.0);
+                    let x0 = (fx.floor() as usize).min(gw - 1);
+                    let x1 = (x0 + 1).min(gw - 1);
+                    let tx = (fx - x0 as f64).clamp(0.0, 1.0);
+                    let b00 = smooth_bg[y0 * gw + x0] as f64;
+                    let b10 = smooth_bg[y0 * gw + x1] as f64;
+                    let b01 = smooth_bg[y1 * gw + x0] as f64;
+                    let b11 = smooth_bg[y1 * gw + x1] as f64;
+                    let bg = (b00 * (1.0 - tx) + b10 * tx) * (1.0 - ty)
+                        + (b01 * (1.0 - tx) + b11 * tx) * ty;
+
+                    let raw_l = lum_buf[y * w + x] as f64;
+                    let norm = (raw_l * 255.0 / bg.max(64.0)).clamp(0.0, 255.0);
+                    let out_v = if is_bw {
+                        // 高对比黑白扫描曲线（纸白纯净、字迹浓黑锐利）
+                        if norm >= 192.0 {
+                            255u8
+                        } else if norm <= 112.0 {
+                            ((norm * 0.25) as u8).min(28)
+                        } else {
+                            let t = (norm - 112.0) / 80.0;
+                            (28.0 + t * t * (255.0 - 28.0)).clamp(0.0, 255.0) as u8
+                        }
+                    } else {
+                        // 护眼灰度复印对比度拉升（保留证书印章灰阶层次）
+                        ((norm - 48.0) * (255.0 / 165.0)).clamp(0.0, 255.0) as u8
+                    };
+                    let off = (y * w + x) * 4;
+                    rgba[off] = out_v;
+                    rgba[off + 1] = out_v;
+                    rgba[off + 2] = out_v;
+                    rgba[off + 3] = 255;
+                }
+            }
+
+            let out_cg = CfPtr(CGBitmapContextCreateImage(ctx.0));
+            encode_cgimage_to_jpeg(out_cg.0, 0.90)
+                .ok_or_else(|| "扫描件增强 JPEG 编码失败".to_string())
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1121,6 +1477,7 @@ mod macos_native_media {
     static VISION_ONCE: Once = Once::new();
     static PDFKIT_ONCE: Once = Once::new();
     static AV_ONCE: Once = Once::new();
+    static COREIMAGE_ONCE: Once = Once::new();
 
     fn load_vision() {
         VISION_ONCE.call_once(|| unsafe {
@@ -1142,6 +1499,13 @@ mod macos_native_media {
     fn load_avfoundation() {
         AV_ONCE.call_once(|| unsafe {
             let p = b"/System/Library/Frameworks/AVFoundation.framework/AVFoundation\0";
+            libc::dlopen(p.as_ptr() as *const _, libc::RTLD_LAZY);
+        });
+    }
+
+    fn load_coreimage() {
+        COREIMAGE_ONCE.call_once(|| unsafe {
+            let p = b"/System/Library/Frameworks/CoreImage.framework/CoreImage\0";
             libc::dlopen(p.as_ptr() as *const _, libc::RTLD_LAZY);
         });
     }
@@ -1311,6 +1675,396 @@ mod macos_native_media {
         } else {
             Some(ocr_out)
         }
+    }
+
+    pub fn pdf_page_count(pdf_bytes: &[u8]) -> Result<usize, String> {
+        if pdf_bytes.is_empty() {
+            return Err("PDF 文件为空".into());
+        }
+        load_pdfkit();
+        let cls_doc = objc::runtime::Class::get("PDFDocument")
+            .ok_or_else(|| "无法加载 PDFKit 框架".to_string())?;
+        let cls_data = objc::runtime::Class::get("NSData")
+            .ok_or_else(|| "无法加载 NSData".to_string())?;
+
+        objc::rc::autoreleasepool(|| unsafe {
+            let ns_data: *mut objc::runtime::Object =
+                msg_send![cls_data, dataWithBytes: pdf_bytes.as_ptr() length: pdf_bytes.len()];
+            if ns_data.is_null() {
+                return Err("无法封装 PDF 数据".into());
+            }
+            let doc: *mut objc::runtime::Object = msg_send![cls_doc, alloc];
+            let doc: *mut objc::runtime::Object = msg_send![doc, initWithData: ns_data];
+            if doc.is_null() {
+                return Err("无效或损坏的 PDF 文档".into());
+            }
+            let count: usize = msg_send![doc, pageCount];
+            let _: () = msg_send![doc, release];
+            Ok(count)
+        })
+    }
+
+    pub fn encrypt_pdf_bytes(pdf_bytes: &[u8], password: &str) -> Result<Vec<u8>, String> {
+        if password.trim().is_empty() {
+            return Err("PDF 打开密码不能为空".into());
+        }
+        load_pdfkit();
+        let cls_doc = objc::runtime::Class::get("PDFDocument")
+            .ok_or_else(|| "无法加载 PDFKit 框架".to_string())?;
+        let cls_data = objc::runtime::Class::get("NSData")
+            .ok_or_else(|| "无法加载 NSData".to_string())?;
+        let cls_dict = objc::runtime::Class::get("NSDictionary")
+            .ok_or_else(|| "无法加载 NSDictionary".to_string())?;
+
+        objc::rc::autoreleasepool(|| unsafe {
+            let ns_data: *mut objc::runtime::Object =
+                msg_send![cls_data, dataWithBytes: pdf_bytes.as_ptr() length: pdf_bytes.len()];
+            if ns_data.is_null() {
+                return Err("无法封装 PDF 数据".into());
+            }
+            let doc: *mut objc::runtime::Object = msg_send![cls_doc, alloc];
+            let doc: *mut objc::runtime::Object = msg_send![doc, initWithData: ns_data];
+            if doc.is_null() {
+                return Err("无法解析待加密的 PDF 文档".into());
+            }
+            let k_user = nsstring_from_str("PDFDocumentUserPasswordOption");
+            let k_owner = nsstring_from_str("PDFDocumentOwnerPasswordOption");
+            let ns_pw = nsstring_from_str(password);
+            let keys = [k_user, k_owner];
+            let vals = [ns_pw, ns_pw];
+            let opts: *mut objc::runtime::Object = msg_send![
+                cls_dict,
+                dictionaryWithObjects: vals.as_ptr()
+                forKeys: keys.as_ptr()
+                count: 2usize
+            ];
+            let out_data: *mut objc::runtime::Object =
+                msg_send![doc, dataRepresentationWithOptions: opts];
+            let _: () = msg_send![k_user, release];
+            let _: () = msg_send![k_owner, release];
+            let _: () = msg_send![ns_pw, release];
+            let result = if out_data.is_null() {
+                Err("PDF 密码加密写出失败".to_string())
+            } else {
+                let len: usize = msg_send![out_data, length];
+                let ptr: *const u8 = msg_send![out_data, bytes];
+                if len == 0 || ptr.is_null() {
+                    Err("加密后的 PDF 输出为空".to_string())
+                } else {
+                    Ok(std::slice::from_raw_parts(ptr, len).to_vec())
+                }
+            };
+            let _: () = msg_send![doc, release];
+            result
+        })
+    }
+
+    pub fn merge_pdfs_bytes(pdfs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+        if pdfs.is_empty() {
+            return Err("没有可合订的 PDF 页面".into());
+        }
+        load_pdfkit();
+        let cls_doc = objc::runtime::Class::get("PDFDocument")
+            .ok_or_else(|| "无法加载 PDFKit 框架".to_string())?;
+        let cls_data = objc::runtime::Class::get("NSData")
+            .ok_or_else(|| "无法加载 NSData".to_string())?;
+
+        objc::rc::autoreleasepool(|| unsafe {
+            let dst_alloc: *mut objc::runtime::Object = msg_send![cls_doc, alloc];
+            let dst: *mut objc::runtime::Object = msg_send![dst_alloc, init];
+            if dst.is_null() {
+                return Err("初始化目标 PDF 文档失败".into());
+            }
+            let mut src_docs: Vec<*mut objc::runtime::Object> = Vec::new();
+            let mut insert_idx = 0usize;
+
+            for (idx, raw) in pdfs.iter().enumerate() {
+                let ns_data: *mut objc::runtime::Object =
+                    msg_send![cls_data, dataWithBytes: raw.as_ptr() length: raw.len()];
+                if ns_data.is_null() {
+                    for s in src_docs {
+                        let _: () = msg_send![s, release];
+                    }
+                    let _: () = msg_send![dst, release];
+                    return Err(format!("第 {} 份 PDF 数据加载失败", idx + 1));
+                }
+                let src_alloc: *mut objc::runtime::Object = msg_send![cls_doc, alloc];
+                let src: *mut objc::runtime::Object = msg_send![src_alloc, initWithData: ns_data];
+                if src.is_null() {
+                    for s in src_docs {
+                        let _: () = msg_send![s, release];
+                    }
+                    let _: () = msg_send![dst, release];
+                    return Err(format!("第 {} 份文件不是有效的 PDF", idx + 1));
+                }
+                src_docs.push(src);
+                let cnt: usize = msg_send![src, pageCount];
+                for p in 0..cnt {
+                    let page: *mut objc::runtime::Object = msg_send![src, pageAtIndex: p];
+                    if !page.is_null() {
+                        let _: () = msg_send![dst, insertPage: page atIndex: insert_idx];
+                        insert_idx += 1;
+                    }
+                }
+            }
+
+            let res = if insert_idx == 0 {
+                Err("合订结果不包含任何页面".to_string())
+            } else {
+                let out_data: *mut objc::runtime::Object = msg_send![dst, dataRepresentation];
+                if out_data.is_null() {
+                    Err("写出合订 PDF 失败".to_string())
+                } else {
+                    let len: usize = msg_send![out_data, length];
+                    let ptr: *const u8 = msg_send![out_data, bytes];
+                    if len == 0 || ptr.is_null() {
+                        Err("合订 PDF 字节流为空".to_string())
+                    } else {
+                        Ok(std::slice::from_raw_parts(ptr, len).to_vec())
+                    }
+                }
+            };
+            for s in src_docs {
+                let _: () = msg_send![s, release];
+            }
+            let _: () = msg_send![dst, release];
+            res
+        })
+    }
+
+    pub fn extract_pdf_pages_bytes(
+        pdf_bytes: &[u8],
+        one_based_pages: &[usize],
+    ) -> Result<Vec<u8>, String> {
+        if one_based_pages.is_empty() {
+            return Err("请指定至少 1 个要提取的页码".into());
+        }
+        load_pdfkit();
+        let cls_doc = objc::runtime::Class::get("PDFDocument")
+            .ok_or_else(|| "无法加载 PDFKit 框架".to_string())?;
+        let cls_data = objc::runtime::Class::get("NSData")
+            .ok_or_else(|| "无法加载 NSData".to_string())?;
+
+        objc::rc::autoreleasepool(|| unsafe {
+            let ns_data: *mut objc::runtime::Object =
+                msg_send![cls_data, dataWithBytes: pdf_bytes.as_ptr() length: pdf_bytes.len()];
+            let src_alloc: *mut objc::runtime::Object = msg_send![cls_doc, alloc];
+            let src: *mut objc::runtime::Object = msg_send![src_alloc, initWithData: ns_data];
+            if src.is_null() {
+                return Err("无效或已损坏的 PDF 文档".into());
+            }
+            let total: usize = msg_send![src, pageCount];
+            let dst_alloc: *mut objc::runtime::Object = msg_send![cls_doc, alloc];
+            let dst: *mut objc::runtime::Object = msg_send![dst_alloc, init];
+            if dst.is_null() {
+                let _: () = msg_send![src, release];
+                return Err("初始化输出 PDF 文档失败".into());
+            }
+            let mut insert_idx = 0usize;
+            for &page_num in one_based_pages {
+                if page_num == 0 || page_num > total {
+                    let _: () = msg_send![src, release];
+                    let _: () = msg_send![dst, release];
+                    return Err(format!("页码 {page_num} 超出总页数范围 (1~{total})"));
+                }
+                let page: *mut objc::runtime::Object = msg_send![src, pageAtIndex: page_num - 1];
+                if !page.is_null() {
+                    let _: () = msg_send![dst, insertPage: page atIndex: insert_idx];
+                    insert_idx += 1;
+                }
+            }
+            let out_data: *mut objc::runtime::Object = msg_send![dst, dataRepresentation];
+            let res = if out_data.is_null() {
+                Err("提取 PDF 页面失败".to_string())
+            } else {
+                let len: usize = msg_send![out_data, length];
+                let ptr: *const u8 = msg_send![out_data, bytes];
+                if len == 0 || ptr.is_null() {
+                    Err("提取后的 PDF 数据为空".to_string())
+                } else {
+                    Ok(std::slice::from_raw_parts(ptr, len).to_vec())
+                }
+            };
+            let _: () = msg_send![src, release];
+            let _: () = msg_send![dst, release];
+            res
+        })
+    }
+
+    pub fn detect_qr_codes(bytes: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        if bytes.is_empty() {
+            return out;
+        }
+        load_vision();
+        if let (Some(cls_handler), Some(cls_req), Some(cls_arr), Some(cls_dict), Some(cls_data)) = (
+            objc::runtime::Class::get("VNImageRequestHandler"),
+            objc::runtime::Class::get("VNDetectBarcodesRequest"),
+            objc::runtime::Class::get("NSArray"),
+            objc::runtime::Class::get("NSDictionary"),
+            objc::runtime::Class::get("NSData"),
+        ) {
+            let cg_opt = super::macos_imageio::decode_oriented_cgimage_from_bytes(bytes);
+            objc::rc::autoreleasepool(|| unsafe {
+                let pb_opt = cg_opt.and_then(|cg| super::macos_imageio::cgimage_to_420f_pixel_buffer(cg));
+                let empty_dict: *mut objc::runtime::Object = msg_send![cls_dict, dictionary];
+                let handler: *mut objc::runtime::Object = msg_send![cls_handler, alloc];
+                let handler: *mut objc::runtime::Object = if let Some(pb) = pb_opt {
+                    msg_send![handler, initWithCVPixelBuffer: pb options: empty_dict]
+                } else if let Some(cg) = cg_opt {
+                    msg_send![handler, initWithCGImage: cg options: empty_dict]
+                } else {
+                    let ns_data: *mut objc::runtime::Object =
+                        msg_send![cls_data, dataWithBytes: bytes.as_ptr() length: bytes.len()];
+                    if ns_data.is_null() {
+                        return;
+                    }
+                    msg_send![handler, initWithData: ns_data options: empty_dict]
+                };
+                if let Some(pb) = pb_opt {
+                    super::macos_imageio::CFRelease(pb);
+                }
+                if let Some(cg) = cg_opt {
+                    super::macos_imageio::CFRelease(cg);
+                }
+                if handler.is_null() {
+                    return;
+                }
+                let req: *mut objc::runtime::Object = msg_send![cls_req, alloc];
+                let req: *mut objc::runtime::Object = msg_send![req, init];
+                if req.is_null() {
+                    let _: () = msg_send![handler, release];
+                    return;
+                }
+                let sym_qr = nsstring_from_str("VNBarcodeSymbologyQR");
+                if !sym_qr.is_null() {
+                    let sym_arr: *mut objc::runtime::Object =
+                        msg_send![cls_arr, arrayWithObject: sym_qr];
+                    let _: () = msg_send![req, setSymbologies: sym_arr];
+                    let _: () = msg_send![sym_qr, release];
+                }
+                let cpu_sel = sel!(setUsesCPUOnly:);
+                let supports_cpu: bool = msg_send![req, respondsToSelector: cpu_sel];
+                if supports_cpu {
+                    let _: () = msg_send![req, setUsesCPUOnly: true];
+                }
+                let reqs_arr: *mut objc::runtime::Object = msg_send![cls_arr, arrayWithObject: req];
+                let mut err: *mut objc::runtime::Object = ptr::null_mut();
+                let ok: bool = msg_send![handler, performRequests: reqs_arr error: &mut err];
+                if ok {
+                    let results: *mut objc::runtime::Object = msg_send![req, results];
+                    if !results.is_null() {
+                        let count: usize = msg_send![results, count];
+                        for i in 0..count {
+                            let obs: *mut objc::runtime::Object = msg_send![results, objectAtIndex: i];
+                            if obs.is_null() {
+                                continue;
+                            }
+                            let s_obj: *mut objc::runtime::Object =
+                                msg_send![obs, payloadStringValue];
+                            if !s_obj.is_null() {
+                                let cstr: *const libc::c_char = msg_send![s_obj, UTF8String];
+                                if !cstr.is_null() {
+                                    let s = CStr::from_ptr(cstr).to_string_lossy().trim().to_string();
+                                    if !s.is_empty() && !out.contains(&s) {
+                                        out.push(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _: () = msg_send![req, release];
+                let _: () = msg_send![handler, release];
+            });
+            if !out.is_empty() {
+                return out;
+            }
+        }
+
+        // CoreImage CIDetector 兜底
+        load_coreimage();
+        let Some(cls_ci) = objc::runtime::Class::get("CIImage") else {
+            return out;
+        };
+        let Some(cls_det) = objc::runtime::Class::get("CIDetector") else {
+            return out;
+        };
+        let Some(cls_dict) = objc::runtime::Class::get("NSDictionary") else {
+            return out;
+        };
+        let Some(cls_data) = objc::runtime::Class::get("NSData") else {
+            return out;
+        };
+        let cg_opt = super::macos_imageio::decode_oriented_cgimage_from_bytes(bytes);
+
+        objc::rc::autoreleasepool(|| unsafe {
+            let ci_img: *mut objc::runtime::Object = if let Some(cg) = cg_opt {
+                msg_send![cls_ci, imageWithCGImage: cg]
+            } else {
+                let ns_data: *mut objc::runtime::Object =
+                    msg_send![cls_data, dataWithBytes: bytes.as_ptr() length: bytes.len()];
+                if ns_data.is_null() {
+                    return;
+                }
+                msg_send![cls_ci, imageWithData: ns_data]
+            };
+            if let Some(cg) = cg_opt {
+                super::macos_imageio::CFRelease(cg);
+            }
+            if ci_img.is_null() {
+                return;
+            }
+            let type_str = nsstring_from_str("CIDetectorTypeQRCode");
+            let k_acc = nsstring_from_str("CIDetectorAccuracy");
+            let v_high = nsstring_from_str("CIDetectorAccuracyHigh");
+            let opts: *mut objc::runtime::Object = msg_send![
+                cls_dict,
+                dictionaryWithObject: v_high
+                forKey: k_acc
+            ];
+            let det: *mut objc::runtime::Object =
+                msg_send![cls_det, detectorOfType: type_str context: ptr::null_mut::<objc::runtime::Object>() options: opts];
+            let _: () = msg_send![type_str, release];
+            let _: () = msg_send![k_acc, release];
+            let _: () = msg_send![v_high, release];
+            if det.is_null() {
+                return;
+            }
+            let features: *mut objc::runtime::Object = msg_send![det, featuresInImage: ci_img];
+            if features.is_null() {
+                return;
+            }
+            let count: usize = msg_send![features, count];
+            for i in 0..count {
+                let feat: *mut objc::runtime::Object = msg_send![features, objectAtIndex: i];
+                if feat.is_null() {
+                    continue;
+                }
+                let s_obj: *mut objc::runtime::Object = msg_send![feat, messageString];
+                if !s_obj.is_null() {
+                    let cstr: *const libc::c_char = msg_send![s_obj, UTF8String];
+                    if !cstr.is_null() {
+                        let s = CStr::from_ptr(cstr).to_string_lossy().trim().to_string();
+                        if !s.is_empty() && !out.contains(&s) {
+                            out.push(s);
+                        }
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    pub fn generate_qr_code_png(text: &str) -> Result<Vec<u8>, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("二维码内容不能为空".into());
+        }
+        let (size, modules) = super::pure_qr::encode_bytes_to_qr_matrix(trimmed.as_bytes())?;
+        let target_px = if size >= 80 { 440 } else { 320 };
+        unsafe { super::macos_imageio::qr_matrix_to_png(size, &modules, target_px) }
+            .ok_or_else(|| "二维码 PNG 编码失败".into())
     }
 
     pub fn generate_video_thumbnail_jpeg(path: &Path, max_pixel: u32) -> Option<Vec<u8>> {
@@ -1838,6 +2592,988 @@ pub fn pdf_with_watermark_bytes(
     {
         let _ = (pdf_bytes, text, color_mode, opacity, tiled);
         Err("当前平台暂不支持 PDF 栅格化水印导出".into())
+    }
+}
+
+/// 纯内存对证件或文件拍照执行扫描件清晰锐化增强（`bw` 高对比黑白 / `gray` 护眼灰度）
+pub fn enhance_document_scan_bytes(data: &[u8], mode: &str) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_imageio::apply_document_scan_enhance(data, mode)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (data, mode);
+        Err("当前平台暂不支持扫描件增强滤镜".into())
+    }
+}
+
+/// 解析 PDF 页码范围字符串（例如 "1, 3-5, 8" 或 "all"），返回 1-based 页码列表
+pub fn parse_page_range_spec(spec: &str, total_pages: usize) -> Result<Vec<usize>, String> {
+    if total_pages == 0 {
+        return Err("PDF 文档没有任何页面".into());
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+        return Ok((1..=total_pages).collect());
+    }
+    let normalized = trimmed.replace('，', ",").replace('－', "-").replace('～', "-");
+    let mut pages = Vec::new();
+    for part in normalized.split(',') {
+        let seg = part.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = seg.split_once('-') {
+            let start: usize = start_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("页码区间无效: {seg}"))?;
+            let end: usize = end_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("页码区间无效: {seg}"))?;
+            if start == 0 || end == 0 || start > total_pages || end > total_pages {
+                return Err(format!("页码 {seg} 超出总页数 (1~{total_pages})"));
+            }
+            if start <= end {
+                for p in start..=end {
+                    pages.push(p);
+                }
+            } else {
+                for p in (end..=start).rev() {
+                    pages.push(p);
+                }
+            }
+        } else {
+            let p: usize = seg.parse().map_err(|_| format!("页码格式无效: {seg}"))?;
+            if p == 0 || p > total_pages {
+                return Err(format!("页码 {p} 超出总页数 (1~{total_pages})"));
+            }
+            pages.push(p);
+        }
+    }
+    if pages.is_empty() {
+        return Err("请至少输入一个有效页码".into());
+    }
+    Ok(pages)
+}
+
+pub fn get_pdf_page_count(pdf_bytes: &[u8]) -> Result<usize, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_native_media::pdf_page_count(pdf_bytes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pdf_bytes;
+        Err("当前平台暂不支持读取 PDF 页数".into())
+    }
+}
+
+pub fn encrypt_pdf_bytes_with_password(pdf_bytes: &[u8], password: &str) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_native_media::encrypt_pdf_bytes(pdf_bytes, password)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pdf_bytes, password);
+        Err("当前平台暂不支持原生 PDF 密码加密".into())
+    }
+}
+
+pub fn extract_pdf_page_range_bytes(
+    pdf_bytes: &[u8],
+    page_spec: &str,
+    watermark_text: Option<&str>,
+    color_mode: &str,
+    opacity: f64,
+    tiled: bool,
+    open_password: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let total = macos_native_media::pdf_page_count(pdf_bytes)?;
+        let pages = parse_page_range_spec(page_spec, total)?;
+        let extracted = macos_native_media::extract_pdf_pages_bytes(pdf_bytes, &pages)?;
+        let wm_out = if let Some(wm) = watermark_text.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            pdf_with_watermark_bytes(&extracted, wm, color_mode, opacity, tiled)?
+        } else {
+            extracted
+        };
+        if let Some(pw) = open_password.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            encrypt_pdf_bytes_with_password(&wm_out, pw)
+        } else {
+            Ok(wm_out)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (
+            pdf_bytes,
+            page_spec,
+            watermark_text,
+            color_mode,
+            opacity,
+            tiled,
+            open_password,
+        );
+        Err("当前平台暂不支持 PDF 页码拆分导出".into())
+    }
+}
+
+/// 将任意顺序的图片与现有 PDF 文档混排合订为单一 PDF（可选加防伪水印及设置打开密码）
+pub fn merge_mixed_binder_to_pdf_bytes(
+    items: Vec<(String, Vec<u8>)>,
+    watermark_text: Option<&str>,
+    color_mode: &str,
+    opacity: f64,
+    tiled: bool,
+    open_password: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if items.is_empty() {
+        return Err("请至少选择一个 PDF 或图片进行合订".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let wm_clean = watermark_text.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let compiled_pdf = if let Some(wm) = wm_clean {
+            let mut page_images: Vec<Vec<u8>> = Vec::new();
+            for (ext, raw) in items {
+                if ext == "pdf" {
+                    let rendered = macos_imageio::render_pdf_pages_as_jpegs(&raw, 100);
+                    if rendered.is_empty() {
+                        return Err("其中一份 PDF 无法渲染，请确认未损坏且未设置打开密码".into());
+                    }
+                    page_images.extend(rendered);
+                } else {
+                    page_images.push(raw);
+                }
+            }
+            images_to_pdf_bytes(&page_images, Some(wm), color_mode, opacity, tiled, false)?
+        } else {
+            let mut pdf_chunks: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+            for (ext, raw) in items {
+                if ext == "pdf" {
+                    pdf_chunks.push(raw);
+                } else {
+                    let one_page =
+                        images_to_pdf_bytes(&[raw], None, color_mode, opacity, false, false)?;
+                    pdf_chunks.push(one_page);
+                }
+            }
+            macos_native_media::merge_pdfs_bytes(&pdf_chunks)?
+        };
+        if let Some(pw) = open_password.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            encrypt_pdf_bytes_with_password(&compiled_pdf, pw)
+        } else {
+            Ok(compiled_pdf)
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (items, watermark_text, color_mode, opacity, tiled, open_password);
+        Err("当前平台暂不支持混合 PDF 合订导出".into())
+    }
+}
+
+pub fn detect_qr_codes_in_image(data: &[u8]) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut codes = macos_native_media::detect_qr_codes(data);
+        if codes.is_empty() {
+            if let Some((w, h, luma)) = unsafe { macos_imageio::extract_luma_from_bytes(data) } {
+                if let Some(decoded) = pure_qr::decode_upright_qr(&luma, w, h) {
+                    codes.push(decoded);
+                }
+            }
+        }
+        codes
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = data;
+        Vec::new()
+    }
+}
+
+mod pure_qr {
+    struct VersionSpec {
+        ver: usize,
+        is_level_l: bool,
+        total_data: usize,
+        ec_per_block: usize,
+        g1_blocks: usize,
+        g1_data: usize,
+        g2_blocks: usize,
+        g2_data: usize,
+    }
+
+    // ISO/IEC 18004: V1..V20 使用容错级别 M (15%)，更大载荷 V21..V30 使用容错级别 L (7%)，最高承载 ~1732 字节
+    const SPECS: &[VersionSpec] = &[
+        VersionSpec { ver: 1,  is_level_l: false, total_data: 16,   ec_per_block: 10, g1_blocks: 1,  g1_data: 16,  g2_blocks: 0,  g2_data: 0 },
+        VersionSpec { ver: 2,  is_level_l: false, total_data: 28,   ec_per_block: 16, g1_blocks: 1,  g1_data: 28,  g2_blocks: 0,  g2_data: 0 },
+        VersionSpec { ver: 3,  is_level_l: false, total_data: 44,   ec_per_block: 26, g1_blocks: 1,  g1_data: 44,  g2_blocks: 0,  g2_data: 0 },
+        VersionSpec { ver: 4,  is_level_l: false, total_data: 64,   ec_per_block: 18, g1_blocks: 2,  g1_data: 32,  g2_blocks: 0,  g2_data: 0 },
+        VersionSpec { ver: 5,  is_level_l: false, total_data: 86,   ec_per_block: 24, g1_blocks: 2,  g1_data: 43,  g2_blocks: 0,  g2_data: 0 },
+        VersionSpec { ver: 6,  is_level_l: false, total_data: 108,  ec_per_block: 16, g1_blocks: 4,  g1_data: 27,  g2_blocks: 0,  g2_data: 0 },
+        VersionSpec { ver: 7,  is_level_l: false, total_data: 124,  ec_per_block: 18, g1_blocks: 4,  g1_data: 31,  g2_blocks: 0,  g2_data: 0 },
+        VersionSpec { ver: 8,  is_level_l: false, total_data: 154,  ec_per_block: 22, g1_blocks: 2,  g1_data: 38,  g2_blocks: 2,  g2_data: 39 },
+        VersionSpec { ver: 9,  is_level_l: false, total_data: 182,  ec_per_block: 22, g1_blocks: 3,  g1_data: 36,  g2_blocks: 2,  g2_data: 37 },
+        VersionSpec { ver: 10, is_level_l: false, total_data: 216,  ec_per_block: 26, g1_blocks: 4,  g1_data: 43,  g2_blocks: 1,  g2_data: 44 },
+        VersionSpec { ver: 11, is_level_l: false, total_data: 254,  ec_per_block: 30, g1_blocks: 1,  g1_data: 50,  g2_blocks: 4,  g2_data: 51 },
+        VersionSpec { ver: 12, is_level_l: false, total_data: 290,  ec_per_block: 22, g1_blocks: 6,  g1_data: 36,  g2_blocks: 2,  g2_data: 37 },
+        VersionSpec { ver: 13, is_level_l: false, total_data: 334,  ec_per_block: 22, g1_blocks: 8,  g1_data: 37,  g2_blocks: 1,  g2_data: 38 },
+        VersionSpec { ver: 14, is_level_l: false, total_data: 365,  ec_per_block: 24, g1_blocks: 4,  g1_data: 40,  g2_blocks: 5,  g2_data: 41 },
+        VersionSpec { ver: 15, is_level_l: false, total_data: 415,  ec_per_block: 24, g1_blocks: 5,  g1_data: 41,  g2_blocks: 5,  g2_data: 42 },
+        VersionSpec { ver: 16, is_level_l: false, total_data: 453,  ec_per_block: 28, g1_blocks: 7,  g1_data: 45,  g2_blocks: 3,  g2_data: 46 },
+        VersionSpec { ver: 17, is_level_l: false, total_data: 507,  ec_per_block: 28, g1_blocks: 10, g1_data: 46,  g2_blocks: 1,  g2_data: 47 },
+        VersionSpec { ver: 18, is_level_l: false, total_data: 563,  ec_per_block: 26, g1_blocks: 9,  g1_data: 43,  g2_blocks: 4,  g2_data: 44 },
+        VersionSpec { ver: 19, is_level_l: false, total_data: 627,  ec_per_block: 26, g1_blocks: 3,  g1_data: 44,  g2_blocks: 11, g2_data: 45 },
+        VersionSpec { ver: 20, is_level_l: false, total_data: 669,  ec_per_block: 26, g1_blocks: 3,  g1_data: 41,  g2_blocks: 13, g2_data: 42 },
+        VersionSpec { ver: 21, is_level_l: true,  total_data: 932,  ec_per_block: 28, g1_blocks: 4,  g1_data: 116, g2_blocks: 4,  g2_data: 117 },
+        VersionSpec { ver: 22, is_level_l: true,  total_data: 1006, ec_per_block: 28, g1_blocks: 2,  g1_data: 111, g2_blocks: 7,  g2_data: 112 },
+        VersionSpec { ver: 25, is_level_l: true,  total_data: 1276, ec_per_block: 26, g1_blocks: 8,  g1_data: 106, g2_blocks: 4,  g2_data: 107 },
+        VersionSpec { ver: 28, is_level_l: true,  total_data: 1531, ec_per_block: 30, g1_blocks: 3,  g1_data: 117, g2_blocks: 10, g2_data: 118 },
+        VersionSpec { ver: 30, is_level_l: true,  total_data: 1735, ec_per_block: 30, g1_blocks: 5,  g1_data: 115, g2_blocks: 10, g2_data: 116 },
+    ];
+
+    fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut res = 0u8;
+        for _ in 0..8 {
+            if (b & 1) != 0 {
+                res ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1D;
+            }
+            b >>= 1;
+        }
+        res
+    }
+
+    fn rs_divisor(degree: usize) -> Vec<u8> {
+        let mut poly = vec![0u8; degree];
+        poly[degree - 1] = 1;
+        let mut root = 1u8;
+        for _ in 0..degree {
+            for j in 0..degree {
+                poly[j] = gf_mul(poly[j], root);
+                if j + 1 < degree {
+                    poly[j] ^= poly[j + 1];
+                }
+            }
+            root = gf_mul(root, 2);
+        }
+        poly
+    }
+
+    fn rs_remainder(data: &[u8], div: &[u8]) -> Vec<u8> {
+        let mut res = vec![0u8; div.len()];
+        for &b in data {
+            let factor = b ^ res[0];
+            res.copy_within(1.., 0);
+            if let Some(last) = res.last_mut() {
+                *last = 0;
+            }
+            for (i, &coef) in div.iter().enumerate() {
+                res[i] ^= gf_mul(coef, factor);
+            }
+        }
+        res
+    }
+
+    fn align_positions(v: usize) -> Vec<usize> {
+        if v <= 1 {
+            return Vec::new();
+        }
+        let num_align = v / 7 + 2;
+        let step = if v == 32 {
+            26
+        } else {
+            ((v * 4 + num_align * 2 + 1) / (num_align * 2 - 2)) * 2
+        };
+        let mut pos = vec![6];
+        let mut cur = v * 4 + 10;
+        for _ in 1..num_align {
+            pos.insert(1, cur);
+            cur = cur.saturating_sub(step);
+        }
+        pos
+    }
+
+    pub fn encode_bytes_to_qr_matrix(payload: &[u8]) -> Result<(usize, Vec<bool>), String> {
+        let spec = SPECS
+            .iter()
+            .find(|s| {
+                let len_bits = if s.ver <= 9 { 8usize } else { 16usize };
+                let needed_bits = 4 + len_bits + payload.len() * 8;
+                needed_bits <= s.total_data * 8
+            })
+            .ok_or_else(|| "内容过长，请缩减至 1730 字节以内再生成二维码".to_string())?;
+
+        let len_bits = if spec.ver <= 9 { 8usize } else { 16usize };
+        let cap_bits = spec.total_data * 8;
+        let mut bits: Vec<bool> = Vec::with_capacity(cap_bits);
+        let push_bits = |dst: &mut Vec<bool>, val: usize, width: usize| {
+            for i in (0..width).rev() {
+                dst.push(((val >> i) & 1) != 0);
+            }
+        };
+        // Byte mode = 0100
+        push_bits(&mut bits, 0b0100, 4);
+        push_bits(&mut bits, payload.len(), len_bits);
+        for &b in payload {
+            push_bits(&mut bits, b as usize, 8);
+        }
+        let term = (cap_bits - bits.len()).min(4);
+        bits.extend(std::iter::repeat(false).take(term));
+        while bits.len() % 8 != 0 {
+            bits.push(false);
+        }
+        let mut pad_byte = 0xECu8;
+        while bits.len() < cap_bits {
+            push_bits(&mut bits, pad_byte as usize, 8);
+            pad_byte = if pad_byte == 0xEC { 0x11 } else { 0xEC };
+        }
+
+        let mut data_bytes = Vec::with_capacity(spec.total_data);
+        for chunk in bits.chunks_exact(8) {
+            let mut val = 0u8;
+            for &bit in chunk {
+                val = (val << 1) | (bit as u8);
+            }
+            data_bytes.push(val);
+        }
+
+        let rs_div = rs_divisor(spec.ec_per_block);
+        let mut data_blocks: Vec<&[u8]> = Vec::new();
+        let mut ec_blocks: Vec<Vec<u8>> = Vec::new();
+        let mut off = 0usize;
+        for _ in 0..spec.g1_blocks {
+            let blk = &data_bytes[off..off + spec.g1_data];
+            off += spec.g1_data;
+            ec_blocks.push(rs_remainder(blk, &rs_div));
+            data_blocks.push(blk);
+        }
+        for _ in 0..spec.g2_blocks {
+            let blk = &data_bytes[off..off + spec.g2_data];
+            off += spec.g2_data;
+            ec_blocks.push(rs_remainder(blk, &rs_div));
+            data_blocks.push(blk);
+        }
+
+        let max_data_len = spec.g1_data.max(spec.g2_data);
+        let mut stream_bytes = Vec::new();
+        for i in 0..max_data_len {
+            for blk in &data_blocks {
+                if i < blk.len() {
+                    stream_bytes.push(blk[i]);
+                }
+            }
+        }
+        for i in 0..spec.ec_per_block {
+            for ec in &ec_blocks {
+                stream_bytes.push(ec[i]);
+            }
+        }
+
+        let size = 17 + 4 * spec.ver;
+        let mut base = vec![false; size * size];
+        let mut func = vec![false; size * size];
+        let set_fn = |grid: &mut [bool], fgrid: &mut [bool], r: usize, c: usize, val: bool| {
+            grid[r * size + c] = val;
+            fgrid[r * size + c] = true;
+        };
+
+        // 3 个定位符及 1 模块白边隔离带
+        for &(tr, tc) in &[(0usize, 0usize), (0, size - 7), (size - 7, 0)] {
+            for dr in -1isize..=7 {
+                for dc in -1isize..=7 {
+                    let rr = tr as isize + dr;
+                    let cc = tc as isize + dc;
+                    if rr < 0 || cc < 0 || rr >= size as isize || cc >= size as isize {
+                        continue;
+                    }
+                    let dist = dr.abs().max(dc.abs()).max((dr - 3).abs().max((dc - 3).abs()));
+                    let _ = dist;
+                    let in_finder = (0..=6).contains(&dr) && (0..=6).contains(&dc);
+                    let dark = in_finder
+                        && (dr == 0
+                            || dr == 6
+                            || dc == 0
+                            || dc == 6
+                            || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                    set_fn(&mut base, &mut func, rr as usize, cc as usize, dark);
+                }
+            }
+        }
+
+        // 校正图形
+        let aligns = align_positions(spec.ver);
+        for (i, &ar) in aligns.iter().enumerate() {
+            for (j, &ac) in aligns.iter().enumerate() {
+                if (i == 0 && j == 0)
+                    || (i == 0 && j == aligns.len() - 1)
+                    || (i == aligns.len() - 1 && j == 0)
+                {
+                    continue;
+                }
+                for dr in -2isize..=2 {
+                    for dc in -2isize..=2 {
+                        let dark = dr.abs().max(dc.abs()) != 1;
+                        set_fn(
+                            &mut base,
+                            &mut func,
+                            (ar as isize + dr) as usize,
+                            (ac as isize + dc) as usize,
+                            dark,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 时序线
+        for i in 8..size - 8 {
+            set_fn(&mut base, &mut func, 6, i, i % 2 == 0);
+            set_fn(&mut base, &mut func, i, 6, i % 2 == 0);
+        }
+
+        // 预留格式区（+暗模块）
+        for i in 0..=8 {
+            if i != 6 {
+                set_fn(&mut base, &mut func, 8, i, false);
+                set_fn(&mut base, &mut func, i, 8, false);
+            }
+        }
+        for i in 0..8 {
+            set_fn(&mut base, &mut func, 8, size - 8 + i, false);
+        }
+        for i in 0..7 {
+            set_fn(&mut base, &mut func, size - 7 + i, 8, false);
+        }
+        set_fn(&mut base, &mut func, size - 8, 8, true);
+
+        // 版本信息 (v >= 7)
+        if spec.ver >= 7 {
+            let mut vbits = (spec.ver as u32) << 12;
+            for i in (12..=17).rev() {
+                if ((vbits >> i) & 1) != 0 {
+                    vbits ^= 0x1F25 << (i - 12);
+                }
+            }
+            let ver_info = ((spec.ver as u32) << 12) | vbits;
+            for i in 0..18 {
+                let dark = ((ver_info >> i) & 1) != 0;
+                let a = size - 11 + (i % 3);
+                let b = i / 3;
+                set_fn(&mut base, &mut func, a, b, dark);
+                set_fn(&mut base, &mut func, b, a, dark);
+            }
+        }
+
+        // 按蛇形 Z 字路径填充编码数据（尚未加掩码）
+        let mut bit_idx = 0usize;
+        let total_stream_bits = stream_bytes.len() * 8;
+        let mut col = (size - 1) as isize;
+        let mut upward = true;
+        while col >= 1 {
+            if col == 6 {
+                col -= 1;
+            }
+            for step in 0..size {
+                let r = if upward { size - 1 - step } else { step };
+                for dc in 0..=1isize {
+                    let cc = (col - dc) as usize;
+                    if !func[r * size + cc] {
+                        let bit = if bit_idx < total_stream_bits {
+                            ((stream_bytes[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) != 0
+                        } else {
+                            false
+                        };
+                        base[r * size + cc] = bit;
+                        bit_idx += 1;
+                    }
+                }
+            }
+            upward = !upward;
+            col -= 2;
+        }
+
+        let ec_bits: u32 = if spec.is_level_l { 0b01 } else { 0b00 };
+        let apply_mask = |mask: usize| -> Vec<bool> {
+            let mut m = base.clone();
+            for r in 0..size {
+                for c in 0..size {
+                    if !func[r * size + c] {
+                        let inv = match mask {
+                            0 => (r + c) % 2 == 0,
+                            1 => r % 2 == 0,
+                            2 => c % 3 == 0,
+                            3 => (r + c) % 3 == 0,
+                            4 => (r / 2 + c / 3) % 2 == 0,
+                            5 => (r * c) % 2 + (r * c) % 3 == 0,
+                            6 => ((r * c) % 2 + (r * c) % 3) % 2 == 0,
+                            _ => ((r + c) % 2 + (r * c) % 3) % 2 == 0,
+                        };
+                        if inv {
+                            m[r * size + c] = !m[r * size + c];
+                        }
+                    }
+                }
+            }
+            // 写入 15 位格式信息
+            let data5 = (ec_bits << 3) | (mask as u32);
+            let mut fbits = data5 << 10;
+            for i in (10..=14).rev() {
+                if ((fbits >> i) & 1) != 0 {
+                    fbits ^= 0x537 << (i - 10);
+                }
+            }
+            let fmt = ((data5 << 10) | fbits) ^ 0x5412;
+            let tl_coords: [(usize, usize); 15] = [
+                (0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (7, 8), (8, 8),
+                (8, 7), (8, 5), (8, 4), (8, 3), (8, 2), (8, 1), (8, 0),
+            ];
+            for (bit_pos, &(rr, cc)) in tl_coords.iter().enumerate() {
+                m[rr * size + cc] = ((fmt >> bit_pos) & 1) != 0;
+            }
+            for bit_pos in 0..8 {
+                m[8 * size + (size - 1 - bit_pos)] = ((fmt >> bit_pos) & 1) != 0;
+            }
+            for bit_pos in 8..15 {
+                m[(size - 15 + bit_pos) * size + 8] = ((fmt >> bit_pos) & 1) != 0;
+            }
+            m
+        };
+
+        let penalty_score = |m: &[bool]| -> u32 {
+            let mut score = 0u32;
+            // N1 + N3 简化评估 + N2 2x2 同色块（快速且足够选出低干扰掩码）
+            for r in 0..size {
+                let mut run_len = 1u32;
+                let mut prev = m[r * size];
+                for c in 1..size {
+                    let cur = m[r * size + c];
+                    if cur == prev {
+                        run_len += 1;
+                        if run_len == 5 {
+                            score += 3;
+                        } else if run_len > 5 {
+                            score += 1;
+                        }
+                    } else {
+                        prev = cur;
+                        run_len = 1;
+                    }
+                    if r + 1 < size {
+                        let a = m[r * size + c - 1];
+                        if a == cur && a == m[(r + 1) * size + c - 1] && a == m[(r + 1) * size + c] {
+                            score += 3;
+                        }
+                    }
+                }
+            }
+            for c in 0..size {
+                let mut run_len = 1u32;
+                let mut prev = m[c];
+                for r in 1..size {
+                    let cur = m[r * size + c];
+                    if cur == prev {
+                        run_len += 1;
+                        if run_len == 5 {
+                            score += 3;
+                        } else if run_len > 5 {
+                            score += 1;
+                        }
+                    } else {
+                        prev = cur;
+                        run_len = 1;
+                    }
+                }
+            }
+            score
+        };
+
+        let mut best_mask = apply_mask(0);
+        let mut best_score = penalty_score(&best_mask);
+        for mask in 1..8 {
+            let cand = apply_mask(mask);
+            let s = penalty_score(&cand);
+            if s < best_score {
+                best_score = s;
+                best_mask = cand;
+            }
+        }
+        Ok((size, best_mask))
+    }
+
+    fn build_func_mask(ver: usize) -> Vec<bool> {
+        let size = 17 + 4 * ver;
+        let mut func = vec![false; size * size];
+        for &(tr, tc) in &[(0usize, 0usize), (0, size - 7), (size - 7, 0)] {
+            for dr in -1isize..=7 {
+                for dc in -1isize..=7 {
+                    let rr = tr as isize + dr;
+                    let cc = tc as isize + dc;
+                    if rr >= 0 && cc >= 0 && rr < size as isize && cc < size as isize {
+                        func[rr as usize * size + cc as usize] = true;
+                    }
+                }
+            }
+        }
+        let aligns = align_positions(ver);
+        for (i, &ar) in aligns.iter().enumerate() {
+            for (j, &ac) in aligns.iter().enumerate() {
+                if (i == 0 && j == 0)
+                    || (i == 0 && j == aligns.len() - 1)
+                    || (i == aligns.len() - 1 && j == 0)
+                {
+                    continue;
+                }
+                for dr in -2isize..=2 {
+                    for dc in -2isize..=2 {
+                        let rr = (ar as isize + dr) as usize;
+                        let cc = (ac as isize + dc) as usize;
+                        func[rr * size + cc] = true;
+                    }
+                }
+            }
+        }
+        for i in 8..size - 8 {
+            func[6 * size + i] = true;
+            func[i * size + 6] = true;
+        }
+        for i in 0..=8 {
+            if i != 6 {
+                func[8 * size + i] = true;
+                func[i * size + 8] = true;
+            }
+        }
+        for i in 0..8 {
+            func[8 * size + (size - 8 + i)] = true;
+        }
+        for i in 0..7 {
+            func[(size - 7 + i) * size + 8] = true;
+        }
+        func[(size - 8) * size + 8] = true;
+        if ver >= 7 {
+            for i in 0..18 {
+                let a = size - 11 + (i % 3);
+                let b = i / 3;
+                func[a * size + b] = true;
+                func[b * size + a] = true;
+            }
+        }
+        func
+    }
+
+    fn check_11311(counts: &[usize; 5]) -> Option<f64> {
+        let tot: usize = counts.iter().sum();
+        if tot < 7 {
+            return None;
+        }
+        let u = tot as f64 / 7.0;
+        if u < 1.5 {
+            return None;
+        }
+        let tol = u * 0.65;
+        let ok = ((counts[0] as f64) - u).abs() <= tol
+            && ((counts[1] as f64) - u).abs() <= tol
+            && ((counts[2] as f64) - 3.0 * u).abs() <= tol * 1.8
+            && ((counts[3] as f64) - u).abs() <= tol
+            && ((counts[4] as f64) - u).abs() <= tol;
+        if ok { Some(u) } else { None }
+    }
+
+    pub fn decode_upright_qr(luma: &[u8], w: usize, h: usize) -> Option<String> {
+        if w < 21 || h < 21 || luma.len() < w * h {
+            return None;
+        }
+        let mut min_l = 255u8;
+        let mut max_l = 0u8;
+        for &v in luma.iter().step_by(7) {
+            if v < min_l { min_l = v; }
+            if v > max_l { max_l = v; }
+        }
+        if max_l.saturating_sub(min_l) < 40 {
+            return None;
+        }
+        let thresh = ((min_l as u16 + max_l as u16) / 2) as u8;
+        let is_dark = |x: usize, y: usize| -> bool { luma[y * w + x] < thresh };
+
+        let verify_vertical = |cx: usize, cy: usize, est_u: f64| -> Option<(f64, f64)> {
+            if cx >= w || cy >= h || !is_dark(cx, cy) {
+                return None;
+            }
+            let max_scan = (est_u * 6.0).ceil() as usize;
+            let mut y = cy as isize;
+            let mut c2 = 0usize;
+            while y >= 0 && is_dark(cx, y as usize) && c2 < max_scan { c2 += 1; y -= 1; }
+            let mut c1 = 0usize;
+            while y >= 0 && !is_dark(cx, y as usize) && c1 < max_scan { c1 += 1; y -= 1; }
+            let mut c0 = 0usize;
+            while y >= 0 && is_dark(cx, y as usize) && c0 < max_scan { c0 += 1; y -= 1; }
+            let mut yd = cy as isize + 1;
+            while yd < h as isize && is_dark(cx, yd as usize) && c2 < max_scan { c2 += 1; yd += 1; }
+            let bot_center_end = yd as f64;
+            let mut c3 = 0usize;
+            while yd < h as isize && !is_dark(cx, yd as usize) && c3 < max_scan { c3 += 1; yd += 1; }
+            let mut c4 = 0usize;
+            while yd < h as isize && is_dark(cx, yd as usize) && c4 < max_scan { c4 += 1; yd += 1; }
+            if let Some(vu) = check_11311(&[c0, c1, c2, c3, c4]) {
+                let real_cy = bot_center_end - (c2 as f64) * 0.5;
+                Some((real_cy, (est_u + vu) * 0.5))
+            } else {
+                None
+            }
+        };
+
+        let mut clusters: Vec<(f64, f64, f64, usize)> = Vec::new();
+        for y in (0..h).step_by(2) {
+            let mut state_len = [0usize; 5];
+            let mut cur_state = 0usize;
+            for x in 0..w {
+                let dark = is_dark(x, y);
+                if (cur_state % 2 == 0) == dark {
+                    state_len[cur_state] += 1;
+                } else if cur_state == 4 {
+                    if let Some(hu) = check_11311(&state_len) {
+                        let cx = x as f64 - state_len[4] as f64 - state_len[3] as f64 - (state_len[2] as f64) * 0.5;
+                        if let Some((real_cy, avg_u)) = verify_vertical(cx.round() as usize, y, hu) {
+                            let mut merged = false;
+                            for cl in &mut clusters {
+                                if (cl.0 - cx).abs() < avg_u * 3.0 && (cl.1 - real_cy).abs() < avg_u * 3.0 {
+                                    let n = cl.3 as f64;
+                                    cl.0 = (cl.0 * n + cx) / (n + 1.0);
+                                    cl.1 = (cl.1 * n + real_cy) / (n + 1.0);
+                                    cl.2 = (cl.2 * n + avg_u) / (n + 1.0);
+                                    cl.3 += 1;
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                            if !merged && clusters.len() < 24 {
+                                clusters.push((cx, real_cy, avg_u, 1));
+                            }
+                        }
+                    }
+                    state_len = [state_len[2], state_len[3], state_len[4], 1, 0];
+                    cur_state = 3;
+                } else {
+                    cur_state += 1;
+                    state_len[cur_state] = 1;
+                }
+            }
+        }
+        if clusters.len() < 3 {
+            return None;
+        }
+
+        // 检查三元组构成的 L 形定位点 (TL, TR, BL)
+        for i in 0..clusters.len() {
+            for j in 0..clusters.len() {
+                if i == j { continue; }
+                for k in 0..clusters.len() {
+                    if k == i || k == j { continue; }
+                    let tl = clusters[i];
+                    let tr = clusters[j];
+                    let bl = clusters[k];
+                    let dx = tr.0 - tl.0;
+                    let dy = bl.1 - tl.1;
+                    if dx < 20.0 || dy < 20.0 { continue; }
+                    if (tr.1 - tl.1).abs() > dx * 0.15 || (bl.0 - tl.0).abs() > dy * 0.15 {
+                        continue;
+                    }
+                    if (dx - dy).abs() > dx.max(dy) * 0.15 {
+                        continue;
+                    }
+                    let est_u = (tl.2 + tr.2 + bl.2) / 3.0;
+                    let est_ver = (((dx / est_u) + 7.0 - 17.0) / 4.0).round() as isize;
+                    for dv in [0isize, -1, 1] {
+                        let v = est_ver + dv;
+                        if !(1..=30).contains(&v) { continue; }
+                        let ver = v as usize;
+                        let size = 17 + 4 * ver;
+                        let px = dx / (size - 7) as f64;
+                        let py = dy / (size - 7) as f64;
+                        let x0 = tl.0 - 3.0 * px;
+                        let y0 = tl.1 - 3.0 * py;
+                        let sample = |r: usize, c: usize| -> bool {
+                            let sx = (x0 + c as f64 * px).round() as isize;
+                            let sy = (y0 + r as f64 * py).round() as isize;
+                            if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
+                                is_dark(sx as usize, sy as usize)
+                            } else {
+                                false
+                            }
+                        };
+                        if !sample(3, 3) || sample(1, 1) || !sample(3, size - 4) || !sample(size - 4, 3) {
+                            continue;
+                        }
+                        let tl_coords: [(usize, usize); 15] = [
+                            (0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (7, 8), (8, 8),
+                            (8, 7), (8, 5), (8, 4), (8, 3), (8, 2), (8, 1), (8, 0),
+                        ];
+                        let mut raw_fmt = 0u32;
+                        for (bit_pos, &(rr, cc)) in tl_coords.iter().enumerate() {
+                            if sample(rr, cc) {
+                                raw_fmt |= 1 << bit_pos;
+                            }
+                        }
+                        let mut best_fmt: Option<(bool, usize, u32)> = None;
+                        for ec_choice in [false, true] {
+                            let ec_bits: u32 = if ec_choice { 0b01 } else { 0b00 };
+                            for mask in 0..8usize {
+                                let data5 = (ec_bits << 3) | (mask as u32);
+                                let mut fbits = data5 << 10;
+                                for b in (10..=14).rev() {
+                                    if ((fbits >> b) & 1) != 0 {
+                                        fbits ^= 0x537 << (b - 10);
+                                    }
+                                }
+                                let valid_fmt = ((data5 << 10) | fbits) ^ 0x5412;
+                                let dist = (raw_fmt ^ valid_fmt).count_ones();
+                                if dist <= 3 && best_fmt.map(|b| dist < b.2).unwrap_or(true) {
+                                    best_fmt = Some((ec_choice, mask, dist));
+                                }
+                            }
+                        }
+                        let Some((is_l, mask, _)) = best_fmt else { continue };
+                        let Some(spec) = SPECS.iter().find(|s| s.ver == ver && s.is_level_l == is_l) else {
+                            continue;
+                        };
+                        let func = build_func_mask(ver);
+                        let total_cw = spec.total_data
+                            + spec.ec_per_block * (spec.g1_blocks + spec.g2_blocks);
+                        let mut stream = vec![0u8; total_cw];
+                        let mut bit_idx = 0usize;
+                        let mut col = (size - 1) as isize;
+                        let mut upward = true;
+                        while col >= 1 {
+                            if col == 6 { col -= 1; }
+                            for step in 0..size {
+                                let r = if upward { size - 1 - step } else { step };
+                                for dc in 0..=1isize {
+                                    let cc = (col - dc) as usize;
+                                    if !func[r * size + cc] && bit_idx < total_cw * 8 {
+                                        let inv = match mask {
+                                            0 => (r + cc) % 2 == 0,
+                                            1 => r % 2 == 0,
+                                            2 => cc % 3 == 0,
+                                            3 => (r + cc) % 3 == 0,
+                                            4 => (r / 2 + cc / 3) % 2 == 0,
+                                            5 => (r * cc) % 2 + (r * cc) % 3 == 0,
+                                            6 => ((r * cc) % 2 + (r * cc) % 3) % 2 == 0,
+                                            _ => ((r + cc) % 2 + (r * cc) % 3) % 2 == 0,
+                                        };
+                                        let val = sample(r, cc) ^ inv;
+                                        if val {
+                                            stream[bit_idx / 8] |= 1 << (7 - (bit_idx % 8));
+                                        }
+                                        bit_idx += 1;
+                                    }
+                                }
+                            }
+                            upward = !upward;
+                            col -= 2;
+                        }
+
+                        // 反交织并检验每一块的 RS 校验和
+                        let tot_blks = spec.g1_blocks + spec.g2_blocks;
+                        let mut data_blks: Vec<Vec<u8>> = Vec::with_capacity(tot_blks);
+                        for b in 0..tot_blks {
+                            let cap = if b < spec.g1_blocks { spec.g1_data } else { spec.g2_data };
+                            data_blks.push(Vec::with_capacity(cap + spec.ec_per_block));
+                        }
+                        let mut spos = 0usize;
+                        let max_dl = spec.g1_data.max(spec.g2_data);
+                        for idx in 0..max_dl {
+                            for b in 0..tot_blks {
+                                let target = if b < spec.g1_blocks { spec.g1_data } else { spec.g2_data };
+                                if idx < target && spos < stream.len() {
+                                    data_blks[b].push(stream[spos]);
+                                    spos += 1;
+                                }
+                            }
+                        }
+                        for _ in 0..spec.ec_per_block {
+                            for b in 0..tot_blks {
+                                if spos < stream.len() {
+                                    data_blks[b].push(stream[spos]);
+                                    spos += 1;
+                                }
+                            }
+                        }
+                        let rs_div = rs_divisor(spec.ec_per_block);
+                        let all_valid = data_blks
+                            .iter()
+                            .all(|blk| rs_remainder(blk, &rs_div).iter().all(|&z| z == 0));
+                        if !all_valid {
+                            continue;
+                        }
+
+                        let mut flat_bits: Vec<u8> = Vec::with_capacity(spec.total_data * 8);
+                        for (b, blk) in data_blks.iter().enumerate() {
+                            let dlen = if b < spec.g1_blocks { spec.g1_data } else { spec.g2_data };
+                            for &byte in &blk[..dlen] {
+                                for sh in (0..8).rev() {
+                                    flat_bits.push((byte >> sh) & 1);
+                                }
+                            }
+                        }
+                        let mut bp = 0usize;
+                        let read_bits = |pos: &mut usize, n: usize| -> Option<usize> {
+                            if *pos + n > flat_bits.len() { return None; }
+                            let mut val = 0usize;
+                            for i in 0..n {
+                                val = (val << 1) | (flat_bits[*pos + i] as usize);
+                            }
+                            *pos += n;
+                            Some(val)
+                        };
+                        let mut decoded_bytes = Vec::new();
+                        while let Some(mode) = read_bits(&mut bp, 4) {
+                            if mode == 0 {
+                                break;
+                            } else if mode == 0b0100 {
+                                let len_w = if ver <= 9 { 8 } else { 16 };
+                                let Some(cnt) = read_bits(&mut bp, len_w) else { break };
+                                for _ in 0..cnt {
+                                    let Some(by) = read_bits(&mut bp, 8) else { break };
+                                    decoded_bytes.push(by as u8);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Ok(s) = String::from_utf8(decoded_bytes) {
+                            let clean = s.trim().to_string();
+                            if !clean.is_empty() {
+                                return Some(clean);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+pub fn generate_qr_code_png_bytes(text: &str) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_native_media::generate_qr_code_png(text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Err("当前平台暂不支持离线二维码生成".into())
     }
 }
 
@@ -2528,7 +4264,7 @@ mod tests {
         assert_eq!(parse_jpeg_dimensions(&collage_jpg), Some((1240, 1754, 3)));
 
         let collage_pdf = id_card_a4_collage_bytes(
-            &[bmp, jpeg],
+            &[bmp.clone(), jpeg.clone()],
             Some("仅限审核"),
             "slate",
             0.30,
@@ -2542,5 +4278,54 @@ mod tests {
             pdf_with_watermark_bytes(&collage_pdf, "内部合同禁止外传", "crimson", 0.4, true)
                 .unwrap();
         assert!(watermarked_pdf.starts_with(b"%PDF-1.4"));
+
+        // 测试文档扫描件增强、混合 PDF+图片合订、页码提取与原生 PDF 密码加密、二维码生成与离线识别
+        let scan_bw = enhance_document_scan_bytes(&bmp, "bw").unwrap();
+        assert!(scan_bw.starts_with(&[0xFF, 0xD8]));
+        let scan_gray = enhance_document_scan_bytes(&jpeg, "gray").unwrap();
+        assert!(scan_gray.starts_with(&[0xFF, 0xD8]));
+
+        let merged_enc = merge_mixed_binder_to_pdf_bytes(
+            vec![
+                ("pdf".to_string(), collage_pdf.clone()),
+                ("jpg".to_string(), scan_bw.clone()),
+            ],
+            None,
+            "crimson",
+            0.35,
+            true,
+            Some("PdfSecret#2027"),
+        )
+        .unwrap();
+        assert!(merged_enc.starts_with(b"%PDF-"));
+        assert_eq!(get_pdf_page_count(&merged_enc).unwrap(), 2);
+
+        let extracted_p2 = extract_pdf_page_range_bytes(
+            &merge_mixed_binder_to_pdf_bytes(
+                vec![
+                    ("pdf".to_string(), collage_pdf),
+                    ("jpg".to_string(), scan_bw),
+                ],
+                None,
+                "crimson",
+                0.35,
+                true,
+                None,
+            )
+            .unwrap(),
+            "2",
+            Some("单页水印"),
+            "slate",
+            0.30,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(get_pdf_page_count(&extracted_p2).unwrap(), 1);
+
+        let qr_png = generate_qr_code_png_bytes("https://filelocker.local/verify?id=2027").unwrap();
+        assert!(qr_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let detected = detect_qr_codes_in_image(&qr_png);
+        assert_eq!(detected, vec!["https://filelocker.local/verify?id=2027".to_string()]);
     }
 }

@@ -26,6 +26,8 @@ const state = {
   sortBy: 'time',
   sortAsc: false,
   hasSavedPassword: false,
+  hasSessionPin: false,
+  lastAnchorId: null,
   autoLockMinutes: 5,
   idleTimer: null,
   lastActivity: Date.now(),
@@ -148,7 +150,12 @@ const SF_ICON_PATHS = {
   redact: '<rect x="3.5" y="4.5" width="17" height="15" rx="2.4"/><path d="M8.5 9.5h3v3h-3zM12.5 9.5h3v3h-3zM8.5 13.5h3v2.5h-3z"/>',
   'chevron-right': '<path d="M9.5 6.5l5.5 5.5-5.5 5.5"/>',
   bell: '<path d="M6.2 14.5v-3.8a5.8 5.8 0 0 1 11.6 0v3.8l1.6 2.5H4.6l1.6-2.5z"/><path d="M10 19.2a2.2 2.2 0 0 0 4 0"/>',
-  ellipsis: '<circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none"/>'
+  ellipsis: '<circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
+  qr: '<rect x="4" y="4" width="6.5" height="6.5" rx="1"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1"/><path d="M14 14h2v2h-2zM18 14h2v2h-2zM14 18h2v2h-2zM18 18h2v2h-2z"/>',
+  printer: '<path d="M7 8V4h10v4"/><rect x="4" y="8" width="16" height="8" rx="2"/><rect x="7" y="14" width="10" height="6" rx="1"/>',
+  scissors: '<circle cx="6.5" cy="7.5" r="2.5"/><circle cx="6.5" cy="16.5" r="2.5"/><path d="M8.6 9.1L19 17M8.6 14.9L19 7"/>',
+  sparkles: '<path d="M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/>',
+  layers: '<polygon points="12 3.5 3.5 8 12 12.5 20.5 8 12 3.5"/><path d="M3.5 12l8.5 4.5 8.5-4.5"/><path d="M3.5 16l8.5 4.5 8.5-4.5"/>'
 };
 
 const I18N_EN = {
@@ -199,6 +206,12 @@ const I18N_EN = {
   '历史版本快照…': 'Version History…',
   '设置限时自毁…': 'Set Self-Destruct…',
   '局部打码导出…': 'Redact & Export…',
+  '扫描件锐化增强…': 'Scan Enhancement…',
+  '识别图中二维码…': 'Read QR Code…',
+  '生成离线二维码…': 'Generate QR Code…',
+  'PDF 按页拆分导出…': 'Split PDF Pages…',
+  '按规则自动分类打标…': 'Auto-Tag Assets…',
+  '会话快捷数字 PIN 解锁…': 'Session Quick PIN…',
   '加水印安全导出…': 'Watermark Export…',
   '合成为 PDF 导出…': 'Export as PDF…',
   '打包为 .flock 分享包…': 'Pack as .flock…',
@@ -616,6 +629,7 @@ async function switchVault(vaultId) {
     state.selectedIds.clear();
     state.multiSelectMode = false;
     state.hasSavedPassword = info.has_saved_password;
+    state.hasSessionPin = await invoke('has_session_pin').catch(() => false);
     if (state.lockoutInterval) { clearInterval(state.lockoutInterval); state.lockoutInterval = null; }
     state.lockoutRemaining = 0;
     await loadVaultsInfo();
@@ -645,7 +659,7 @@ function resetIdleTimer() {
 }
 async function initAutoLockListener() {
   try {
-    await listen('vault-auto-locked', () => {
+    await listen('vault-auto-locked', async () => {
       if (state.screen !== 'main') return;
       closeModal();
       state.entries = [];
@@ -656,6 +670,7 @@ async function initAutoLockListener() {
       state.multiSelectMode = false;
       state.searchQuery = '';
       if (state.currentVault) state.currentVault.is_unlocked = false;
+      state.hasSessionPin = await invoke('has_session_pin').catch(() => false);
       state.screen = 'unlock';
       render();
       showToast('长时间无操作，已自动锁定');
@@ -1108,10 +1123,70 @@ function renderUnlock() {
     el('button', { type: 'button', class: 'link-btn', title: '用恢复码找回并重置密码', onclick: goRecovery }, '忘记密码？')
   ]);
 
+  let pinSection = null;
+  let pinInput = null;
+  if (state.hasSessionPin) {
+    pinInput = el('input', {
+      type: 'password',
+      id: 'pinUnlockInput',
+      class: 'form-input',
+      style: 'flex:1;margin-bottom:0;letter-spacing:0.25em;text-align:center;font-weight:600;',
+      maxlength: '12',
+      inputmode: 'numeric',
+      placeholder: '输入 4~12 位会话快捷 PIN'
+    });
+    const pinBtn = el('button', {
+      type: 'button',
+      id: 'pinUnlockBtn',
+      class: 'btn btn-secondary',
+      style: 'width:auto;padding:8px 14px;white-space:nowrap;',
+      onclick: () => doPinUnlock()
+    }, '快捷 PIN 解锁');
+    const doPinUnlock = async () => {
+      if (unlocking || state.lockoutRemaining > 0) return;
+      const pv = (pinInput.value || '').trim();
+      errDiv.textContent = '';
+      if (!pv) { errDiv.textContent = '请输入会话快捷 PIN'; return; }
+      unlocking = true;
+      setButtonLoading(pinBtn, true, '验证中…', '快捷 PIN 解锁', [pinInput, pwd, unlockBtn]);
+      await waitNextPaint();
+      try {
+        const entries = await invoke('unlock_with_pin', { pin: pv });
+        state.entries = entries;
+        if (state.currentVault) state.currentVault.is_unlocked = true;
+        enterMain();
+      } catch (e) {
+        errDiv.textContent = String(e || 'PIN 解锁失败');
+        setButtonLoading(pinBtn, false, '', '快捷 PIN 解锁', [pinInput, pwd, unlockBtn]);
+        unlocking = false;
+        const stillHasPin = await invoke('has_session_pin').catch(() => false);
+        state.hasSessionPin = !!stillHasPin;
+        if (!state.hasSessionPin) {
+          if (pinSection) pinSection.style.display = 'none';
+          pwd.focus();
+        } else {
+          pinInput.value = '';
+          pinInput.focus();
+        }
+      }
+    };
+    pinInput.addEventListener('keydown', e => { if (e.key === 'Enter') doPinUnlock(); });
+    pinSection = el('div', { class: 'pin-unlock-box', id: 'pinUnlockSection' }, [
+      el('div', { class: 'pin-unlock-label' }, [
+        el('span', { html: sfIcon('key', 13, 2), style: 'display:inline-flex;' }),
+        '会话快捷数字 PIN（免钥匙串交互 · 仅内存）'
+      ]),
+      el('div', { class: 'pin-unlock-row' }, [pinInput, pinBtn])
+    ]);
+  }
+
   pane.append(
     createAuthBadgeNode('lock', 'auth-form-icon hide-on-split'),
     el('div', { class: 'auth-title', 'data-tauri-drag-region': '' }, '解锁保险箱'),
-    vaultPill,
+    vaultPill
+  );
+  if (pinSection) pane.append(pinSection);
+  pane.append(
     pwdField.wrap,
     controlsRow,
     errDiv,
@@ -1124,6 +1199,8 @@ function renderUnlock() {
 
   if (state.lockoutRemaining > 0) {
     startLockoutCountdown(state.lockoutRemaining, unlockBtn, pwd, errDiv);
+  } else if (pinInput) {
+    setTimeout(() => pinInput.focus(), 50);
   } else {
     setTimeout(() => pwd.focus(), 50);
   }
@@ -1303,13 +1380,14 @@ function enterMain() {
   resetIdleTimer();
   (async () => {
     try {
-      const edits = await invoke('list_active_edits');
-      state.activeEdits = new Set(edits.map(x => x.entry_id));
+      const edits = await invoke('list_active_edits').catch(() => []);
+      state.activeEdits = new Set((Array.isArray(edits) ? edits : []).map(x => x.entry_id));
       state.privacyScreenProtection = await invoke('get_privacy_screen_protection');
       state.shredSourceEnabled = await invoke('get_shred_source');
       state.stripExifOnImport = await invoke('get_strip_exif_on_import').catch(() => false);
       state.biometricsAvailable = await invoke('is_biometrics_available').catch(() => false);
       state.biometricsEnabled = await invoke('get_biometrics_enabled').catch(() => true);
+      state.hasSessionPin = await invoke('has_session_pin').catch(() => false);
       render();
       if (state.pendingTrayAction === 'quick-note') {
         state.pendingTrayAction = null;
@@ -1785,6 +1863,9 @@ function renderMain() {
   } else {
     const selectedEntries = state.entries.filter(e => state.selectedIds.has(e.id));
     const selectedImageIds = selectedEntries.filter(isSupportedImageEntry).map(e => e.id);
+    const selectedPdfOrImgIds = selectedEntries
+      .filter(e => isSupportedImageEntry(e) || (e.kind === 'file' && e.name.toLowerCase().endsWith('.pdf')))
+      .map(e => e.id);
     const actionButtons = [
       el('button', {
         class: 'btn btn-outline',
@@ -1811,6 +1892,13 @@ function renderMain() {
         onclick: () => showBulkExpirationModal(Array.from(state.selectedIds))
       }, '设自毁…')
     ];
+    if (selectedPdfOrImgIds.length > 0) {
+      actionButtons.push(el('button', {
+        id: 'mixedBinderActionBtn',
+        class: 'btn btn-outline',
+        onclick: () => showMixedPdfBinderModal(selectedPdfOrImgIds)
+      }, '合订加密 PDF…'));
+    }
     if (selectedImageIds.length > 0) {
       actionButtons.push(el('button', {
         class: 'btn btn-outline',
@@ -1843,6 +1931,7 @@ function renderMain() {
   }
 
   const listContainer = el('div', { class: 'list-container', id: 'listContainer' });
+  bindMarqueeSelection(listContainer);
   let activeBytes = 0;
   let trashBytes = 0;
   for (const e of state.entries) {
@@ -1857,12 +1946,13 @@ function renderMain() {
     el('span', { style: 'opacity:0.75;' }, t('AES-256-GCM 本地离线加密'))
   ]);
 
-  // 回收站专属保护状态条 / 证件到期提醒横幅（常规浏览下不叠加多余顶栏）
+  // 回收站专属保护状态条 / 证件到期提醒横幅 / 未打标签自动分类建议横幅（常规浏览下不叠加多余顶栏）
   const showReminderBanner = !isTrash && dueReminderCount > 0 && !state.reminderBannerDismissed && state.filterType !== 'reminders';
+  const showAutoTagBanner = !isTrash && state.filterType === 'untagged' && state.filteredEntries.length > 0;
   const filterBar = el('div', {
     class: 'filter-bar',
     id: 'filterBar',
-    style: (isTrash || showReminderBanner) ? '' : 'display:none;'
+    style: (isTrash || showReminderBanner || showAutoTagBanner) ? '' : 'display:none;'
   });
   if (isTrash) {
     const retentionText = state.trashRetentionDays > 0
@@ -1899,6 +1989,21 @@ function renderMain() {
         style: 'width:auto;padding:3px 8px;font-size:11.5px;',
         onclick: () => { state.reminderBannerDismissed = true; render(); }
       }, '暂不提醒')
+    );
+  } else if (showAutoTagBanner) {
+    filterBar.append(
+      el('span', {
+        style: 'font-size: 12px; color: var(--text); white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; margin-right: auto;'
+      }, [
+        el('span', { html: sfIcon('sparkles', 14, 1.9), style: 'display:inline-flex;color:var(--primary);' }),
+        `当前有 ${state.filteredEntries.length} 项未归类资产，可按文件名与 OCR 关键字一键自动打标`
+      ]),
+      el('button', {
+        id: 'autoTagBannerBtn',
+        class: 'btn btn-secondary',
+        style: 'width:auto;padding:3px 12px;font-size:11.5px;',
+        onclick: () => autoTagAction()
+      }, '按规则自动分类打标')
     );
   }
 
@@ -2381,6 +2486,10 @@ function renderGridCard(entry, observer, thumbQueue) {
 
   card.addEventListener('click', e => {
     if (e.target.closest('.grid-select-box')) return;
+    if (e.shiftKey && state.lastAnchorId && applyShiftRangeSelection(entry.id)) {
+      return;
+    }
+    state.lastAnchorId = entry.id;
     if (state.multiSelectMode) {
       toggleSelect(entry.id);
     } else {
@@ -2534,6 +2643,10 @@ function renderFileItem(entry) {
 
   row.addEventListener('click', e => {
     if (e.target.closest('.file-actions') || e.target.closest('.file-checkbox')) return;
+    if (e.shiftKey && state.lastAnchorId && applyShiftRangeSelection(entry.id)) {
+      return;
+    }
+    state.lastAnchorId = entry.id;
     if (state.multiSelectMode) {
       toggleSelect(entry.id);
     } else {
@@ -2822,6 +2935,9 @@ function showPreviewModal(initialPreviewData, initialEntry, initialOpts = {}) {
   let redactRects = [];
   let redactOverlayEl = null;
   let activeDragCleanups = [];
+  let scanEnhanceMode = 'orig';
+  let origImgSrc = null;
+  let currentTextContent = null;
 
   const titleEl = el('span', { class: 'preview-title', title: initialPreviewData.name }, initialPreviewData.name);
   const counterEl = el('span', { class: 'preview-counter' });
@@ -2897,6 +3013,90 @@ function showPreviewModal(initialPreviewData, initialEntry, initialOpts = {}) {
     title: '对图片敏感信息框选打码后安全复制或导出',
     onclick: () => setRedactionActive(!redactModeActive)
   }, [el('span', { html: sfIcon('redact', 13, 1.9), style: 'display:inline-flex;' }), t('局部打码')]);
+
+  const scanEnhanceBtn = el('button', {
+    id: 'previewScanEnhanceBtn',
+    class: 'btn btn-secondary',
+    style: 'padding: 5px 11px; font-size: 12px; display:none; align-items:center; gap:4px;',
+    title: '文档扫描件锐化增强：切换原图 / 黑白扫描件 / 护眼灰度预览（0 写盘）',
+    onclick: () => cycleScanEnhance()
+  }, [el('span', { html: sfIcon('sparkles', 13, 1.9), style: 'display:inline-flex;' }), t('扫描增强')]);
+
+  const scanExportBtn = el('button', {
+    id: 'previewScanExportBtn',
+    class: 'btn btn-secondary',
+    style: 'padding: 5px 11px; font-size: 12px; display:none; align-items:center; gap:4px;',
+    title: '将当前扫描增强效果安全导出到磁盘…',
+    onclick: () => { if (currentEntry) showScanEnhanceModal(currentEntry, scanEnhanceMode === 'orig' ? 'bw' : scanEnhanceMode); }
+  }, [el('span', { html: sfIcon('export', 13, 1.9), style: 'display:inline-flex;' }), '导出增强…']);
+
+  const qrDetectBtn = el('button', {
+    id: 'previewQrDetectBtn',
+    class: 'btn btn-secondary',
+    style: 'padding: 5px 11px; font-size: 12px; display:none; align-items:center; gap:4px;',
+    title: '纯离线识别当前图片中嵌入的二维码内容',
+    onclick: () => { if (currentEntry) detectQrFromEntryAction(currentEntry); }
+  }, [el('span', { html: sfIcon('qr', 13, 1.9), style: 'display:inline-flex;' }), t('识别二维码')]);
+
+  const qrGenBtn = el('button', {
+    id: 'previewQrGenBtn',
+    class: 'btn btn-secondary',
+    style: 'padding: 5px 11px; font-size: 12px; display:none; align-items:center; gap:4px;',
+    title: '纯离线将当前便签或文本生成二维码（方便手机端扫码接收）',
+    onclick: () => { if (currentEntry) showQrGenerateModal({ entry: currentEntry }); }
+  }, [el('span', { html: sfIcon('qr', 13, 1.9), style: 'display:inline-flex;' }), t('二维码')]);
+
+  const printBtn = el('button', {
+    id: 'previewPrintBtn',
+    class: 'btn btn-secondary',
+    style: 'padding: 5px 11px; font-size: 12px; display:none; align-items:center; gap:4px;',
+    title: '纯内存安全直连打印（不写入任何明文文件到磁盘）',
+    onclick: () => {
+      if (!currentEntry) return;
+      if (isImage && currentImgEl) {
+        printInMemoryContent({ title: currentEntry.name, kind: 'image', imgSrc: currentImgEl.src });
+      } else if (typeof currentTextContent === 'string') {
+        printInMemoryContent({ title: currentEntry.name, kind: 'text', text: currentTextContent });
+      }
+    }
+  }, [el('span', { html: sfIcon('printer', 13, 1.9), style: 'display:inline-flex;' }), t('打印')]);
+
+  function updateScanBtnUI() {
+    const labelMap = { orig: t('扫描增强'), bw: '黑白扫描件', gray: '护眼灰度' };
+    scanEnhanceBtn.innerHTML = '';
+    scanEnhanceBtn.append(
+      el('span', { html: sfIcon('sparkles', 13, 1.9), style: 'display:inline-flex;' }),
+      el('span', {}, labelMap[scanEnhanceMode] || t('扫描增强'))
+    );
+    scanEnhanceBtn.style.background = scanEnhanceMode !== 'orig' ? 'var(--selected)' : '';
+    scanEnhanceBtn.style.color = scanEnhanceMode !== 'orig' ? 'var(--primary)' : '';
+    scanExportBtn.style.display = (isImage && scanEnhanceMode !== 'orig') ? 'inline-flex' : 'none';
+  }
+
+  async function cycleScanEnhance() {
+    if (!currentEntry || !isImage || !currentImgEl) return;
+    const order = ['orig', 'bw', 'gray'];
+    const next = order[(order.indexOf(scanEnhanceMode) + 1) % order.length];
+    if (next === 'orig') {
+      scanEnhanceMode = 'orig';
+      if (origImgSrc) currentImgEl.src = origImgSrc;
+      updateScanBtnUI();
+      return;
+    }
+    const reqTargetId = currentEntry.id;
+    try {
+      scanEnhanceBtn.disabled = true;
+      const enhancedUrl = await invoke('preview_enhanced_scan_image', { id: reqTargetId, mode: next });
+      if (!currentEntry || currentEntry.id !== reqTargetId || !currentImgEl) return;
+      scanEnhanceMode = next;
+      currentImgEl.src = enhancedUrl;
+      updateScanBtnUI();
+    } catch (e) {
+      showError('扫描增强预览失败: ' + e);
+    } finally {
+      scanEnhanceBtn.disabled = false;
+    }
+  }
 
   const redactCountSpan = el('span', { id: 'redactCountSpan', style: 'color:var(--text-secondary);margin-right:auto;' }, '在图片上按住鼠标拖动框选敏感区域');
   const modeMosaicBtn = el('button', {
@@ -3072,11 +3272,19 @@ function showPreviewModal(initialPreviewData, initialEntry, initialOpts = {}) {
     isImage = previewData && previewData.kind === 'image';
     currentImgEl = null;
     redactOverlayEl = null;
+    scanEnhanceMode = 'orig';
+    origImgSrc = null;
+    currentTextContent = (previewData && previewData.kind === 'text') ? (previewData.text_content || '') : null;
 
     titleEl.textContent = (previewData && previewData.name) || entry.name;
     titleEl.title = titleEl.textContent;
     imgControlsBox.style.display = isImage ? 'inline-flex' : 'none';
     redactBtn.style.display = isImage ? 'inline-flex' : 'none';
+    scanEnhanceBtn.style.display = isImage ? 'inline-flex' : 'none';
+    qrDetectBtn.style.display = isImage ? 'inline-flex' : 'none';
+    qrGenBtn.style.display = (entry.kind === 'note' || isTextPreviewableEntry(entry)) ? 'inline-flex' : 'none';
+    printBtn.style.display = (isImage || (previewData && previewData.kind === 'text')) ? 'inline-flex' : 'none';
+    updateScanBtnUI();
     copyBtn.style.display = (entry.kind === 'folder' || entry.kind === 'vdir') ? 'none' : 'inline-flex';
     editBtn.style.display = (entry.kind === 'folder' || entry.kind === 'vdir') ? 'none' : '';
     updateNavChrome();
@@ -3086,6 +3294,7 @@ function showPreviewModal(initialPreviewData, initialEntry, initialOpts = {}) {
 
     if (previewData.kind === 'image') {
       const src = `data:${previewData.mime_type};base64,${previewData.data_base64}`;
+      origImgSrc = src;
       currentImgEl = el('img', {
         class: 'preview-img',
         src,
@@ -3308,10 +3517,18 @@ function showPreviewModal(initialPreviewData, initialEntry, initialOpts = {}) {
     rotateDeg = 0;
     isImage = false;
     currentImgEl = null;
+    origImgSrc = null;
+    currentTextContent = null;
+    scanEnhanceMode = 'orig';
     redactRects = [];
     setRedactionActive(false);
     imgControlsBox.style.display = 'none';
     redactBtn.style.display = 'none';
+    scanEnhanceBtn.style.display = 'none';
+    scanExportBtn.style.display = 'none';
+    qrDetectBtn.style.display = 'none';
+    qrGenBtn.style.display = 'none';
+    printBtn.style.display = 'none';
     titleEl.textContent = currentEntry.name;
     titleEl.title = currentEntry.name;
     updateNavChrome();
@@ -3357,7 +3574,12 @@ function showPreviewModal(initialPreviewData, initialEntry, initialOpts = {}) {
       ]),
       el('div', { class: 'preview-actions' }, [
         imgControlsBox,
+        scanEnhanceBtn,
+        scanExportBtn,
+        qrDetectBtn,
+        qrGenBtn,
         redactBtn,
+        printBtn,
         copyBtn,
         editBtn,
         openBtn,
@@ -4277,12 +4499,25 @@ function openNoteModal(entry = null) {
     }
   }, '保存加密');
 
+  const qrNoteBtn = el('button', {
+    id: 'noteQrGenBtn',
+    class: 'btn btn-secondary',
+    style: 'font-size: 12px; padding: 4px 10px; display:inline-flex; align-items:center; gap:4px;',
+    title: '纯离线生成当前便签/卡片内容二维码',
+    onclick: () => {
+      const txt = cardMode
+        ? (cardData.fields || []).filter(f => f && f.value && String(f.value).trim()).map(f => f.label ? `${f.label}: ${f.value}` : f.value).join('\n')
+        : contentTextarea.value;
+      showQrGenerateModal({ text: txt, entry: noteId ? entry : null });
+    }
+  }, [el('span', { html: sfIcon('qr', 13, 1.9), style: 'display:inline-flex;' }), '二维码']);
+
   const header = el('div', { style: 'display:flex; justify-content:space-between; align-items:center; margin-bottom: 12px; gap:8px; flex-wrap:wrap;' }, [
     el('div', { style: 'display:flex; align-items:center; gap:8px; flex-wrap:wrap;' }, [
       modalTitle(noteId ? '编辑机密资料' : '新建机密资料', 'note', false, 'margin-bottom:0;'),
       modeSeg
     ]),
-    el('div', { style: 'display:flex; gap:6px; align-items:center;' }, [tplSelect, pwToggleBtn, copyBtn])
+    el('div', { style: 'display:flex; gap:6px; align-items:center;' }, [tplSelect, pwToggleBtn, qrNoteBtn, copyBtn])
   ]);
 
   const footer = el('div', { class: 'modal-actions', style: 'display:flex; justify-content:space-between; align-items:center; margin-top: 14px;' }, [
@@ -4329,6 +4564,7 @@ async function doLock() {
   state.filterTag = '';
   state.webdavRunning = false;
   if (state.currentVault) state.currentVault.is_unlocked = false;
+  state.hasSessionPin = await invoke('has_session_pin').catch(() => false);
   state.screen = 'unlock';
   render();
 }
@@ -4337,6 +4573,7 @@ async function doPanicLock() {
   closeModal();
   hidePrivacyOverlay();
   try { await invoke('panic_lock'); } catch {}
+  state.hasSessionPin = false;
   state.entries = [];
   state.thumbCache.clear();
   state.currentFolderId = null;
@@ -5144,6 +5381,7 @@ function showContextMenu(x, y) {
   const isExifPhoto = !!(target && target.kind === 'file' && ['jpg', 'jpeg', 'png'].includes(ext));
   const isImg = isSupportedImageEntry(target);
   const isPdf = !!(target && target.kind === 'file' && ext === 'pdf');
+  const isQrGenCapable = !!(target && (target.kind === 'note' || isTextPreviewableEntry(target)));
   menu.querySelectorAll('.context-menu-item').forEach(el => {
     const act = el.dataset.action;
     if (act === 'star') {
@@ -5152,15 +5390,19 @@ function showContextMenu(x, y) {
     if (isTrash) {
       el.style.display = (act === 'restore' || act === 'delete') ? '' : 'none';
     } else if (isVdir) {
-      el.style.display = ['preview', 'copy-clipboard', 'edit', 'open', 'restore', 'strip-exif', 'revisions', 'redact-export', 'watermark', 'export-pdf'].includes(act) ? 'none' : '';
+      el.style.display = ['preview', 'copy-clipboard', 'edit', 'open', 'restore', 'strip-exif', 'revisions', 'redact-export', 'scan-enhance', 'qr-detect', 'qr-generate', 'watermark', 'pdf-split', 'export-pdf'].includes(act) ? 'none' : '';
     } else if (isFolder) {
-      el.style.display = ['copy-clipboard', 'edit', 'restore', 'strip-exif', 'revisions', 'redact-export', 'watermark', 'export-pdf'].includes(act) ? 'none' : '';
+      el.style.display = ['copy-clipboard', 'edit', 'restore', 'strip-exif', 'revisions', 'redact-export', 'scan-enhance', 'qr-detect', 'qr-generate', 'watermark', 'pdf-split', 'export-pdf'].includes(act) ? 'none' : '';
     } else if (act === 'strip-exif') {
       el.style.display = isExifPhoto ? '' : 'none';
     } else if (act === 'watermark') {
       el.style.display = (isImg || isPdf) ? '' : 'none';
-    } else if (act === 'export-pdf' || act === 'redact-export') {
+    } else if (act === 'pdf-split') {
+      el.style.display = isPdf ? '' : 'none';
+    } else if (act === 'scan-enhance' || act === 'qr-detect' || act === 'export-pdf' || act === 'redact-export') {
       el.style.display = isImg ? '' : 'none';
+    } else if (act === 'qr-generate') {
+      el.style.display = isQrGenCapable ? '' : 'none';
     } else {
       el.style.display = '';
     }
@@ -5411,6 +5653,10 @@ document.addEventListener('click', e => {
       })();
     }
     else if (action === 'redact-export') previewOrOpenEntry(entry, { redact: true });
+    else if (action === 'scan-enhance') showScanEnhanceModal(entry);
+    else if (action === 'qr-detect') detectQrFromEntryAction(entry);
+    else if (action === 'qr-generate') showQrGenerateModal({ entry });
+    else if (action === 'pdf-split') showPdfSplitModal(entry);
     else if (action === 'edit') {
       if (entry.kind === 'note') openNoteModal(entry);
       else openEntryForEdit(entry);
@@ -5493,6 +5739,7 @@ document.addEventListener('click', e => {
   if (gItem) {
     const action = gItem.dataset.action;
     if (action === 'changepw') { hideGearMenu(); showChangePasswordModal(); }
+    else if (action === 'session-pin') { hideGearMenu(); showSessionPinModal(); }
     else if (action === 'shamir-shards') { hideGearMenu(); showShamirShardsModal(); }
     else if (action === 'duress-settings') { hideGearMenu(); showDuressSettingsModal(); }
     else if (action === 'toggle-biometrics') {
@@ -5547,6 +5794,7 @@ document.addEventListener('click', e => {
     else if (action === 'password-health') { hideGearMenu(); showPasswordHealthModal(); }
     else if (action === 'storage-analysis') { hideGearMenu(); showStorageAnalysisModal(); }
     else if (action === 'rebuild-ocr') { hideGearMenu(); rebuildSearchIndexAction(); }
+    else if (action === 'auto-tag') { hideGearMenu(); autoTagAction(); }
     else if (action === 'zk-backup') { hideGearMenu(); showZeroKnowledgeBackupModal(); }
     else if (action === 'watch-folder') { hideGearMenu(); showWatchFolderModal(); }
     else if (action === 'audit-logs') { hideGearMenu(); showAuditLogsModal(); }
@@ -5825,6 +6073,10 @@ function toggleGearMenu(e) {
     it.classList.toggle('active', parseInt(it.dataset.days, 10) === state.trashRetentionDays);
   });
   const menuRect = menu.getBoundingClientRect();
+  const pinItem = $('#gearSessionPinItem');
+  if (pinItem) {
+    pinItem.textContent = `会话快捷数字 PIN 解锁：${state.hasSessionPin ? '已开启' : '未开启'}`;
+  }
   const bioItem = $('#gearBiometricsItem');
   if (bioItem) {
     if (!state.biometricsAvailable) {
@@ -6305,7 +6557,9 @@ function showCommandPalette() {
 
     const actions = [
       { id: 'act-quick-access', title: '快速取用账号密码与动态码', meta: '⌘⇧K', icon: 'bolt', kw: 'quick access totp otp password 快速 取用 验证码', run: () => showQuickAccessModal() },
+      { id: 'act-session-pin', title: '设置会话快捷数字 PIN 解锁', meta: '安全', icon: 'key', kw: 'pin quick unlock 数字 pin 快捷 解锁', run: () => showSessionPinModal() },
       { id: 'act-pw-health', title: '账号口令安全体检（弱密码/复用）', meta: '安全', icon: 'shield', kw: 'password audit health weak reuse 口令 密码 体检', run: () => showPasswordHealthModal() },
+      { id: 'act-autotag', title: '按智能规则一键自动分类打标', meta: '整理', icon: 'sparkles', kw: 'auto tag classify 分类 自动 打标 标签', run: () => autoTagAction() },
       { id: 'act-shamir', title: '生成恢复密钥门限分片 (2-of-3)', meta: '安全', icon: 'key', kw: 'shamir shard recovery 分片 恢复', run: () => showShamirShardsModal() },
       { id: 'act-note', title: '新建机密便签 / 卡片', meta: '动作', icon: 'note', kw: 'note card 便签 密码', run: () => openNoteModal() },
       { id: 'act-folder', title: '新建虚拟文件夹', meta: '动作', icon: 'folder-plus', kw: 'folder dir 目录 文件夹', run: () => showCreateFolderModal() },
@@ -6866,6 +7120,7 @@ async function init() {
     await loadVaultsInfo();
     state.biometricsAvailable = await invoke('is_biometrics_available').catch(() => false);
     state.biometricsEnabled = await invoke('get_biometrics_enabled').catch(() => true);
+    state.hasSessionPin = await invoke('has_session_pin').catch(() => false);
     state.trashRetentionDays = await invoke('get_trash_retention_days').catch(() => 30);
     const exists = state.currentVault ? state.currentVault.exists : await invoke('vault_exists');
     if (exists) {
@@ -7210,6 +7465,14 @@ function showWatermarkExportModal(entry) {
   opacityInp.addEventListener('input', () => { opacityLabel.textContent = `${opacityInp.value}%`; });
   const tiledCb = el('input', { type: 'checkbox' });
   tiledCb.checked = true;
+  const pdfPwInp = isPdf
+    ? el('input', {
+        type: 'password',
+        id: 'watermarkPdfPasswordInput',
+        class: 'form-input',
+        placeholder: '可选：设置导出 PDF 的原生打开密码（留空则不设打开密码）'
+      })
+    : null;
   const errDiv = el('div', { class: 'error-text' });
 
   const exportBtn = el('button', {
@@ -7233,7 +7496,8 @@ function showWatermarkExportModal(entry) {
             text: wmText,
             colorMode,
             opacity,
-            tiled: !!tiledCb.checked
+            tiled: !!tiledCb.checked,
+            openPassword: (pdfPwInp && pdfPwInp.value.trim()) ? pdfPwInp.value.trim() : null
           });
           closeModal();
           showToast('已导出防篡改栅格化水印 PDF');
@@ -7262,6 +7526,7 @@ function showWatermarkExportModal(entry) {
     colorBox,
     el('div', { style: 'display:flex;align-items:center;gap:10px;margin-bottom:8px;font-size:12.5px;' }, ['透明度：', opacityInp, opacityLabel]),
     el('label', { class: 'form-checkbox' }, [tiledCb, ' 斜向平铺满整页内容（防裁剪涂抹，推荐证件与合同使用）']),
+    pdfPwInp,
     errDiv,
     el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
       el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
@@ -7273,7 +7538,7 @@ function showWatermarkExportModal(entry) {
 
 function showIdCardCollageModal(imageIds) {
   if (!imageIds || imageIds.length === 0 || imageIds.length > 2) return;
-  const modal = el('div', { class: 'modal', id: 'idCardCollageModal', style: 'max-width: 480px; width: 92%;' });
+  const modal = el('div', { class: 'modal', id: 'idCardCollageModal', style: 'max-width: 500px; width: 92%;' });
   const wmInp = el('input', {
     class: 'form-input',
     id: 'collageWatermarkInput',
@@ -7281,6 +7546,13 @@ function showIdCardCollageModal(imageIds) {
     placeholder: '可选防盗用水印文字（留空则无水印导出白底 A4 拼图）'
   });
   let outFormat = 'pdf';
+  let enhanceMode = 'orig';
+  const pdfPwInp = el('input', {
+    type: 'password',
+    id: 'collagePdfPasswordInput',
+    class: 'form-input',
+    placeholder: '可选：设置导出 PDF 的原生打开密码（留空不设密码）'
+  });
   const fmtPdfBtn = el('button', {
     class: 'seg-btn active',
     id: 'collageFmtPdfBtn',
@@ -7294,7 +7566,21 @@ function showIdCardCollageModal(imageIds) {
   const syncFmt = () => {
     fmtPdfBtn.classList.toggle('active', outFormat === 'pdf');
     fmtJpgBtn.classList.toggle('active', outFormat === 'jpg');
+    pdfPwInp.style.display = outFormat === 'pdf' ? '' : 'none';
   };
+  const enhanceBtns = [];
+  const enhanceSeg = el('div', { class: 'seg-group', id: 'collageEnhanceSeg', style: 'margin-bottom:10px;' });
+  for (const [ek, elbl] of [['orig', '原色照片'], ['bw', '黑白扫描增强'], ['gray', '护眼灰度增强']]) {
+    const b = el('button', {
+      class: 'seg-btn' + (enhanceMode === ek ? ' active' : ''),
+      onclick: () => {
+        enhanceMode = ek;
+        enhanceBtns.forEach(x => x.btn.classList.toggle('active', x.key === enhanceMode));
+      }
+    }, elbl);
+    enhanceBtns.push({ key: ek, btn: b });
+    enhanceSeg.appendChild(b);
+  }
   const tiledCb = el('input', { type: 'checkbox' });
   tiledCb.checked = true;
   const errDiv = el('div', { class: 'error-text' });
@@ -7316,7 +7602,9 @@ function showIdCardCollageModal(imageIds) {
           colorMode: 'crimson',
           opacity: 0.34,
           tiled: !!tiledCb.checked,
-          outputFormat: outFormat
+          outputFormat: outFormat,
+          scanEnhanceMode: enhanceMode === 'orig' ? null : enhanceMode,
+          openPassword: (outFormat === 'pdf' && pdfPwInp.value.trim()) ? pdfPwInp.value.trim() : null
         });
         closeModal();
         showToast('已导出标准 A4 证件合版复印件');
@@ -7326,9 +7614,11 @@ function showIdCardCollageModal(imageIds) {
 
   modal.append(
     modalTitle('证件正反面标准 A4 合版拼图', 'photo'),
-    el('div', { class: 'modal-desc' }, `已选中 ${imageIds.length} 张证件照，将自动居中排版到 150 DPI 标准 A4 白底纸面上并可选叠加全页防盗用斜纹水印。`),
+    el('div', { class: 'modal-desc' }, `已选中 ${imageIds.length} 张证件照，将自动居中排版到 150 DPI 标准 A4 白底纸面上，支持扫描增强过滤纸面暗影、防盗水印及 PDF 密码保护。`),
     el('div', { class: 'seg-group', style: 'margin-bottom:10px;' }, [fmtPdfBtn, fmtJpgBtn]),
+    enhanceSeg,
     wmInp,
+    pdfPwInp,
     el('label', { class: 'form-checkbox' }, [tiledCb, ' 斜向平铺全页防盗用文字水印']),
     errDiv,
     el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
@@ -7748,6 +8038,565 @@ function showBatchPdfExportModal(imageIds) {
     ])
   );
   showModal(modal);
+}
+
+// ===== 5 大高价值实用与会话效率能力工具集 =====
+function isTextPreviewableEntry(entry) {
+  if (!entry || entry.kind !== 'file' || !entry.name) return false;
+  const ext = entry.name.split('.').pop().toLowerCase();
+  return ['txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'log', 'yaml', 'yml', 'toml', 'ini', 'conf', 'xml', 'html', 'js', 'ts', 'py', 'rs', 'sh', 'sql'].includes(ext);
+}
+
+function applyShiftRangeSelection(targetId) {
+  const list = state.filteredEntries || [];
+  const aIdx = list.findIndex(e => e.id === state.lastAnchorId);
+  const bIdx = list.findIndex(e => e.id === targetId);
+  if (aIdx === -1 || bIdx === -1) return false;
+  const [lo, hi] = aIdx <= bIdx ? [aIdx, bIdx] : [bIdx, aIdx];
+  state.multiSelectMode = true;
+  for (let i = lo; i <= hi; i++) {
+    state.selectedIds.add(list[i].id);
+  }
+  render();
+  return true;
+}
+
+function bindMarqueeSelection(container) {
+  if (!container || container.dataset.marqueeBound) return;
+  container.dataset.marqueeBound = '1';
+  container.addEventListener('mousedown', e => {
+    if (e.button !== 0 || state.screen !== 'main' || state.modalOpen) return;
+    if (e.target && typeof e.target.closest === 'function') {
+      if (e.target.closest('.file-item, .grid-card, button, input, .empty-state, .no-results')) return;
+    }
+    const startX = typeof e.clientX === 'number' ? e.clientX : 0;
+    const startY = typeof e.clientY === 'number' ? e.clientY : 0;
+    const additive = !!(e.shiftKey || e.metaKey || e.ctrlKey);
+    const baseSelection = additive ? new Set(state.selectedIds) : new Set();
+    let active = false;
+    let rectEl = null;
+
+    const rectsIntersect = (r1, r2) => !(r2.right < r1.left || r2.left > r1.right || r2.bottom < r1.top || r2.top > r1.bottom);
+
+    const onMove = ev => {
+      const cx = typeof ev.clientX === 'number' ? ev.clientX : startX;
+      const cy = typeof ev.clientY === 'number' ? ev.clientY : startY;
+      const dx = cx - startX;
+      const dy = cy - startY;
+      if (!active && Math.hypot(dx, dy) < 5) return;
+      if (!active) {
+        active = true;
+        state.multiSelectMode = true;
+        rectEl = el('div', { class: 'marquee-rect', id: 'marqueeRect' });
+        document.body.appendChild(rectEl);
+      }
+      const left = Math.min(startX, cx);
+      const top = Math.min(startY, cy);
+      const width = Math.abs(dx);
+      const height = Math.abs(dy);
+      rectEl.style.left = `${left}px`;
+      rectEl.style.top = `${top}px`;
+      rectEl.style.width = `${width}px`;
+      rectEl.style.height = `${height}px`;
+      const box = { left, top, right: left + width, bottom: top + height };
+
+      state.selectedIds = new Set(baseSelection);
+      const nodes = container.querySelectorAll('.file-item, .grid-card');
+      nodes.forEach(node => {
+        const nid = node.dataset ? node.dataset.id : node.getAttribute('data-id');
+        if (!nid) return;
+        const nr = typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+        const hit = nr ? rectsIntersect(box, nr) : true;
+        if (hit) state.selectedIds.add(nid);
+        node.classList.toggle('selected', state.selectedIds.has(nid));
+      });
+      updateCountLabel();
+    };
+
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      if (rectEl && rectEl.parentNode) rectEl.remove();
+      if (active) {
+        render();
+      }
+    };
+
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  });
+}
+
+function printInMemoryContent({ title, kind, imgSrc = '', text = '' }) {
+  const stage = $('#printStage');
+  if (!stage) {
+    showError('打印舞台容器未就绪');
+    return;
+  }
+  stage.innerHTML = '';
+  const heading = el('div', {
+    style: 'font-size:13pt;font-weight:600;margin-bottom:10px;border-bottom:1px solid #ddd;padding-bottom:6px;'
+  }, title || 'FileLocker 安全打印');
+  stage.appendChild(heading);
+  if (kind === 'image' && imgSrc) {
+    stage.appendChild(el('img', { src: imgSrc, alt: title || 'print image' }));
+  } else {
+    stage.appendChild(el('pre', {}, String(text || '')));
+  }
+  const cleanupPrint = () => { stage.innerHTML = ''; };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('afterprint', cleanupPrint, { once: true });
+  }
+  setTimeout(cleanupPrint, 3000);
+  if (typeof window !== 'undefined' && typeof window.print === 'function') {
+    window.print();
+    showToast('已拉起纯内存安全打印（零临时明文落盘）');
+  } else {
+    showToast('已准备内存打印内容（当前运行环境无打印驱动）');
+  }
+}
+
+async function autoTagAction(targetIds = null) {
+  try {
+    const res = await invoke('auto_tag_entries', { ids: targetIds });
+    state.entries = await invoke('list_entries');
+    if (res && res.updated_count > 0) {
+      showToast(`已自动为 ${res.updated_count} 项资产匹配补全 ${res.assigned_tags} 个分类标签`);
+    } else {
+      showToast('全部已有可匹配资产均已完成智能标签分类');
+    }
+    if (state.screen === 'main') render();
+  } catch (e) {
+    showError('自动打标失败: ' + e);
+  }
+}
+
+function showSessionPinModal() {
+  const modal = el('div', { class: 'modal', id: 'sessionPinModal', style: 'max-width: 440px; width: 92%;' });
+  const pin1 = el('input', {
+    type: 'password',
+    id: 'sessionPinInput',
+    class: 'form-input',
+    maxlength: '12',
+    inputmode: 'numeric',
+    placeholder: '设置 4~12 位纯数字快捷 PIN（如 6 位数字）'
+  });
+  const pin2 = el('input', {
+    type: 'password',
+    id: 'sessionPinConfirmInput',
+    class: 'form-input',
+    maxlength: '12',
+    inputmode: 'numeric',
+    placeholder: '再次输入确认数字 PIN'
+  });
+  const errDiv = el('div', { class: 'error-text' });
+
+  const saveBtn = el('button', {
+    id: 'saveSessionPinBtn',
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      const p1 = (pin1.value || '').trim();
+      const p2 = (pin2.value || '').trim();
+      if (!/^\d{4,12}$/.test(p1)) {
+        errDiv.textContent = '快捷 PIN 必须为 4 至 12 位纯数字';
+        return;
+      }
+      if (p1 !== p2) {
+        errDiv.textContent = '两次输入的数字 PIN 不一致';
+        return;
+      }
+      try {
+        await invoke('set_session_pin', { pin: p1 });
+        state.hasSessionPin = true;
+        closeModal();
+        showToast('已开启会话快捷数字 PIN（仅驻留物理内存，退防或 3 次输错即毁）');
+      } catch (e) {
+        errDiv.textContent = String(e);
+      }
+    }
+  }, '开启会话 PIN');
+
+  const clearBtn = state.hasSessionPin
+    ? el('button', {
+        id: 'clearSessionPinBtn',
+        class: 'btn btn-outline',
+        style: 'width:auto;padding:8px 14px;color:var(--danger);',
+        onclick: async () => {
+          try {
+            await invoke('clear_session_pin');
+            state.hasSessionPin = false;
+            closeModal();
+            showToast('已从内存清除当前会话快捷 PIN');
+          } catch (e) {
+            errDiv.textContent = String(e);
+          }
+        }
+      }, '立即清除内存 PIN')
+    : null;
+
+  modal.append(
+    modalTitle('会话快捷数字 PIN 解锁', 'key'),
+    el('div', { class: 'modal-desc' }, '开启后，在当前应用未退出的同一工作会话内重新锁定时，可凭 4~12 位数字 PIN 秒级解锁，彻底免除钥匙串授权弹窗打扰。PIN 绝不写入硬盘，且连续输错 3 次、紧急锁屏 (⌘⇧L) 或退出程序后立即清零。'),
+    pin1,
+    pin2,
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      clearBtn,
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      saveBtn
+    ].filter(Boolean))
+  );
+  showModal(modal);
+  setTimeout(() => pin1.focus(), 50);
+}
+
+async function showPdfSplitModal(entry) {
+  const modal = el('div', { class: 'modal', id: 'pdfSplitModal', style: 'max-width: 480px; width: 92%;' });
+  const pageCountBadge = el('span', { class: 'binder-badge', id: 'pdfTotalPagesBadge' }, '正在解析总页数…');
+  const rangeInp = el('input', {
+    class: 'form-input',
+    id: 'pdfSplitRangeInput',
+    value: '1',
+    placeholder: '输入提取页码（例如：1, 3-5, 8 或 all）'
+  });
+  const wmInp = el('input', {
+    class: 'form-input',
+    id: 'pdfSplitWmInput',
+    placeholder: '可选：顺便叠加全页斜纹水印（留空则无损直出原始矢量页）'
+  });
+  const pwInp = el('input', {
+    type: 'password',
+    class: 'form-input',
+    id: 'splitPdfPasswordInput',
+    placeholder: '可选：设置导出 PDF 的原生打开密码（留空则不加密）'
+  });
+  const errDiv = el('div', { class: 'error-text' });
+
+  const quickRow = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;' }, [
+    el('button', { class: 'filter-chip', onclick: () => { rangeInp.value = '1'; } }, '仅第 1 页'),
+    el('button', { class: 'filter-chip', onclick: () => { rangeInp.value = '1-2'; } }, '前 2 页'),
+    el('button', { class: 'filter-chip', onclick: () => { rangeInp.value = 'all'; } }, '全部页面（加密导出）')
+  ]);
+
+  const exportBtn = el('button', {
+    id: 'confirmPdfSplitBtn',
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      const spec = rangeInp.value.trim();
+      if (!spec) { errDiv.textContent = '请输入需要提取的页码范围'; return; }
+      const stem = entry.name.replace(/\.pdf$/i, '');
+      const destPath = await invoke('pick_save_path', { defaultName: `${stem}_第${spec.replace(/[, ]+/g, '_')}页.pdf` }).catch(() => null);
+      if (!destPath) return;
+      try {
+        await invoke('export_pdf_page_range', {
+          id: entry.id,
+          destPath,
+          pageSpec: spec,
+          watermarkText: wmInp.value.trim() || null,
+          colorMode: 'crimson',
+          opacity: 0.32,
+          tiled: true,
+          openPassword: pwInp.value.trim() || null
+        });
+        closeModal();
+        showToast('已按页码拆分导出新 PDF 文档');
+      } catch (e) {
+        errDiv.textContent = String(e);
+      }
+    }
+  }, '拆分并导出 PDF…');
+
+  modal.append(
+    modalTitle('PDF 按页拆分与原生密码加密', 'scissors'),
+    el('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12.5px;color:var(--text-secondary);' }, [
+      el('span', { style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;' }, entry.name),
+      pageCountBadge
+    ]),
+    rangeInp,
+    quickRow,
+    wmInp,
+    pwInp,
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      exportBtn
+    ])
+  );
+  showModal(modal);
+  try {
+    const pages = await invoke('get_pdf_page_count', { id: entry.id });
+    pageCountBadge.textContent = `共 ${pages} 页`;
+  } catch (e) {
+    pageCountBadge.textContent = '页数读取失败';
+  }
+}
+
+function showMixedPdfBinderModal(ids) {
+  const ordered = ids
+    .map(id => state.entries.find(e => e.id === id && !e.is_deleted))
+    .filter(Boolean);
+  if (ordered.length === 0) return;
+
+  const modal = el('div', { class: 'modal', id: 'mixedPdfBinderModal', style: 'max-width: 540px; width: 92%;' });
+  const listEl = el('div', { class: 'binder-list', id: 'binderOrderList' });
+  const wmInp = el('input', {
+    class: 'form-input',
+    id: 'binderWatermarkInput',
+    placeholder: '可选防盗用水印文字（留空则无水印直合并 PDF + 图片页面）'
+  });
+  const pwInp = el('input', {
+    type: 'password',
+    class: 'form-input',
+    id: 'binderPdfPasswordInput',
+    placeholder: '可选：设置导出合订 PDF 的原生打开密码（留空则不设密码）'
+  });
+  const tiledCb = el('input', { type: 'checkbox' });
+  tiledCb.checked = true;
+  const errDiv = el('div', { class: 'error-text' });
+
+  const renderRows = () => {
+    listEl.innerHTML = '';
+    ordered.forEach((item, idx) => {
+      const isPdf = item.name.toLowerCase().endsWith('.pdf');
+      const upBtn = el('button', {
+        class: 'btn btn-ghost',
+        style: 'padding:2px 7px;font-size:12px;',
+        disabled: idx === 0,
+        onclick: () => {
+          if (idx === 0) return;
+          const tmp = ordered[idx - 1];
+          ordered[idx - 1] = ordered[idx];
+          ordered[idx] = tmp;
+          renderRows();
+        }
+      }, '↑');
+      const downBtn = el('button', {
+        class: 'btn btn-ghost',
+        style: 'padding:2px 7px;font-size:12px;',
+        disabled: idx === ordered.length - 1,
+        onclick: () => {
+          if (idx >= ordered.length - 1) return;
+          const tmp = ordered[idx + 1];
+          ordered[idx + 1] = ordered[idx];
+          ordered[idx] = tmp;
+          renderRows();
+        }
+      }, '↓');
+      listEl.appendChild(el('div', { class: 'binder-row', 'data-id': item.id }, [
+        el('span', { style: 'width:20px;color:var(--text-secondary);font-variant-numeric:tabular-nums;' }, `${idx + 1}.`),
+        el('span', { class: 'binder-badge' }, isPdf ? 'PDF' : 'IMG'),
+        el('span', { style: 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;', title: item.name }, item.name),
+        upBtn,
+        downBtn
+      ]));
+    });
+  };
+  renderRows();
+
+  const exportBtn = el('button', {
+    id: 'confirmMixedBinderBtn',
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      const destPath = await invoke('pick_save_path', { defaultName: `材料合订本_${ordered.length}份.pdf` }).catch(() => null);
+      if (!destPath) return;
+      try {
+        await invoke('export_mixed_binder_pdf', {
+          ids: ordered.map(x => x.id),
+          destPath,
+          watermarkText: wmInp.value.trim() || null,
+          colorMode: 'crimson',
+          opacity: 0.34,
+          tiled: !!tiledCb.checked,
+          openPassword: pwInp.value.trim() || null
+        });
+        closeModal();
+        showToast(`已将 ${ordered.length} 份 PDF/图片资产混排合订导出为 PDF`);
+      } catch (e) {
+        errDiv.textContent = String(e);
+      }
+    }
+  }, '生成合订 PDF…');
+
+  modal.append(
+    modalTitle('混合 PDF 与图片材料合订导出', 'layers'),
+    el('div', { class: 'modal-desc' }, '调整以下文档与证件照片的合并顺序（支持求职履历、学历报告、合同学历及身份证照片一站式合订），并支持叠防水印及设置原生 PDF 打开密码。'),
+    listEl,
+    wmInp,
+    pwInp,
+    el('label', { class: 'form-checkbox' }, [tiledCb, ' 斜向平铺全页防盗用文字水印（输入水印文字时生效）']),
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      exportBtn
+    ])
+  );
+  showModal(modal);
+}
+
+async function showScanEnhanceModal(entry, initialMode = 'bw') {
+  let mode = initialMode === 'gray' ? 'gray' : 'bw';
+  const modal = el('div', { class: 'modal', id: 'scanEnhanceModal', style: 'max-width: 560px; width: 92%;' });
+  const imgEl = el('img', {
+    id: 'scanEnhancePreviewImg',
+    style: 'max-width:100%;max-height:240px;object-fit:contain;border-radius:6px;display:block;margin:0 auto;'
+  });
+  const previewWrap = el('div', {
+    style: 'min-height:140px;background:var(--bg-secondary);border:0.5px solid var(--border);border-radius:10px;padding:10px;display:flex;align-items:center;justify-content:center;margin-bottom:10px;'
+  }, [imgEl]);
+  const bwBtn = el('button', {
+    id: 'scanModeBwBtn',
+    class: 'seg-btn' + (mode === 'bw' ? ' active' : ''),
+    onclick: () => { mode = 'bw'; loadPreview(); }
+  }, '黑白扫描文档');
+  const grayBtn = el('button', {
+    id: 'scanModeGrayBtn',
+    class: 'seg-btn' + (mode === 'gray' ? ' active' : ''),
+    onclick: () => { mode = 'gray'; loadPreview(); }
+  }, '护眼灰度增强');
+  const wmInp = el('input', {
+    class: 'form-input',
+    id: 'scanEnhanceWmInput',
+    placeholder: '可选：叠加斜纹防盗水印后再导出'
+  });
+  const errDiv = el('div', { class: 'error-text' });
+
+  const loadPreview = async () => {
+    bwBtn.classList.toggle('active', mode === 'bw');
+    grayBtn.classList.toggle('active', mode === 'gray');
+    errDiv.textContent = '';
+    try {
+      const dataUrl = await invoke('preview_enhanced_scan_image', { id: entry.id, mode });
+      imgEl.src = dataUrl;
+    } catch (e) {
+      errDiv.textContent = String(e);
+    }
+  };
+
+  const exportBtn = el('button', {
+    id: 'confirmScanEnhanceExportBtn',
+    class: 'btn btn-primary',
+    style: 'width:auto;padding:8px 18px;',
+    onclick: async () => {
+      errDiv.textContent = '';
+      const stem = entry.name.replace(/\.[^.]+$/, '');
+      const destPath = await invoke('pick_save_path', { defaultName: `${stem}_扫描件_${mode}.jpg` }).catch(() => null);
+      if (!destPath) return;
+      try {
+        await invoke('export_enhanced_scan_image', {
+          id: entry.id,
+          destPath,
+          mode,
+          watermarkText: wmInp.value.trim() || null,
+          colorMode: 'crimson',
+          opacity: 0.34,
+          tiled: true
+        });
+        closeModal();
+        showToast('已导出清晰化扫描增强图片');
+      } catch (e) {
+        errDiv.textContent = String(e);
+      }
+    }
+  }, '导出扫描增强件…');
+
+  modal.append(
+    modalTitle('拍照文档扫描件清晰化增强', 'sparkles'),
+    el('div', { class: 'modal-desc' }, '纯离线局部光照漂白与文字对比度增强，自动拉白暗黄纸面阴影并锐化文字边缘（绝不修改库内原件）。'),
+    el('div', { class: 'seg-group', style: 'margin-bottom:10px;' }, [bwBtn, grayBtn]),
+    previewWrap,
+    wmInp,
+    errDiv,
+    el('div', { class: 'modal-actions', style: 'margin-top:14px;' }, [
+      el('button', { class: 'btn btn-ghost', onclick: closeModal }, '取消'),
+      exportBtn
+    ])
+  );
+  showModal(modal);
+  loadPreview();
+}
+
+async function detectQrFromEntryAction(entry) {
+  const modal = el('div', { class: 'modal', id: 'qrDetectModal', style: 'max-width: 480px; width: 92%;' }, [
+    modalTitle('离线二维码识别', 'qr'),
+    el('div', { style: 'padding:18px 0;text-align:center;color:var(--text-secondary);font-size:13px;' }, '正在内存图像中离线扫描二维码（零联网）…')
+  ]);
+  showModal(modal);
+  try {
+    const codes = await invoke('detect_entry_qr_codes', { id: entry.id });
+    modal.innerHTML = '';
+    if (!codes || codes.length === 0) {
+      modal.append(
+        modalTitle('未发现二维码', 'qr'),
+        el('div', { class: 'modal-desc' }, `未在「${entry.name}」中识别到清晰可解析的二维码图形。`),
+        el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-primary', style: 'width:auto;', onclick: closeModal }, '关闭')])
+      );
+      return;
+    }
+    const listBox = el('div', { style: 'max-height:240px;overflow-y:auto;' });
+    codes.forEach((val, idx) => {
+      listBox.appendChild(el('div', { class: 'shard-box' }, [
+        el('div', { class: 'shard-code' }, val),
+        el('button', {
+          class: 'btn btn-secondary',
+          style: 'width:auto;padding:5px 10px;font-size:12px;flex-shrink:0;',
+          onclick: () => copySensitiveWithNotice(val, codes.length > 1 ? `二维码 #${idx + 1}` : '二维码内容')
+        }, '安全复制')
+      ]));
+    });
+    modal.append(
+      modalTitle(`识别到 ${codes.length} 个二维码`, 'qr'),
+      el('div', { class: 'modal-desc' }, '点击右侧按钮即可通过 30 秒自动清空剪贴板安全复制。'),
+      listBox,
+      el('div', { class: 'modal-actions', style: 'margin-top:12px;' }, [
+        el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')
+      ])
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      modalTitle('识别失败', 'qr'),
+      el('div', { class: 'error-text' }, String(e)),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
+}
+
+async function showQrGenerateModal({ entry = null, text = null } = {}) {
+  const modal = el('div', { class: 'modal', id: 'qrGenerateModal', style: 'max-width: 440px; width: 92%;' }, [
+    modalTitle('离线二维码生成', 'qr'),
+    el('div', { style: 'padding:18px 0;text-align:center;color:var(--text-secondary);font-size:13px;' }, '正在本地内存生成高清二维码…')
+  ]);
+  showModal(modal);
+  try {
+    const dataUrl = await invoke('generate_entry_qr_code', {
+      id: text ? null : (entry ? entry.id : null),
+      text: text || null
+    });
+    modal.innerHTML = '';
+    const imgEl = el('img', { id: 'generatedQrImg', src: dataUrl, alt: '离线加密二维码' });
+    const titleStr = entry ? entry.name.replace(/\.note$/, '') : '机密文本二维码';
+    modal.append(
+      modalTitle('纯离线二维码分享', 'qr'),
+      el('div', { class: 'modal-desc' }, `以下二维码仅在本机内存渲染生成，绝不上传第三方服务器。使用同一设备或手机离线相机即可扫码取用「${titleStr}」。`),
+      el('div', { class: 'qr-preview-box' }, [imgEl]),
+      el('div', { class: 'modal-actions', style: 'margin-top:12px;' }, [
+        el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')
+      ])
+    );
+  } catch (e) {
+    modal.innerHTML = '';
+    modal.append(
+      modalTitle('二维码生成失败', 'qr'),
+      el('div', { class: 'error-text' }, String(e)),
+      el('div', { class: 'modal-actions' }, [el('button', { class: 'btn btn-ghost', onclick: closeModal }, '关闭')])
+    );
+  }
 }
 
 async function showRevisionsModal(entry) {

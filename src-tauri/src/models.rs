@@ -412,6 +412,13 @@ pub struct ShamirShardsResult {
     pub shards: Vec<String>,
 }
 
+/// 智能自动分类标签执行结果
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AutoTagResult {
+    pub updated_count: usize,
+    pub assigned_tags: usize,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct BackupVerifyResult {
     pub valid: bool,

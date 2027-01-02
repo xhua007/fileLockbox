@@ -4,13 +4,13 @@ use crate::fs as vfs;
 use crate::keychain;
 use crate::media;
 use crate::models::{
-    ActiveEditSession, AppConfig, AuditLogEntry, BackupSyncResult, BackupVerifyResult,
-    ClipboardImportResult, ClipboardPayloadData, CreateVaultResult, CsvImportResult,
-    DuplicateGroup, EntryRevision, Keyring, OcrReindexResult, PasswordHealthIssue,
-    PasswordHealthReport, QuickAccessCard, QuickAccessField, RedactRect, ShamirShardsResult,
-    StorageCategoryStat, TotpCodeResult, VaultCleanupResult, VaultEntry, VaultHealthIssue,
-    VaultHealthReport, VaultInfo, VaultProfile, VaultStorageAnalysis, WatchFolderConfigInfo,
-    WatchFolderScanResult,
+    ActiveEditSession, AppConfig, AuditLogEntry, AutoTagResult, BackupSyncResult,
+    BackupVerifyResult, ClipboardImportResult, ClipboardPayloadData, CreateVaultResult,
+    CsvImportResult, DuplicateGroup, EntryRevision, Keyring, OcrReindexResult,
+    PasswordHealthIssue, PasswordHealthReport, QuickAccessCard, QuickAccessField, RedactRect,
+    ShamirShardsResult, StorageCategoryStat, TotpCodeResult, VaultCleanupResult, VaultEntry,
+    VaultHealthIssue, VaultHealthReport, VaultInfo, VaultProfile, VaultStorageAnalysis,
+    WatchFolderConfigInfo, WatchFolderScanResult,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
@@ -34,6 +34,46 @@ pub struct ActiveEditTracking {
     pub opened_at: i64,
     pub last_mtime: u64,
     pub last_size: u64,
+}
+
+/// 纯内存会话快捷数字 PIN 状态：仅驻留当前应用进程 RAM（绝不落盘），
+/// 在连续输错 3 次、紧急锁屏、切换/重置保险箱或进程退出时立即清零。
+#[derive(Default)]
+pub struct SessionPinState {
+    pub salt: [u8; 16],
+    pub hash: Option<[u8; 32]>,
+    pub mk: Option<crypto::ProtectedMasterKey>,
+    pub attempts: u32,
+    pub vault_id: Option<String>,
+}
+
+impl SessionPinState {
+    pub fn clear(&mut self) {
+        self.salt.zeroize();
+        if let Some(ref mut h) = self.hash {
+            h.zeroize();
+        }
+        self.hash = None;
+        self.mk = None;
+        self.attempts = 0;
+        self.vault_id = None;
+    }
+}
+
+impl Drop for SessionPinState {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl std::fmt::Debug for SessionPinState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionPinState")
+            .field("configured", &self.hash.is_some())
+            .field("attempts", &self.attempts)
+            .field("vault_id", &self.vault_id)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -73,6 +113,8 @@ pub struct VaultManager {
     pub active_edits: std::collections::HashMap<String, ActiveEditTracking>,
     /// 安全投递箱防半写入抖动状态表（路径 -> (字节大小, 修改时间毫秒)）
     pub watch_pending_sizes: std::collections::HashMap<PathBuf, (u64, u128)>,
+    /// 纯内存会话快捷数字 PIN 状态（不落盘、防爆破 3 次即毁）
+    pub session_pin: SessionPinState,
 }
 
 /// 防爆破状态：落盘保存，重启应用后仍然生效，避免「关掉再开」重置失败计数。
@@ -521,6 +563,7 @@ impl VaultManager {
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
             watch_pending_sizes: std::collections::HashMap::new(),
+            session_pin: SessionPinState::default(),
         };
 
         // 启动时主动清理上次异常断电或退出遗留的临时解密明文文件
@@ -1073,6 +1116,7 @@ impl VaultManager {
                     self.entries = entries;
                     self.master_key = Some(crypto::ProtectedMasterKey::new(d_mk));
                     self.is_unlocked = true;
+                    self.clear_session_pin();
                     self.touch();
                     let _ = self.purge_expired_trash();
                     let _ = self.purge_expired_entries();
@@ -1390,6 +1434,118 @@ impl VaultManager {
         self.is_duress_mode = false;
     }
 
+    /// 检查当前保险箱是否已在内存中开启了会话快捷数字 PIN
+    pub fn has_session_pin(&self) -> bool {
+        !self.is_duress_mode
+            && self.session_pin.hash.is_some()
+            && self.session_pin.mk.is_some()
+            && self.session_pin.vault_id.as_deref() == Some(self.current_vault_id.as_str())
+    }
+
+    /// 立即从内存清除并归零会话快捷数字 PIN
+    pub fn clear_session_pin(&mut self) {
+        self.session_pin.clear();
+    }
+
+    /// 设置当前会话快捷数字 PIN（仅在解锁态且非伪装空间生效，纯内存保存，不写盘、不依赖钥匙串）
+    pub fn set_session_pin(&mut self, pin: &str) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        if self.is_duress_mode {
+            return Err("伪装空间不支持设置快捷会话 PIN".into());
+        }
+        let clean = pin.trim();
+        if !(4..=12).contains(&clean.len()) || !clean.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("快捷会话 PIN 码须为 4 至 12 位纯数字".into());
+        }
+        let salt_vec = crypto::random_bytes(16);
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_vec);
+        let mut hash = crypto::derive_key_password_with_iter(clean, &salt, 10_000);
+        self.session_pin.clear();
+        self.session_pin.salt = salt;
+        self.session_pin.hash = Some(hash);
+        self.session_pin.mk = Some(crypto::ProtectedMasterKey::new(*mk));
+        self.session_pin.attempts = 0;
+        self.session_pin.vault_id = Some(self.current_vault_id.clone());
+        salt.zeroize();
+        hash.zeroize();
+        self.append_audit_log(
+            "session_pin",
+            "info",
+            "已开启当前会话快捷数字 PIN（仅驻留物理内存，退防或锁屏 3 次失败自动销毁）",
+        );
+        Ok(())
+    }
+
+    /// 使用内存中的会话快捷数字 PIN 快速解锁（超过 3 次错误立即销毁 PIN 回退主密码）
+    pub fn unlock_with_pin(&mut self, pin: &str) -> Result<Vec<VaultEntry>, String> {
+        if !self.vault_exists() {
+            return Err("保险箱尚未设置密码".into());
+        }
+        if !self.has_session_pin() {
+            return Err("当前未开启或已失效会话快捷 PIN，请使用主密码解锁".into());
+        }
+        let expected = self
+            .session_pin
+            .hash
+            .ok_or_else(|| "会话快捷 PIN 未就绪".to_string())?;
+        let clean = pin.trim();
+        let mut matched =
+            !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) && (4..=12).contains(&clean.len());
+        if matched {
+            let mut candidate =
+                crypto::derive_key_password_with_iter(clean, &self.session_pin.salt, 10_000);
+            let diff = expected
+                .iter()
+                .zip(candidate.iter())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+            candidate.zeroize();
+            matched = diff == 0;
+        }
+        if !matched {
+            self.session_pin.attempts += 1;
+            if self.session_pin.attempts >= 3 {
+                self.clear_session_pin();
+                self.record_pending_audit(
+                    "unlock_failed",
+                    "alert",
+                    "会话快捷 PIN 连续输错 3 次，已自动销毁内存 PIN",
+                );
+                return Err(
+                    "PIN 码连续输错 3 次，会话快捷 PIN 已自动清除，请使用主密码解锁".into(),
+                );
+            }
+            let left = 3 - self.session_pin.attempts;
+            return Err(format!("PIN 码错误，还剩 {left} 次尝试机会"));
+        }
+
+        let mk = **self
+            .session_pin
+            .mk
+            .as_ref()
+            .ok_or_else(|| "内存会话密钥缺失".to_string())?;
+        self.session_pin.attempts = 0;
+
+        if let Some((real_vault, real_data, real_temp)) = self.real_paths.take() {
+            self.vault_dir = real_vault;
+            self.data_dir = real_data;
+            self.temp_dir = real_temp;
+        }
+        self.is_duress_mode = false;
+        self.entries = self.load_index_with_key(&mk)?;
+        self.master_key = Some(crypto::ProtectedMasterKey::new(mk));
+        self.is_unlocked = true;
+        self.failed_attempts = 0;
+        self.lockout_until = None;
+        self.persist_guard();
+        self.touch();
+        let _ = self.purge_expired_trash();
+        let _ = self.purge_expired_entries();
+        self.flush_pending_audit_events();
+        self.append_audit_log("unlock", "info", "使用会话快捷 PIN 快速解锁保险箱");
+        Ok(self.entries.clone())
+    }
+
     /// 为当前保险箱生成高熵随机设备密钥（32 字节），先写入系统钥匙串再更新 keyring.json 的 device_wrap；
     /// 若用户拒绝钥匙串访问或写入失败，绝不写入孤立的 device_wrap，避免下次启动循环弹出钥匙串授权框。
     fn remember_device_credentials(&self, master_key: &[u8; 32]) -> Result<(), String> {
@@ -1597,8 +1753,9 @@ impl VaultManager {
             .find(|p| p.id == target_id)
             .ok_or_else(|| format!("未找到保险箱: {target_id}"))?;
 
-        // 切换前先安全锁定当前保险箱
+        // 切换前先安全锁定当前保险箱并清除会话 PIN
         self.lock();
+        self.clear_session_pin();
 
         self.current_vault_id = target.id.clone();
         self.current_vault_name = target.name.clone();
@@ -1701,9 +1858,10 @@ impl VaultManager {
             .ok_or_else(|| "保险箱不存在".to_string())?;
         let removed = profiles.remove(pos);
 
-        // 如果要删除的是当前正在使用的保险箱，先锁定
+        // 如果要删除的是当前正在使用的保险箱，先锁定并清理会话 PIN
         if self.current_vault_id == vault_id {
             self.lock();
+            self.clear_session_pin();
         }
 
         // 删除目标保险箱数据目录与钥匙串密码
@@ -1804,10 +1962,7 @@ impl VaultManager {
             let entry = entry_res.map_err(|e| format!("遍历目录项失败: {e}"))?;
             let child_path = entry.path();
             let child_name = entry.file_name().to_string_lossy().to_string();
-            if matches!(
-                child_name.as_str(),
-                ".DS_Store" | "Thumbs.db" | "desktop.ini"
-            ) {
+            if is_ignored_temp_file_name(&child_name) {
                 continue;
             }
             if child_path.is_dir() {
@@ -1883,6 +2038,10 @@ impl VaultManager {
                 .to_string_lossy()
                 .to_string();
             let is_dir = p.is_dir();
+            if !is_dir && is_ignored_temp_file_name(&name) {
+                skipped += 1;
+                continue;
+            }
             if is_dir && expand_dirs {
                 source_roots_to_clean.push(p.clone());
                 Self::collect_dir_tree_for_vdir(
@@ -2191,6 +2350,8 @@ impl VaultManager {
                 continue;
             }
 
+            let auto_tags =
+                Self::suggest_auto_tags(&item.name, item.indexed_text.as_deref());
             let entry = VaultEntry {
                 id: Uuid::new_v4().to_string(),
                 name: item.name,
@@ -2201,7 +2362,7 @@ impl VaultManager {
                 cipher_path: item.blob_name,
                 is_deleted: false,
                 deleted_at: None,
-                tags: Vec::new(),
+                tags: auto_tags,
                 expires_at: None,
                 parent_id: item.target_parent_id,
                 thumb_path: item.thumb_name,
@@ -4168,6 +4329,7 @@ impl VaultManager {
     /// 一键清除当前保险箱已保存在系统钥匙串中的凭据
     pub fn forget_saved_password(&mut self) -> Result<(), String> {
         self.forget_device_credentials();
+        self.clear_session_pin();
         Ok(())
     }
 
@@ -4213,6 +4375,7 @@ impl VaultManager {
 
         let new_recovery = crypto::generate_recovery_code();
         self.rewrite_keyring(&mk, new, &new_recovery)?;
+        self.clear_session_pin();
         if self.has_saved_password() {
             let _ = self.remember_device_credentials(&mk);
         }
@@ -4373,6 +4536,7 @@ impl VaultManager {
         let _ = self.load_index_with_key(&mk)?;
         let new_recovery = crypto::generate_recovery_code();
         self.rewrite_keyring(&mk, new_password, &new_recovery)?;
+        self.clear_session_pin();
         if self.has_saved_password() {
             let _ = self.remember_device_credentials(&mk);
         }
@@ -4965,6 +5129,7 @@ impl VaultManager {
         self.master_key = None;
         self.entries.clear();
         self.is_unlocked = false;
+        self.clear_session_pin();
         self.active_edits.clear();
         self.watch_pending_sizes.clear();
         let _ = create_private_dir(&self.data_dir);
@@ -5539,6 +5704,7 @@ impl VaultManager {
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
             watch_pending_sizes: std::collections::HashMap::new(),
+            session_pin: SessionPinState::default(),
         };
         if !target_vm.vault_exists() {
             return Err("目标保险箱尚未设置密码，请先切换到目标库完成初始化".into());
@@ -7619,7 +7785,178 @@ impl VaultManager {
         ))
     }
 
-    /// 对 PDF 文件逐页栅格化并叠防篡改斜纹水印后导出为扁平只读 PDF（彻底剥离原文本层防删改水印）
+    /// 基于文件名与离线 OCR/索引摘要，按规则自动建议资产分类标签
+    pub(crate) fn suggest_auto_tags(name: &str, indexed_text: Option<&str>) -> Vec<String> {
+        let mut combined = name.to_ascii_lowercase();
+        if let Some(txt) = indexed_text {
+            combined.push(' ');
+            for (idx, ch) in txt.chars().enumerate() {
+                if idx >= 2000 {
+                    break;
+                }
+                for lc in ch.to_lowercase() {
+                    combined.push(lc);
+                }
+            }
+        }
+        let has_any = |needles: &[&str]| needles.iter().any(|n| combined.contains(n));
+        let mut tags = Vec::new();
+        if has_any(&[
+            "身份证",
+            "户口本",
+            "护照",
+            "驾驶证",
+            "行驶证",
+            "通行证",
+            "毕业证",
+            "学位证",
+            "学历",
+            "学信网",
+            "毕业",
+            "学士",
+            "硕士",
+            "博士",
+            "社保",
+            "医保",
+            "结婚证",
+            "出生证明",
+            "营业执照",
+            "证件",
+            "id_card",
+            "idcard",
+            "passport",
+            "diploma",
+        ]) {
+            tags.push("证件".to_string());
+        }
+        if has_any(&[
+            "银行卡",
+            "储蓄卡",
+            "信用卡",
+            "发票",
+            "报销",
+            "账单",
+            "税单",
+            "完税",
+            "转账",
+            "回单",
+            "工资",
+            "公积金",
+            "流水",
+            "保单",
+            "收据",
+            "invoice",
+            "receipt",
+            "bank",
+        ]) {
+            tags.push("财务".to_string());
+        }
+        if has_any(&[
+            "合同",
+            "协议",
+            "保密协议",
+            "授权书",
+            "委托书",
+            "租房",
+            "聘书",
+            "contract",
+            "agreement",
+            "nda",
+        ]) {
+            tags.push("合同".to_string());
+        }
+        if has_any(&[
+            "简历",
+            "offer",
+            "入职",
+            "离职证明",
+            "在职证明",
+            "述职",
+            "面试",
+            "工程师",
+            "resume",
+        ]) {
+            tags.push("工作".to_string());
+        }
+        if has_any(&[
+            "恢复码",
+            "私钥",
+            "助记词",
+            "公钥",
+            "otpauth://",
+            "ssh-rsa",
+            "ssh-ed25519",
+            "api_key",
+            "apikey",
+            "secret_key",
+            ".pem",
+            ".p12",
+            ".pfx",
+        ]) {
+            tags.push("密钥".to_string());
+        }
+        tags
+    }
+
+    /// 按智能规则批量为保险箱内现有文件与便签补全分类标签（仅增量追加，绝不覆盖已有人工标签）
+    pub fn auto_tag_vault_entries(
+        &mut self,
+        ids: Option<Vec<String>>,
+    ) -> Result<AutoTagResult, String> {
+        let mk = self.require_unlocked()?;
+        let filter_set: Option<HashSet<String>> = ids.map(|v| v.into_iter().collect());
+        let mut updated_count = 0usize;
+        let mut assigned_tags = 0usize;
+
+        for pos in 0..self.entries.len() {
+            if self.entries[pos].is_deleted || self.entries[pos].kind == "vdir" {
+                continue;
+            }
+            if let Some(ref set) = filter_set {
+                if !set.contains(&self.entries[pos].id) {
+                    continue;
+                }
+            }
+            let mut text_hint = self.entries[pos].indexed_text.clone();
+            if text_hint.is_none() && self.entries[pos].kind == "note" {
+                let blob_path = self.data_dir.join(&self.entries[pos].cipher_path);
+                if let Ok(mut plain) = crypto::decrypt_file_to_bytes(&blob_path, &mk) {
+                    text_hint = media::extract_searchable_text("", &plain, true);
+                    plain.zeroize();
+                }
+            }
+            let suggested =
+                Self::suggest_auto_tags(&self.entries[pos].name, text_hint.as_deref());
+            if suggested.is_empty() {
+                continue;
+            }
+            let before_len = self.entries[pos].tags.len();
+            let mut merged = self.entries[pos].tags.clone();
+            merged.extend(suggested);
+            let normalized = Self::normalize_tags(merged);
+            if normalized.len() > before_len {
+                assigned_tags += normalized.len() - before_len;
+                updated_count += 1;
+                self.entries[pos].tags = normalized;
+            }
+        }
+
+        if updated_count > 0 {
+            self.save_index()?;
+            self.append_audit_log(
+                "auto_tag",
+                "info",
+                format!("已按智能规则为 {updated_count} 项资产补全 {assigned_tags} 个分类标签"),
+            );
+        }
+        Ok(AutoTagResult {
+            updated_count,
+            assigned_tags,
+        })
+    }
+
+    /// 对 PDF 文件逐页栅格化并叠防篡改斜纹水印后导出为扁平只读 PDF（彻底剥离原文本层防删改水印，支持打开密码加密）
+    #[allow(clippy::too_many_arguments)]
     pub fn export_pdf_with_watermark(
         &mut self,
         id: &str,
@@ -7628,6 +7965,7 @@ impl VaultManager {
         color_mode: &str,
         opacity: f64,
         tiled: bool,
+        open_password: Option<String>,
     ) -> Result<(), String> {
         let mk = self.require_unlocked()?;
         let entry = self
@@ -7643,7 +7981,16 @@ impl VaultManager {
         let mut raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
         let out_pdf = media::pdf_with_watermark_bytes(&raw, text, color_mode, opacity, tiled)?;
         raw.zeroize();
-        atomic_write(Path::new(dest_path), &out_pdf)?;
+        let final_pdf = if let Some(pw) = open_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            media::encrypt_pdf_bytes_with_password(&out_pdf, pw)?
+        } else {
+            out_pdf
+        };
+        atomic_write(Path::new(dest_path), &final_pdf)?;
         self.record_entry_access(id);
         self.append_audit_log(
             "export",
@@ -7653,7 +8000,8 @@ impl VaultManager {
         Ok(())
     }
 
-    /// 将 1~2 张证件照片（如身份证正反面）按标准 A4 复印件比例拼版并可选叠加防盗用斜纹水印导出为 `.pdf` 或 `.jpg`
+    /// 将 1~2 张证件照片（如身份证正反面）按标准 A4 复印件比例拼版并可选叠加防盗用斜纹水印/扫描增强/PDF 打开密码导出
+    #[allow(clippy::too_many_arguments)]
     pub fn export_id_card_a4_collage(
         &mut self,
         ids: &[String],
@@ -7663,11 +8011,17 @@ impl VaultManager {
         opacity: f64,
         tiled: bool,
         output_format: &str,
+        scan_enhance_mode: Option<String>,
+        open_password: Option<String>,
     ) -> Result<(), String> {
         let mk = self.require_unlocked()?;
         if ids.is_empty() || ids.len() > 2 {
             return Err("证件正反面 A4 拼图请选中 1 至 2 张照片".into());
         }
+        let enhance_mode = scan_enhance_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| matches!(*m, "bw" | "gray"));
         let mut raw_images = Vec::with_capacity(ids.len());
         for id in ids {
             let entry = self
@@ -7676,8 +8030,14 @@ impl VaultManager {
                 .find(|e| e.id == *id && !e.is_deleted && e.kind == "file")
                 .ok_or_else(|| format!("图片条目不存在: {id}"))?;
             let blob_path = self.data_dir.join(&entry.cipher_path);
-            let raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
-            raw_images.push(raw);
+            let mut raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+            if let Some(m) = enhance_mode {
+                let enhanced = media::enhance_document_scan_bytes(&raw, m)?;
+                raw.zeroize();
+                raw_images.push(enhanced);
+            } else {
+                raw_images.push(raw);
+            }
         }
         let res_bytes = media::id_card_a4_collage_bytes(
             &raw_images,
@@ -7691,7 +8051,20 @@ impl VaultManager {
             buf.zeroize();
         }
         let out_bytes = res_bytes?;
-        atomic_write(Path::new(dest_path), &out_bytes)?;
+        let final_bytes = if output_format.eq_ignore_ascii_case("pdf") {
+            if let Some(pw) = open_password
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                media::encrypt_pdf_bytes_with_password(&out_bytes, pw)?
+            } else {
+                out_bytes
+            }
+        } else {
+            out_bytes
+        };
+        atomic_write(Path::new(dest_path), &final_bytes)?;
         for id in ids {
             self.record_entry_access(id);
         }
@@ -7701,6 +8074,307 @@ impl VaultManager {
             format!("已生成 {} 张证件的 A4 合版复印件（{output_format}）", ids.len()),
         );
         Ok(())
+    }
+
+    /// 读取保险箱内 PDF 文档的总页数
+    pub fn get_pdf_page_count(&self, id: &str) -> Result<usize, String> {
+        let mk = self.require_unlocked()?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id && !e.is_deleted && e.kind == "file")
+            .ok_or_else(|| "PDF 文件不存在".to_string())?;
+        if !entry.name.to_ascii_lowercase().ends_with(".pdf") {
+            return Err("目标文件不是 PDF 文档".into());
+        }
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let mut raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let res = media::get_pdf_page_count(&raw);
+        raw.zeroize();
+        res
+    }
+
+    /// 按页码范围（例如 "1, 3-5"）拆分提取 PDF 页面并支持叠加水印与原生 PDF 打开密码导出
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_pdf_page_range(
+        &mut self,
+        id: &str,
+        dest_path: &str,
+        page_spec: &str,
+        watermark_text: Option<String>,
+        color_mode: &str,
+        opacity: f64,
+        tiled: bool,
+        open_password: Option<String>,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id && !e.is_deleted && e.kind == "file")
+            .ok_or_else(|| "PDF 文件不存在".to_string())?
+            .clone();
+        if !entry.name.to_ascii_lowercase().ends_with(".pdf") {
+            return Err("仅支持对 PDF 文档执行按页拆分提取".into());
+        }
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let mut raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let res = media::extract_pdf_page_range_bytes(
+            &raw,
+            page_spec,
+            watermark_text.as_deref(),
+            color_mode,
+            opacity,
+            tiled,
+            open_password.as_deref(),
+        );
+        raw.zeroize();
+        let out_pdf = res?;
+        atomic_write(Path::new(dest_path), &out_pdf)?;
+        self.record_entry_access(id);
+        self.append_audit_log(
+            "export",
+            "info",
+            format!("已拆分导出「{}」页码 [{page_spec}] 至新 PDF", entry.name),
+        );
+        Ok(())
+    }
+
+    /// 将选中的 PDF 与图片按用户排序混排合订为单一 PDF（支持防盗用斜纹水印及原生 PDF 打开密码）
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_mixed_binder_pdf(
+        &mut self,
+        ids: &[String],
+        dest_path: &str,
+        watermark_text: Option<String>,
+        color_mode: &str,
+        opacity: f64,
+        tiled: bool,
+        open_password: Option<String>,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        if ids.is_empty() {
+            return Err("请至少选择一个 PDF 或图片进行合订".into());
+        }
+        let mut binder_items: Vec<(String, Vec<u8>)> = Vec::with_capacity(ids.len());
+        let mut touched_ids: Vec<String> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let entry = self
+                .entries
+                .iter()
+                .find(|e| e.id == *id && !e.is_deleted && e.kind == "file")
+                .ok_or_else(|| format!("条目不存在: {id}"))?
+                .clone();
+            let ext = Path::new(&entry.name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "pdf"
+                && !matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+                )
+            {
+                return Err(format!("「{}」不是可合订的 PDF 或图片格式", entry.name));
+            }
+            let blob_path = self.data_dir.join(&entry.cipher_path);
+            let raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+            binder_items.push((ext, raw));
+            touched_ids.push(entry.id);
+        }
+        let out_pdf = media::merge_mixed_binder_to_pdf_bytes(
+            binder_items,
+            watermark_text.as_deref(),
+            color_mode,
+            opacity,
+            tiled,
+            open_password.as_deref(),
+        )?;
+        atomic_write(Path::new(dest_path), &out_pdf)?;
+        for tid in touched_ids {
+            self.record_entry_access(&tid);
+        }
+        self.append_audit_log(
+            "export",
+            "info",
+            format!("已将 {} 项混合 PDF/图片资产合订导出为加密 PDF", ids.len()),
+        );
+        Ok(())
+    }
+
+    /// 纯内存生成扫描件清晰增强预览 DataURL（`bw` / `gray`），不写盘
+    pub fn preview_enhanced_scan_image(&self, id: &str, mode: &str) -> Result<String, String> {
+        let mk = self.require_unlocked()?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id && !e.is_deleted && e.kind == "file")
+            .ok_or_else(|| "图片条目不存在".to_string())?;
+        let ext = Path::new(&entry.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+        ) {
+            return Err("仅支持对图片文件执行扫描件增强".into());
+        }
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let mut raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let res = media::enhance_document_scan_bytes(&raw, mode);
+        raw.zeroize();
+        let jpeg = res?;
+        Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(&jpeg)))
+    }
+
+    /// 将单张拍照文档应用扫描件增强滤镜（可选加水印）后导出
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_enhanced_scan_image(
+        &mut self,
+        id: &str,
+        dest_path: &str,
+        mode: &str,
+        watermark_text: Option<String>,
+        color_mode: &str,
+        opacity: f64,
+        tiled: bool,
+    ) -> Result<(), String> {
+        let mk = self.require_unlocked()?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id && !e.is_deleted && e.kind == "file")
+            .ok_or_else(|| "图片条目不存在".to_string())?
+            .clone();
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let mut raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let enhanced = media::enhance_document_scan_bytes(&raw, mode);
+        raw.zeroize();
+        let mut out = enhanced?;
+        if let Some(wm) = watermark_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out = media::watermark_image_bytes(&out, wm, color_mode, opacity, tiled)?;
+        }
+        atomic_write(Path::new(dest_path), &out)?;
+        self.record_entry_access(id);
+        self.append_audit_log(
+            "export",
+            "info",
+            format!("已导出「{}」的扫描件增强副本（{mode}）", entry.name),
+        );
+        Ok(())
+    }
+
+    /// 纯离线识别保险箱图片中嵌入的二维码文本（内存解码，零网络请求）
+    pub fn detect_entry_qr_codes(&mut self, id: &str) -> Result<Vec<String>, String> {
+        let mk = self.require_unlocked()?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.id == id && !e.is_deleted && e.kind == "file")
+            .ok_or_else(|| "图片条目不存在".to_string())?
+            .clone();
+        let ext = Path::new(&entry.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff" | "heic" | "heif"
+        ) {
+            return Err("仅支持扫描图片文件中的二维码".into());
+        }
+        let blob_path = self.data_dir.join(&entry.cipher_path);
+        let mut raw = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+        let codes = media::detect_qr_codes_in_image(&raw);
+        raw.zeroize();
+        self.record_entry_access(id);
+        if !codes.is_empty() {
+            self.append_audit_log(
+                "qr_scan",
+                "info",
+                format!("离线识别图片「{}」中的 {} 个二维码", entry.name, codes.len()),
+            );
+        }
+        Ok(codes)
+    }
+
+    /// 纯离线为机密便签/卡片/文本字段生成 PNG 二维码 DataURL（仅在本地内存渲染）
+    pub fn generate_entry_qr_code(
+        &self,
+        id: Option<String>,
+        text: Option<String>,
+    ) -> Result<String, String> {
+        let mut payload = if let Some(raw_text) = text {
+            raw_text.trim().to_string()
+        } else if let Some(ref entry_id) = id {
+            let mk = self.require_unlocked()?;
+            let entry = self
+                .entries
+                .iter()
+                .find(|e| e.id == *entry_id && !e.is_deleted)
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let blob_path = self.data_dir.join(&entry.cipher_path);
+            let mut plain = crypto::decrypt_file_to_bytes(&blob_path, &mk)?;
+            let text_out = if entry.kind == "note" {
+                if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&plain) {
+                    if json_val
+                        .get("__fl_card_v1")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        let mut lines = Vec::new();
+                        if let Some(fields) = json_val.get("fields").and_then(|f| f.as_array()) {
+                            for f in fields {
+                                let lbl = f.get("label").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                let val = f.get("value").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                if !val.is_empty() {
+                                    if lbl.is_empty() {
+                                        lines.push(val.to_string());
+                                    } else {
+                                        lines.push(format!("{lbl}: {val}"));
+                                    }
+                                }
+                            }
+                        }
+                        if lines.is_empty() {
+                            String::from_utf8_lossy(&plain).to_string()
+                        } else {
+                            lines.join("\n")
+                        }
+                    } else {
+                        String::from_utf8_lossy(&plain).to_string()
+                    }
+                } else {
+                    String::from_utf8_lossy(&plain).to_string()
+                }
+            } else {
+                let s = std::str::from_utf8(&plain)
+                    .map_err(|_| "当前文件不是 UTF-8 文本格式，无法直接转生成二维码".to_string())?;
+                s.to_string()
+            };
+            plain.zeroize();
+            text_out.trim().to_string()
+        } else {
+            return Err("请提供文本内容或选择便签条目".into());
+        };
+
+        if payload.is_empty() {
+            return Err("二维码内容不能为空".into());
+        }
+        if payload.len() > 1800 {
+            return Err("内容超过二维码 1800 字节容量上限，请复制关键字段文本后单独生成".into());
+        }
+        let png = media::generate_qr_code_png_bytes(&payload)?;
+        payload.zeroize();
+        Ok(format!("data:image/png;base64,{}", STANDARD.encode(&png)))
     }
 
     /// 定时与设备重连后台自动增量备份检查：启用了自动备份且距上次备份不少于 `min_interval_secs` 时自动同步
@@ -8001,12 +8675,23 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     ca == cb || ca.starts_with(&cb) || cb.starts_with(&ca)
 }
 
-fn is_ignored_watch_entry_name(name: &str) -> bool {
-    if name.starts_with('.')
+fn is_ignored_temp_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with("~$")
+        || name.starts_with(".~")
+        || name == ".DS_Store"
         || name.eq_ignore_ascii_case("desktop.ini")
         || name.eq_ignore_ascii_case("thumbs.db")
         || name.eq_ignore_ascii_case("icon\r")
     {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tmp") || lower.ends_with(".swp")
+}
+
+fn is_ignored_watch_entry_name(name: &str) -> bool {
+    if name.starts_with('.') || is_ignored_temp_file_name(name) {
         return true;
     }
     let lower = name.to_ascii_lowercase();
@@ -8137,6 +8822,7 @@ mod tests {
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
             watch_pending_sizes: std::collections::HashMap::new(),
+            session_pin: SessionPinState::default(),
         }
     }
 
@@ -8223,6 +8909,7 @@ mod tests {
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
             watch_pending_sizes: std::collections::HashMap::new(),
+            session_pin: SessionPinState::default(),
         };
 
         vm.entries.push(VaultEntry {
@@ -8299,6 +8986,7 @@ mod tests {
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
             watch_pending_sizes: std::collections::HashMap::new(),
+            session_pin: SessionPinState::default(),
         };
 
         vm.entries.push(VaultEntry {
@@ -8415,6 +9103,7 @@ mod tests {
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
             watch_pending_sizes: std::collections::HashMap::new(),
+            session_pin: SessionPinState::default(),
         };
 
         // 默认保险箱先初始化密码（后续删除保护需在解锁态验证）
@@ -8518,6 +9207,7 @@ mod tests {
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
             watch_pending_sizes: std::collections::HashMap::new(),
+            session_pin: SessionPinState::default(),
         };
 
         vm.set_password("CorrectPassword123!", false).unwrap();
@@ -8574,6 +9264,7 @@ mod tests {
             real_paths: None,
             active_edits: std::collections::HashMap::new(),
             watch_pending_sizes: std::collections::HashMap::new(),
+            session_pin: SessionPinState::default(),
         };
 
         let recovery_code = vm.set_password("OldPassword123!", false).unwrap();
@@ -10523,13 +11214,30 @@ mod tests {
             0.35,
             true,
             "pdf",
+            Some("gray".into()),
+            Some("PdfSecret#9".into()),
         )
         .unwrap();
-        assert!(fs::read(&out_a4_pdf).unwrap().starts_with(b"%PDF-1.4"));
+        let a4_bytes = fs::read(&out_a4_pdf).unwrap();
+        assert!(a4_bytes.starts_with(b"%PDF-1."));
+        assert_eq!(media::get_pdf_page_count(&a4_bytes).unwrap(), 1);
 
-        // 将生成的 PDF 入库后再测 PDF 栅格化防篡改水印导出
+        // 将无密码的证件 PDF 入库后再测 PDF 栅格化防篡改水印与拆分导出
+        let out_a4_plain = base.join("id_a4_plain.pdf");
+        vm.export_id_card_a4_collage(
+            &[added[0].id.clone(), added[1].id.clone()],
+            &out_a4_plain.to_string_lossy(),
+            None,
+            "crimson",
+            0.35,
+            false,
+            "pdf",
+            None,
+            None,
+        )
+        .unwrap();
         let added_pdf = vm
-            .add_files(vec![out_a4_pdf.to_string_lossy().to_string()])
+            .add_files(vec![out_a4_plain.to_string_lossy().to_string()])
             .unwrap();
         let out_wm_pdf = base.join("contract_wm.pdf");
         vm.export_pdf_with_watermark(
@@ -10539,9 +11247,139 @@ mod tests {
             "slate",
             0.30,
             true,
+            None,
         )
         .unwrap();
         assert!(fs::read(&out_wm_pdf).unwrap().starts_with(b"%PDF-1.4"));
+
+        // 测试混合 PDF + 图片合订导出与页码提取
+        let mixed_out = base.join("mixed_binder.pdf");
+        vm.export_mixed_binder_pdf(
+            &[added_pdf[0].id.clone(), added[0].id.clone()],
+            &mixed_out.to_string_lossy(),
+            None,
+            "slate",
+            0.25,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            media::get_pdf_page_count(&fs::read(&mixed_out).unwrap()).unwrap(),
+            2
+        );
+        let added_mixed = vm
+            .add_files(vec![mixed_out.to_string_lossy().to_string()])
+            .unwrap();
+        assert_eq!(vm.get_pdf_page_count(&added_mixed[0].id).unwrap(), 2);
+        let split_out = base.join("split_page2.pdf");
+        vm.export_pdf_page_range(
+            &added_mixed[0].id,
+            &split_out.to_string_lossy(),
+            "2",
+            Some("仅第2页".into()),
+            "crimson",
+            0.25,
+            false,
+            Some("Split#123".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            media::get_pdf_page_count(&fs::read(&split_out).unwrap()).unwrap(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_session_pin_temp_filter_auto_tag_and_qr() {
+        let base = tmp_base("pin_tag_qr");
+        let mut vm = make_test_vm(&base, "default");
+        vm.set_password("StrongMaster#2026", false).unwrap();
+
+        // 1) 会话快捷数字 PIN：纯内存、3 次错误自动销毁
+        assert!(!vm.has_session_pin());
+        assert!(vm.set_session_pin("12a").is_err());
+        vm.set_session_pin("258963").unwrap();
+        assert!(vm.has_session_pin());
+        vm.lock();
+        assert!(vm.has_session_pin());
+
+        assert!(vm.unlock_with_pin("111111").is_err());
+        assert!(vm.has_session_pin());
+        assert!(vm.unlock_with_pin("222222").is_err());
+        assert!(vm.has_session_pin());
+        let err3 = vm.unlock_with_pin("333333").unwrap_err();
+        assert!(err3.contains("清除"));
+        assert!(!vm.has_session_pin());
+
+        // 用主密码解锁后再设一次 PIN，测正确解锁与扫描增强/QR/临时锁文件过滤
+        vm.unlock("StrongMaster#2026", false).unwrap();
+        vm.set_session_pin("135790").unwrap();
+        vm.lock();
+        assert!(vm.unlock_with_pin("135790").is_ok());
+        assert!(vm.is_unlocked);
+
+        // 2) Office 临时锁文件过滤 + 智能自动标签
+        let drop_dir = base.join("drop_inbox");
+        fs::create_dir_all(&drop_dir).unwrap();
+        fs::write(drop_dir.join("~$临时锁文件.docx"), b"lock").unwrap();
+        fs::write(drop_dir.join(".~个人简历.docx"), b"wps-lock").unwrap();
+        fs::write(drop_dir.join("cache.tmp"), b"tmp").unwrap();
+        fs::write(drop_dir.join("租房合同.txt"), "合同甲方乙方面积".as_bytes()).unwrap();
+        fs::write(drop_dir.join("招商银行卡账单.txt"), "本期账单汇总".as_bytes()).unwrap();
+        let added = vm
+            .add_files_in_folder_with_progress(
+                vec![drop_dir.to_string_lossy().to_string()],
+                None,
+                true,
+                |_| {},
+            )
+            .unwrap();
+        // 仅导入了虚拟目录 + 2 个真实文件，3 个临时锁文件全被过滤
+        assert!(added.iter().all(|e| !e.name.starts_with("~$") && !e.name.starts_with(".~") && !e.name.ends_with(".tmp")));
+        let contract = vm.entries.iter().find(|e| e.name == "租房合同.txt").unwrap();
+        assert!(contract.tags.contains(&"合同".to_string()));
+        let bank = vm.entries.iter().find(|e| e.name == "招商银行卡账单.txt").unwrap();
+        assert!(bank.tags.contains(&"财务".to_string()));
+
+        // 手动新建未打标便签再调用 auto_tag_vault_entries 整理存量条目
+        let note = vm.save_note(None, "我的护照信息", "电子护照号 E123456").unwrap();
+        assert!(note.tags.is_empty());
+        let tag_res = vm.auto_tag_vault_entries(None).unwrap();
+        assert!(tag_res.updated_count >= 1);
+        let note_after = vm.entries.iter().find(|e| e.id == note.id).unwrap();
+        assert!(note_after.tags.contains(&"证件".to_string()));
+
+        // 3) 离线二维码生成 -> 入库 -> 离线二维码识别闭环
+        let qr_data_url = vm.generate_entry_qr_code(Some(note.id.clone()), None).unwrap();
+        assert!(qr_data_url.starts_with("data:image/png;base64,"));
+        let b64_part = qr_data_url.strip_prefix("data:image/png;base64,").unwrap();
+        let qr_png = STANDARD.decode(b64_part).unwrap();
+        let qr_path = base.join("note_qr.png");
+        fs::write(&qr_path, &qr_png).unwrap();
+        let imported_qr = vm
+            .add_files(vec![qr_path.to_string_lossy().to_string()])
+            .unwrap();
+        let detected = vm.detect_entry_qr_codes(&imported_qr[0].id).unwrap();
+        assert!(detected.iter().any(|s| s.contains("E123456")));
+
+        // 4) 扫描件清晰增强预览与导出
+        let preview_bw = vm.preview_enhanced_scan_image(&imported_qr[0].id, "bw").unwrap();
+        assert!(preview_bw.starts_with("data:image/jpeg;base64,"));
+        let enhanced_out = base.join("scan_bw.jpg");
+        vm.export_enhanced_scan_image(
+            &imported_qr[0].id,
+            &enhanced_out.to_string_lossy(),
+            "bw",
+            None,
+            "slate",
+            0.3,
+            false,
+        )
+        .unwrap();
+        assert!(fs::metadata(&enhanced_out).unwrap().len() > 200);
 
         let _ = fs::remove_dir_all(&base);
     }

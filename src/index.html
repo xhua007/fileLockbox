@@ -2645,10 +2645,133 @@
     color: var(--text);
     user-select: all;
   }
+
+  /* Finder 框选橡皮筋矩形 */
+  .marquee-rect {
+    position: fixed;
+    border: 1px solid var(--primary);
+    background: rgba(0, 122, 255, 0.14);
+    border-radius: 3px;
+    pointer-events: none;
+    z-index: 900;
+  }
+
+  /* 会话快捷 PIN 解锁区 */
+  .pin-unlock-box {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 0.5px solid var(--border);
+    background: rgba(0, 122, 255, 0.05);
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pin-unlock-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .pin-unlock-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--primary);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  /* 混合 PDF 合订排序行与二维码预览盒 */
+  .binder-list {
+    max-height: 200px;
+    overflow-y: auto;
+    border: 0.5px solid var(--border);
+    border-radius: 9px;
+    background: var(--bg-secondary);
+    padding: 4px 8px;
+    margin-bottom: 10px;
+  }
+  .binder-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 2px;
+    border-bottom: 0.5px solid var(--border-light);
+    font-size: 12.5px;
+  }
+  .binder-row:last-child { border-bottom: none; }
+  .binder-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--selected);
+    color: var(--primary);
+    flex-shrink: 0;
+  }
+  .qr-preview-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+    border-radius: 10px;
+    border: 0.5px solid var(--border);
+    background: #ffffff;
+    margin: 10px 0;
+  }
+  .qr-preview-box img {
+    width: 220px;
+    height: 220px;
+    image-rendering: pixelated;
+  }
+
+  /* 纯内存直连打印舞台（平时隐藏，仅在 window.print 时显示且用完即焚） */
+  .print-stage { display: none; }
+  @media print {
+    #app,
+    .modal-overlay,
+    .context-menu,
+    .dropdown-menu,
+    .drop-overlay,
+    .privacy-overlay,
+    .progress-toast,
+    .toast-container,
+    .marquee-rect {
+      display: none !important;
+    }
+    body {
+      background: #ffffff !important;
+      color: #111111 !important;
+      overflow: visible !important;
+    }
+    .print-stage {
+      display: block !important;
+      padding: 16px;
+      color: #111111;
+      background: #ffffff;
+    }
+    .print-stage img {
+      max-width: 100%;
+      max-height: 92vh;
+      display: block;
+      margin: 0 auto;
+    }
+    .print-stage pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5pt;
+      line-height: 1.55;
+      color: #111111;
+    }
+  }
 </style>
 </head>
 <body>
 <div id="app"></div>
+<div id="printStage" class="print-stage" aria-hidden="true"></div>
 
 <!-- 桌面文件拖拽导入浮层 -->
 <div class="drop-overlay hidden" id="dropOverlay">
@@ -2700,7 +2823,11 @@
   <div class="context-menu-item" data-action="expiration">设置限时自毁…</div>
   <div class="context-menu-sep"></div>
   <div class="context-menu-item" data-action="redact-export">局部打码导出…</div>
+  <div class="context-menu-item" data-action="scan-enhance">扫描件锐化增强…</div>
+  <div class="context-menu-item" data-action="qr-detect">识别图中二维码…</div>
+  <div class="context-menu-item" data-action="qr-generate">生成离线二维码…</div>
   <div class="context-menu-item" data-action="watermark">加水印安全导出…</div>
+  <div class="context-menu-item" data-action="pdf-split">PDF 按页拆分导出…</div>
   <div class="context-menu-item" data-action="export-pdf">合成为 PDF 导出…</div>
   <div class="context-menu-item" data-action="export-pack">打包为 .flock 分享包…</div>
   <div class="context-menu-item" data-action="export">导出…</div>
@@ -2711,6 +2838,7 @@
 
 <div class="dropdown-menu" id="gearMenu">
   <div class="dropdown-item" data-action="changepw">修改密码…</div>
+  <div class="dropdown-item" data-action="session-pin" id="gearSessionPinItem">会话快捷数字 PIN 解锁…</div>
   <div class="dropdown-item" data-action="shamir-shards" id="gearShamirItem">恢复密钥门限分片 (2-of-3)…</div>
   <div class="dropdown-item" data-action="duress-settings" id="gearDuressItem">胁迫密码与伪装空间…</div>
   <div class="menu-sep"></div>
@@ -2746,6 +2874,7 @@
   <div class="dropdown-item" data-action="password-health">账号口令安全体检…</div>
   <div class="dropdown-item" data-action="storage-analysis">空间分析与去重清理…</div>
   <div class="dropdown-item" data-action="rebuild-ocr">构建全文与 OCR 检索索引…</div>
+  <div class="dropdown-item" data-action="auto-tag" id="gearAutoTagItem">按规则自动分类打标…</div>
   <div class="dropdown-item" data-action="zk-backup">密文增量备份…</div>
   <div class="dropdown-item" data-action="watch-folder">安全投递箱（热文件夹）…</div>
   <div class="dropdown-item" data-action="audit-logs">安全审计日志…</div>
